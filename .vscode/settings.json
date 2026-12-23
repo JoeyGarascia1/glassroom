@@ -1,0 +1,4 @@
+{
+  "files.watcherExclude": { "**/target/**": true, "**/dist/**": true },
+  "search.exclude": { "**/target": true, "**/dist": true }
+}

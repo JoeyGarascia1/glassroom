@@ -1,0 +1,629 @@
+// The rules of the message box: what is typed for a chat stays with it (ADR-041, ADR-042).
+// Runs the window's real store in Node, with a stand-in for the engine. No browser, no app.
+import assert from "node:assert/strict";
+import { beforeEach, test } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { build } from "esbuild";
+
+const calls = [];
+let answers = {};
+globalThis.engine = new Proxy(
+  {},
+  {
+    get: (_, name) => async (...args) => {
+      calls.push([name, ...args]);
+      return answers[name]?.(...args);
+    },
+  }
+);
+globalThis.window = {
+  innerWidth: 1000,
+  innerHeight: 500,
+  setTimeout: (run, ms) => setTimeout(run, Math.min(ms, 1)).unref(),
+};
+globalThis.document = { hasFocus: () => true };
+
+const dir = mkdtempSync(join(tmpdir(), "glassroom-window-"));
+const out = join(dir, "store.mjs");
+await build({
+  entryPoints: [fileURLToPath(new URL("../src/store/useCockpitStore.ts", import.meta.url))],
+  bundle: true,
+  platform: "node",
+  format: "esm",
+  outfile: out,
+  logLevel: "warning",
+  plugins: [
+    {
+      name: "engine",
+      setup(b) {
+        b.onResolve({ filter: /\/api$/ }, () => ({ path: "engine", namespace: "engine" }));
+        b.onLoad({ filter: /.*/, namespace: "engine" }, () => ({
+          contents: "export const api = globalThis.engine;",
+        }));
+      },
+    },
+  ],
+});
+const { useCockpitStore: store, composerTarget, newChatWaits, pinnedModels } = await import(pathToFileURL(out));
+/** One of the window's helpers, by its file's name */
+const helper = async (name) => {
+  const outfile = join(dir, `${name}.mjs`);
+  await build({
+    entryPoints: [fileURLToPath(new URL(`../src/lib/${name}.ts`, import.meta.url))],
+    bundle: true,
+    format: "esm",
+    outfile,
+  });
+  return import(pathToFileURL(outfile));
+};
+const { explainFailure } = await helper("failure");
+const { elapsed } = await helper("time");
+const { codePieces } = await helper("codePieces");
+rmSync(dir, { recursive: true });
+const fresh = store.getState();
+
+const chat = (id, more) => ({
+  id,
+  title: `Chat ${id}`,
+  origin: "me",
+  model_id: "one",
+  status: "completed",
+  updated_at: `2026-01-0${id.charCodeAt(0) - 64}`,
+  ...more,
+});
+const says = (id, role, content) => ({
+  id,
+  role,
+  blocks: [{ id: `${id}b`, block_type: "text", content, metadata_json: "{}" }],
+});
+const file = (id) => ({ id, path: `/${id}.txt`, tokens: 5 });
+const s = () => store.getState();
+const type = (text) => s().setComposerDraft(text);
+const event = (type, payload) => s().handleBackendEventBatch([{ type, payload }]);
+const box = () => [composerTarget(s()), s().composerDraft];
+const sent = () => calls.filter(([name]) => name === "sendChatMessage").map(([, turn]) => turn);
+const settled = () => new Promise((done) => setTimeout(done, 5));
+let saved;
+
+beforeEach(() => {
+  calls.length = 0;
+  saved = Object.fromEntries(
+    ["A", "B", "C"].map((id) => [
+      id,
+      { chat: chat(id), messages: [says(`${id}1`, "user", `ask ${id}`), says(`${id}2`, "assistant", "yes")] },
+    ])
+  );
+  answers = {
+    getChatDetail: (id) => saved[id] ?? null,
+    sendChatMessage: ({ chat_id }) => {
+      const id = chat_id ?? "N";
+      saved[id] ??= { chat: chat(id, { updated_at: "2026-02-01" }), messages: [] };
+      return { chat: saved[id].chat, job_id: "job" };
+    },
+  };
+  const model = (id) => ({ id, display_name: id, state: "loaded", reasoning_options: [] });
+  store.setState(
+    {
+      ...fresh,
+      chats: ["C", "B", "A"].map((id) => saved[id].chat),
+      models: [model("one"), model("two")],
+      selectedModelId: "one",
+      engineHealth: "healthy",
+      config: { auto_split_on_concurrent: true },
+    },
+    true
+  );
+});
+
+test("text for a new chat waits there while another chat is open", async () => {
+  type("for a new chat");
+  s().setSelectedModelId("two");
+  await s().openChat("A");
+  assert.deepEqual(box(), ["A", ""]);
+  assert.equal(s().selectedModelId, "one");
+  assert.ok(newChatWaits(s()));
+  s().startNewChat(null);
+  assert.deepEqual(box(), [null, "for a new chat"]);
+  assert.equal(s().selectedModelId, "two");
+  assert.ok(!newChatWaits(s()));
+});
+
+test("a chat opened by voice doesn't take the text either", () => {
+  type("for a new chat");
+  event("voice_chat_spawned", { chat_id: "C", open_in_split: false });
+  assert.deepEqual(box(), ["C", ""]);
+  assert.ok(newChatWaits(s()));
+});
+
+test("text and files stay with their chat while other pages are open", async () => {
+  type("for a new chat");
+  await s().openChat("A");
+  type("a");
+  store.setState({ composerFiles: [file("f")] });
+  for (const tab of ["models", "folders", "settings", "mcp"]) {
+    s().setActiveTab(tab);
+    assert.equal(s().composerDraft, "a", tab);
+    // Every way back to the box leads to the chat it was at
+    s().focusComposer();
+    assert.deepEqual(box(), ["A", "a"], tab);
+  }
+  assert.equal(s().composerFiles.length, 1);
+  s().startNewChat(null);
+  assert.deepEqual(box(), [null, "for a new chat"]);
+  assert.equal(s().composerFiles.length, 0);
+});
+
+test("a started edit waits at its chat", async () => {
+  await s().openChat("A");
+  type("half a thought");
+  s().startEdit("A", saved.A.messages[0]);
+  type("ask A better");
+  s().startNewChat(null);
+  assert.deepEqual(box(), [null, ""]);
+  await s().openChat("A");
+  assert.deepEqual(box(), ["A", "ask A better"]);
+  assert.equal(s().composerEdit.messageId, "A1");
+  s().cancelEdit();
+  assert.deepEqual(box(), ["A", "half a thought"]);
+});
+
+test("nothing typed is lost when the chat goes on during an edit", async () => {
+  const goesOn = async () => {
+    saved.A = { ...saved.A, messages: [says(`A${Math.random()}`, "user", "ask A")] };
+    await s().ensureChatLoaded("A");
+  };
+  await s().openChat("A");
+  type("half a thought");
+  s().startEdit("A", saved.A.messages[0]);
+  await goesOn();
+  assert.equal(s().composerEdit, null);
+  assert.deepEqual(box(), ["A", "half a thought"]);
+  s().startEdit("A", saved.A.messages[0]);
+  type("ask A better");
+  await goesOn();
+  assert.deepEqual(box(), ["A", "half a thought\n\nask A better"]);
+});
+
+test("a message goes where it was written, however long LM Studio takes to start", async () => {
+  for (const health of ["offline", "waking_engine"]) {
+    calls.length = 0;
+    const models = s().models;
+    store.setState({ models: [], selectedModelId: "", engineHealth: health, primaryChatId: null });
+    let started;
+    answers.wakeEngine = () => new Promise((done) => (started = done));
+    answers.listModels = () => models;
+    type("a new question");
+    store.setState({ composerFiles: [file("mine")] });
+    const sending = s().sendPrompt("a new question");
+    await s().openChat("B");
+    type("for B");
+    store.setState({ composerFiles: [file("for-b")] });
+    started();
+    await sending;
+    assert.equal(sent().length, 1, health);
+    assert.equal(sent()[0].chat_id, null);
+    assert.equal(sent()[0].model_id, "one");
+    assert.deepEqual(calls.find(([name]) => name === "sendChatMessage")[2], ["mine"]);
+    assert.deepEqual(box(), ["B", "for B"]);
+    assert.deepEqual(s().composerFiles.map((f) => f.id), ["for-b"]);
+    assert.ok(!s().parkedBoxes[""]?.draft, "the sent text is gone");
+    type("");
+    store.setState({ composerFiles: [] });
+  }
+});
+
+test("a model shop is only offered when there really is no model", async () => {
+  for (const [health, words] of [
+    ["waking_engine", /still starting/],
+    ["offline", /no model to send to/],
+    ["healthy", /Model Shop/],
+  ]) {
+    store.setState({ models: [], selectedModelId: "", engineHealth: health });
+    answers.listModels = () => [];
+    type("hello");
+    await s().sendPrompt("hello");
+    assert.match(s().toastMessage, words);
+    assert.deepEqual(box(), [null, "hello"]);
+  }
+  assert.equal(sent().length, 0);
+});
+
+test("what is typed while a new chat starts goes on in that chat", async () => {
+  type("first");
+  const sending = s().sendPrompt("first");
+  type("and then");
+  await sending;
+  assert.deepEqual(box(), ["N", "and then"]);
+  assert.ok(!newChatWaits(s()));
+});
+
+test("what was typed right behind a message on its way stays, without the message", async () => {
+  await s().openChat("A");
+  type("first question");
+  const sending = s().sendPrompt("first question");
+  type("first question and one more");
+  await sending;
+  assert.deepEqual(box(), ["A", "and one more"]);
+});
+
+test("a folder for a new chat doesn't end up on an open one", async () => {
+  s().startNewChat("coding");
+  await s().openChat("A");
+  await s().sendPrompt("more");
+  assert.equal(sent()[0].folder_id, null);
+  assert.equal(s().composerTargetFolder, "coding");
+});
+
+test("a dropped file goes to the half it was dropped on", async () => {
+  await s().openChat("A");
+  await s().pinToSplit("B");
+  type("a");
+  document.elementFromPoint = (x, y) => ({
+    closest: () => ({ dataset: { chat: x < 500 && y < 500 ? "A" : "B" } }),
+  });
+  event("files_dropped", { files: [file("f")], problems: [], at: [0.75, 0.5] });
+  assert.deepEqual(box(), ["B", ""]);
+  assert.equal(s().composerFiles.length, 1);
+  s().writeTo("A");
+  assert.deepEqual(box(), ["A", "a"]);
+  assert.equal(s().composerFiles.length, 0);
+});
+
+test("finished jobs that aren't on screen are let go", async () => {
+  store.setState({ config: { auto_split_on_concurrent: false } });
+  await s().openChat("A");
+  for (const id of ["A", "B"]) {
+    saved[id].chat = chat(id, { status: "streaming" });
+    event("chat_updated", saved[id].chat);
+    event("stream_block_received", { chat_id: id, message_id: `${id}2`, block: { kind: "text_delta", data: "x" } });
+  }
+  await settled();
+  assert.ok(s().chatDetails.B, "still running");
+  for (const id of ["A", "B"]) {
+    saved[id].chat = chat(id);
+    event("chat_updated", saved[id].chat);
+  }
+  await settled();
+  assert.deepEqual(Object.keys(s().chatDetails), ["A"]);
+
+  // Over before its text got here
+  event("orchestrator_request_received", { chat_id: "C" });
+  await settled();
+  assert.deepEqual(Object.keys(s().chatDetails), ["A"]);
+  await s().openChat("C");
+  assert.equal(s().chatDetails.C.messages.length, 2);
+});
+
+/** What the engine reports when a chat starts or ends */
+const status = (id, now) => {
+  saved[id].chat = chat(id, { status: now });
+  event("chat_updated", saved[id].chat);
+};
+
+test("a message written ahead goes out when the answer is done, wherever the user is", async () => {
+  store.setState((now) => ({
+    models: now.models.map((m) => ({ ...m, reasoning_options: ["off", "on"] })),
+  }));
+  await s().openChat("A");
+  status("A", "streaming");
+  type("then this");
+  store.setState({ composerFiles: [file("f")], composerReasoning: "high" });
+  s().queueMessage();
+  type("and that");
+  s().queueMessage();
+  assert.deepEqual(box(), ["A", ""]);
+  assert.equal(sent().length, 0);
+  await s().openChat("B");
+  s().setSelectedModelId("two");
+  type("b");
+  status("A", "completed");
+  await settled();
+  assert.equal(sent().length, 1);
+  assert.equal(sent()[0].chat_id, "A");
+  assert.equal(sent()[0].prompt, "then this\n\nand that");
+  assert.equal(sent()[0].model_id, "one");
+  assert.equal(sent()[0].reasoning, "high");
+  assert.deepEqual(calls.find(([name]) => name === "sendChatMessage")[2], ["f"]);
+  assert.deepEqual(s().waitingMessages, {});
+  assert.deepEqual(s().unseenAnswers, [], "it goes on, so there is nothing to read yet");
+  assert.deepEqual(box(), ["B", "b"]);
+});
+
+test("after Stop or a failure, a message written ahead is back in its box", async () => {
+  for (const end of ["cancelled", "failed"]) {
+    await s().openChat("A");
+    status("A", "streaming");
+    type(`next ${end}`);
+    s().queueMessage();
+    type("half a thought");
+    status("A", end);
+    assert.deepEqual(box(), ["A", `next ${end}\n\nhalf a thought`]);
+
+    // The same while another chat is open
+    s().queueMessage();
+    assert.deepEqual(box(), ["A", ""]);
+    status("A", "streaming");
+    await s().openChat("B");
+    status("A", end);
+    assert.deepEqual(box(), ["B", ""]);
+    await s().openChat("A");
+    assert.deepEqual(box(), ["A", `next ${end}\n\nhalf a thought`]);
+    type("");
+  }
+  assert.equal(sent().length, 0);
+});
+
+test("a message written ahead can be taken back, and goes with its chat", async () => {
+  await s().openChat("A");
+  status("A", "streaming");
+  type("no, wait");
+  store.setState({ composerFiles: [file("f")] });
+  s().queueMessage();
+  s().takeBack("A");
+  assert.deepEqual(box(), ["A", "no, wait"]);
+  assert.equal(s().composerFiles.length, 1);
+  s().queueMessage();
+  await s().deleteChat("A");
+  assert.deepEqual(s().waitingMessages, {});
+  const forgotten = calls.filter(([name]) => name === "forgetDropped").flat(2);
+  assert.ok(forgotten.includes("f"), "the engine lets go of the file too");
+});
+
+test("a message the engine refuses is back in the box", async () => {
+  await s().openChat("A");
+  status("A", "streaming");
+  type("next");
+  s().queueMessage();
+  answers.sendChatMessage = () => Promise.reject("No room");
+  let told = "";
+  const stop = store.subscribe((now) => (told = now.toastMessage ?? told));
+  status("A", "completed");
+  await settled();
+  stop();
+  assert.deepEqual(box(), ["A", "next"]);
+  assert.match(told, /back in the message box. No room/);
+});
+
+test("a message that went out doesn't come back when the chat can't be shown", async () => {
+  await s().openChat("A");
+  status("A", "streaming");
+  type("next");
+  s().queueMessage();
+  answers.getChatDetail = () => Promise.reject("The database is busy");
+  status("A", "completed");
+  await settled();
+  assert.equal(sent().length, 1);
+  assert.deepEqual(box(), ["A", ""]);
+  assert.deepEqual(s().waitingMessages, {});
+});
+
+test("an answer nobody saw is marked until its chat is open", async () => {
+  store.setState({ config: { auto_split_on_concurrent: false } });
+  await s().openChat("A");
+  for (const id of ["A", "B", "C"]) status(id, "streaming");
+  store.setState((now) => ({
+    chats: now.chats.map((c) => (c.id === "C" ? { ...c, origin: "claude" } : c)),
+  }));
+  status("A", "completed");
+  status("B", "completed");
+  event("chat_updated", chat("C", { origin: "claude" }));
+  assert.deepEqual(s().unseenAnswers, ["B"], "not the open one, and not an agent's");
+  s().setSidebarOpen(true);
+  assert.deepEqual(s().unseenAnswers, ["B"], "a look at the list isn't a look at the answer");
+  await s().openChat("B");
+  assert.deepEqual(s().unseenAnswers, []);
+
+  // Open, but behind another app or on another page
+  globalThis.document.hasFocus = () => false;
+  status("B", "streaming");
+  status("B", "completed");
+  assert.deepEqual(s().unseenAnswers, ["B"]);
+  globalThis.document.hasFocus = () => true;
+  s().windowFocused();
+  assert.deepEqual(s().unseenAnswers, []);
+  s().setActiveTab("models");
+  status("B", "streaming");
+  status("B", "completed");
+  assert.deepEqual(s().unseenAnswers, ["B"]);
+  s().setActiveTab("stream");
+  assert.deepEqual(s().unseenAnswers, []);
+});
+
+test("the keys for the next chat go by the list, and in a split view to the other half", async () => {
+  store.setState({ pinnedChatIds: ["A"] });
+  const steps = [];
+  for (const step of [1, 1, 1, 1, -1]) {
+    s().stepChat(step);
+    await settled();
+    steps.push(s().primaryChatId);
+  }
+  assert.deepEqual(steps, ["A", "C", "B", "A", "B"]);
+  await s().pinToSplit("C");
+  const half = composerTarget(s());
+  s().stepChat(1);
+  assert.notEqual(composerTarget(s()), half);
+  assert.deepEqual([s().primaryChatId, s().secondaryChatId].sort(), ["B", "C"]);
+});
+
+test("chosen files are attached, and a problem is told", async () => {
+  const chosen = (name, size) => ({ name, size, arrayBuffer: async () => new ArrayBuffer(size) });
+  answers.addFile = (name) => (name === "a.png" ? Promise.reject("a.png is not a text file") : file(name));
+  await s().openChat("A");
+  await s().attachFiles([chosen("notes.md", 5), chosen("a.png", 5), chosen("huge.log", 2_000_000)]);
+  assert.deepEqual(s().composerFiles.map((f) => f.id), ["notes.md"]);
+  assert.match(s().toastMessage, /a.png is not a text file/);
+  assert.match(s().toastMessage, /huge.log is larger than 1 MB/);
+  assert.equal(calls.filter(([name]) => name === "addFile").length, 2, "the huge one isn't read");
+});
+
+test("a failure says what helps", () => {
+  // As the engine words them
+  for (const [text, said] of [
+    ["LM Studio unreachable: error sending request", /isn't running/],
+    ["The local engine is not reachable: LM Studio isn't installed, or hasn't been opened yet", /isn't installed/],
+    ["LM Studio didn't answer within 300 seconds. Try again", /took too long/],
+    ["LM Studio stopped answering in the middle: nothing came for 90 seconds.", /took too long/],
+    ["LM Studio broke off the answer. Try again.", /broke off/],
+    ["Model `x` is not installed. Installed: y", /isn't on this Mac/],
+    ["X needs about 74.2 GB for 3 chats, and 31.0 GB is free for models.", /enough free memory/],
+    ["X can't load: Y is loaded, and your limit is 1. Unload one first", /Too many models/],
+    ["This message is about 90000 tokens. The model runs with a context of 65536", /more than the model/],
+    ["The prompt filled the model's whole context, leaving no room for an answer", /more than the model/],
+    ["Something new", /The answer failed/],
+  ]) {
+    const failed = explainFailure(`\n**Error:** ${text}`);
+    assert.match(failed.said, said, text);
+    assert.equal(failed.details, text);
+  }
+});
+
+test("a renamed chat from the search keeps its place", () => {
+  event("chat_updated", chat("Z", { updated_at: "2020-01-01" }));
+  assert.deepEqual(s().chats.map((c) => c.id), ["C", "B", "A", "Z"]);
+  event("chat_updated", chat("A", { updated_at: "2026-03-01" }));
+  assert.equal(s().chats[0].id, "A");
+});
+
+test("typing asks for the model once, and an unloaded one stays unloaded", async () => {
+  const asked = () => calls.filter(([name]) => name === "warmModel").map(([, id]) => id);
+  const unloaded = s().models.map((m) => ({ ...m, state: "unloaded" }));
+  store.setState({ models: unloaded, config: { provider_mode: "live" } });
+  type("Hi");
+  assert.deepEqual(asked(), [], "two letters are no message yet");
+  type("Hi there");
+  type("Hi there, you");
+  assert.deepEqual(asked(), ["one"]);
+
+  // Loaded by now, and then unloaded by the user, who types on
+  type("Hi there, you two");
+  assert.deepEqual(asked(), ["one"]);
+  s().setSelectedModelId("two");
+  assert.deepEqual(asked(), ["one", "two"], "another model is another question");
+  type("");
+  type("Something else");
+  assert.deepEqual(asked(), ["one", "two", "two"]);
+
+  // Nothing to do for a loaded one, or without LM Studio
+  type("");
+  store.setState({ models: unloaded.map((m) => ({ ...m, state: "loaded" })) });
+  type("And now");
+  type("");
+  store.setState({ models: unloaded, config: { provider_mode: "mock" } });
+  type("And now");
+  assert.equal(asked().length, 3);
+});
+
+test("a message sent before the models are known waits for them", async () => {
+  const models = s().models;
+  let arrive;
+  answers.listModels = () => new Promise((done) => (arrive = () => done(models)));
+  store.setState({ models: [], modelsPending: true, selectedModelId: null });
+  type("early");
+  const sending = s().sendPrompt("early");
+  await settled();
+  assert.deepEqual(sent(), []);
+  arrive();
+  await sending;
+  assert.equal(s().modelsPending, false);
+  assert.deepEqual(sent().map((t) => [t.prompt, t.model_id]), [["early", "one"]]);
+
+  // A slow LM Studio is no reason to say that no model is installed
+  answers.listModels = () => Promise.reject("LM Studio didn't answer in time");
+  s().startNewChat(null);
+  store.setState({ models: [], modelsPending: true, selectedModelId: null });
+  await s().sendPrompt("again");
+  assert.equal(sent().length, 1);
+  assert.match(s().toastMessage, /didn't answer in time/);
+});
+
+test("the list of models can also come by itself, and keeps the choice", () => {
+  const models = s().models;
+  store.setState({ models: [], modelsPending: true, selectedModelId: "two" });
+  event("models_updated", models);
+  assert.deepEqual([s().modelsPending, s().selectedModelId], [false, "two"]);
+});
+
+test("how long reading takes is kept for a chat that is opened later", () => {
+  const block = { kind: "prompt_eval", data: { pct: 0, expected_ms: 40_000 } };
+  event("stream_block_received", { chat_id: "B", message_id: "B2", block });
+  const live = s().liveTelemetry.B;
+  assert.deepEqual([live.phase, live.expectedMs], ["prefill", 40_000]);
+});
+
+test("times are said in plain words", () => {
+  for (const [ms, expected, said] of [
+    [1900, undefined, ""],
+    [12_000, undefined, "12s"],
+    [125_000, undefined, "2m 5s"],
+    [3000, 12_000, "3s of about 10s"],
+    [40_000, 118_000, "40s of about 2 min"],
+    [150_000, 118_000, "2m 30s, usually about 2 min"],
+  ]) {
+    assert.equal(elapsed(ms, expected), said);
+  }
+});
+
+test("code in pieces is still the same code", () => {
+  const lines = (n) => Array.from({ length: n }, (_, i) => (i % 9 ? `line ${i}` : "")).join("\n");
+  for (const n of [0, 1, 99, 100, 101, 200, 450]) {
+    for (const code of [lines(n), `${lines(n)}\n`]) {
+      const pieces = codePieces(code);
+      assert.equal(pieces.join(""), code);
+      assert.ok(pieces.slice(0, -1).every((p) => p.endsWith("\n") && p.split("\n").length === 101));
+    }
+  }
+  // Only the last piece changes while the answer is written
+  assert.deepEqual(codePieces(`${lines(250)} and`).slice(0, 2), codePieces(lines(250)).slice(0, 2));
+});
+
+test("the sidebar starts with a few models, and then keeps to what is pinned", () => {
+  const model = (id) => ({ id, state: "unloaded" });
+  const config = { main_model: { now: "d" }, bulk_model: { now: "gone" } };
+  store.setState({ models: ["a", "b", "c", "d"].map(model), config });
+  assert.deepEqual(pinnedModels(s()), ["d", "a", "b"], "the main model first, and only installed ones");
+  s().togglePinModel("a");
+  assert.deepEqual(s().pinnedModelIds, ["d", "b"], "the others stay");
+  s().togglePinModel("c");
+  assert.deepEqual(pinnedModels(s()), ["d", "b", "c"]);
+  assert.deepEqual(calls.at(-1), ["setUiState", "pinnedModelIds", ["d", "b", "c"]]);
+  for (const id of ["d", "b", "c"]) s().togglePinModel(id);
+  assert.deepEqual(pinnedModels(s()), [], "none is a choice, too");
+});
+
+test("the switches decide which model answers", async () => {
+  const as = (states) => s().models.map((m) => ({ ...m, state: states[m.id] ?? m.state }));
+  answers.unloadModel = (id) => as({ [id]: "unloaded" });
+  answers.loadModel = (id) => as({ [id]: "loading" });
+  store.setState({ config: { provider_mode: "live" } });
+
+  await s().toggleModelLoaded("one");
+  assert.equal(s().selectedModelId, "two", "the one that is still loaded");
+  await s().toggleModelLoaded("one");
+  assert.equal(s().selectedModelId, "two", "a loaded one stays chosen");
+  event("models_updated", as({ one: "loaded" }));
+
+  await s().toggleModelLoaded("one");
+  await s().toggleModelLoaded("two");
+  assert.equal(s().selectedModelId, "two", "nothing else is there");
+  await s().toggleModelLoaded("one");
+  assert.equal(s().selectedModelId, "one", "turning it on means using it");
+});
+
+test("typing doesn't bring back a model that was switched off", async () => {
+  const warmed = () => calls.filter(([name]) => name === "warmModel").length;
+  const only = (state) => [{ ...fresh.models[0], id: "solo", display_name: "solo", state, reasoning_options: [] }];
+  answers.unloadModel = () => only("unloaded");
+  store.setState({ models: only("loaded"), selectedModelId: "solo", config: { provider_mode: "live" } });
+  await s().toggleModelLoaded("solo");
+  type("a new thought");
+  assert.equal(warmed(), 0);
+  await s().sendPrompt("a new thought");
+  s().startNewChat(null);
+  s().setSelectedModelId("solo");
+  type("");
+  type("and another");
+  assert.equal(warmed(), 1, "sending asked for it again");
+});

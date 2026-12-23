@@ -1,0 +1,981 @@
+pub mod download;
+pub mod stt;
+pub mod tts;
+
+use crate::roles::pick_for_voice;
+use crate::db::{ChatRecord, MessageBlockRecord};
+use crate::events::{AppEvent, EventBus};
+use crate::provider::{ChatMessageInput, ChatStreamRequest, StreamBlock};
+use crate::runner::{StartTurnRequest, answer_limit, estimate_tokens};
+use crate::GlassCore;
+use anyhow::{anyhow, Result};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::VecDeque;
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+use stt::SttWorker;
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::RwLock;
+use tts::TtsWorker;
+use uuid::Uuid;
+
+/// Run key for Quick Q&A, which has no chat of its own.
+pub const QUICK_QA_KEY: &str = "voice-quick-qa";
+
+/// The error of a request that the user stopped. Not worth telling them about.
+const STOPPED: &str = "Stopped";
+const BUSY: &str = "Still working on the last request. Press Stop to cancel it.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceStatus {
+    Standby,
+    Listening,
+    Transcribing,
+    Thinking,
+    Speaking,
+    Muted,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoiceInteraction {
+    pub id: String,
+    pub kind: String, // "announcement" | "status_brief" | "spawn_chat" | "quick_qa"
+    pub transcript: Option<String>,
+    pub reply: String,
+    pub model_id: Option<String>,
+    pub spawned_chat_id: Option<String>,
+    pub open_in_split: bool,
+    pub promotable: bool,
+    /// The reply was invented by the mock engine
+    pub mock: bool,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoiceDirectorSnapshot {
+    pub status: VoiceStatus,
+    pub muted: bool,
+    pub stt_model_present: bool,
+    pub tts_model_present: bool,
+    pub active_runs_watched: usize,
+    pub last_announcement: Option<String>,
+    pub interactions: Vec<VoiceInteraction>,
+}
+
+/// `turn` counts voice requests. A request may only change the status while its own turn is the
+/// latest, so one that was stopped can't end or overwrite the next one.
+struct VoiceState {
+    status: VoiceStatus,
+    turn: u64,
+}
+
+const SPEAK_EVERY: Duration = Duration::from_secs(60);
+/// How long an announcement waits before it looks again whether the user is done talking.
+const HOLD: Duration = Duration::from_secs(2);
+
+/// Agents' jobs that ended and weren't spoken about yet.
+#[derive(Default)]
+struct EndedJobs {
+    finished: u32,
+    failed: u32,
+    last_spoken: Option<tokio::time::Instant>,
+    held_until: Option<tokio::time::Instant>,
+}
+
+impl EndedJobs {
+    fn add(&mut self, status: &str) {
+        match status {
+            "completed" => self.finished += 1,
+            "failed" => self.failed += 1,
+            // Whoever cancelled it knows
+            _ => {}
+        }
+    }
+
+    fn speak_at(&self) -> Option<tokio::time::Instant> {
+        let now = tokio::time::Instant::now();
+        let earliest = self.last_spoken.map(|at| at + SPEAK_EVERY).max(self.held_until);
+        (self.finished + self.failed > 0).then(|| earliest.map_or(now, |at| now.max(at)))
+    }
+
+    /// The user is talking, or waits for an answer.
+    fn hold(&mut self) {
+        self.held_until = Some(tokio::time::Instant::now() + HOLD);
+    }
+
+    fn take_summary(&mut self) -> String {
+        let (finished, failed) = (std::mem::take(&mut self.finished), std::mem::take(&mut self.failed));
+        self.last_spoken = Some(tokio::time::Instant::now());
+        let jobs = |n: u32| if n == 1 { "One local job".to_string() } else { format!("{n} local jobs") };
+        match (finished, failed) {
+            (n, 0) => format!("{} finished.", jobs(n)),
+            (0, n) => format!("{} failed.", jobs(n)),
+            (n, bad) => format!("{} finished, {bad} failed.", jobs(n)),
+        }
+    }
+}
+
+pub struct VoiceDirector {
+    events: EventBus,
+    stt: SttWorker,
+    tts: TtsWorker,
+    state: RwLock<VoiceState>,
+    last_announcement: RwLock<Option<String>>,
+    interactions: RwLock<VecDeque<VoiceInteraction>>,
+}
+
+impl VoiceDirector {
+    pub fn new(events: EventBus, audio_enabled: bool) -> Arc<Self> {
+        Arc::new(Self {
+            events,
+            stt: SttWorker::spawn(),
+            tts: TtsWorker::spawn(audio_enabled),
+            state: RwLock::new(VoiceState {
+                status: VoiceStatus::Standby,
+                turn: 0,
+            }),
+            last_announcement: RwLock::new(None),
+            interactions: RwLock::new(VecDeque::with_capacity(24)),
+        })
+    }
+
+    /// Applies the saved mute setting at launch, before the UI connects.
+    pub fn restore_muted(&self) {
+        self.tts.set_muted(true);
+    }
+
+    /// Re-sends the current state, e.g. after a speech-to-text model was installed.
+    pub async fn refresh(&self, core: &GlassCore) {
+        self.publish_snapshot(core).await;
+    }
+
+    /// Push-to-talk toggle for the system-wide shortcut: first press listens, second one answers.
+    pub async fn toggle_listening(&self, core: Arc<GlassCore>) {
+        let outcome = if self.state.read().await.status == VoiceStatus::Listening {
+            self.stop_listening_and_handle(Arc::clone(&core)).await.map(|_| ())
+        } else {
+            self.start_listening(&core).await.map(|_| ())
+        };
+        self.report(outcome);
+    }
+
+    /// Tells the user about a failure that no screen is waiting for.
+    fn report(&self, outcome: Result<()>) {
+        if let Err(err) = outcome {
+            let message = err.to_string();
+            if message != STOPPED {
+                self.events
+                    .publish(AppEvent::notice(format!("Voice: {message}")));
+            }
+        }
+    }
+
+    /// Changes the status if `turn` is still the latest request.
+    async fn advance(&self, turn: u64, status: VoiceStatus) -> bool {
+        let mut state = self.state.write().await;
+        let current = state.turn == turn;
+        if current {
+            state.status = status;
+        }
+        current
+    }
+
+    async fn check_current(&self, turn: u64) -> Result<()> {
+        if self.state.read().await.turn == turn {
+            Ok(())
+        } else {
+            Err(anyhow!(STOPPED))
+        }
+    }
+
+    /// Ends a turn that failed and passes the error on.
+    async fn fail<T>(&self, core: &GlassCore, turn: u64, err: anyhow::Error) -> Result<T> {
+        if self.advance(turn, VoiceStatus::Standby).await {
+            self.publish_snapshot(core).await;
+        }
+        Err(err)
+    }
+
+    /// Keeps the list of agents' jobs in the voice panel. When the user turned that on, it also
+    /// says aloud that jobs ended, at most once a minute however many there were.
+    pub fn spawn_cockpit_observer(self: &Arc<Self>, core: Weak<GlassCore>) {
+        let director = Arc::clone(self);
+        let mut rx = self.events.subscribe();
+        let mut speaking = self.tts.watch_speaking();
+
+        tokio::spawn(async move {
+            enum Next {
+                Event(Result<AppEvent, RecvError>),
+                Announce,
+                Speech,
+            }
+            let mut ended = EndedJobs::default();
+            loop {
+                let due = ended.speak_at();
+                let next = tokio::select! {
+                    evt = rx.recv() => Next::Event(evt),
+                    Ok(()) = speaking.changed() => Next::Speech,
+                    _ = tokio::time::sleep_until(due.unwrap_or_else(tokio::time::Instant::now)), if due.is_some() => Next::Announce,
+                };
+                let Some(core) = core.upgrade() else { break };
+                let received = match next {
+                    Next::Event(received) => Some(received),
+                    Next::Announce => None,
+                    Next::Speech => {
+                        director.publish_snapshot(&core).await;
+                        continue;
+                    }
+                };
+                let Some(received) = received else {
+                    if director.state.read().await.status != VoiceStatus::Standby {
+                        ended.hold();
+                        continue;
+                    }
+                    let summary = ended.take_summary();
+                    if core.config.read().await.voice_announce_orchestrator
+                        && !director.tts.is_muted()
+                    {
+                        director.tts.speak(summary, false);
+                    }
+                    continue;
+                };
+                match received {
+                    Ok(AppEvent::OrchestratorRequestReceived {
+                        sender_label, model_id, title, ..
+                    }) => {
+                        let model = pretty_model(&model_id);
+                        director
+                            .log_announcement(
+                                &core,
+                                format!("Incoming task from {sender_label} routed to {model}: {title}."),
+                            )
+                            .await;
+                    }
+                    Ok(AppEvent::OrchestratorRequestCompleted {
+                        sender_label, duration_ms, status, ..
+                    }) => {
+                        let text = match status.as_str() {
+                            "completed" => format!(
+                                "Local output finished in {:.1} seconds. Sending back to {sender_label}.",
+                                (duration_ms as f64 / 1000.0).max(0.1)
+                            ),
+                            "cancelled" => format!("The task from {sender_label} was cancelled."),
+                            _ => format!("The task from {sender_label} failed."),
+                        };
+                        if core.config.read().await.voice_announce_orchestrator {
+                            ended.add(&status);
+                        }
+                        director.log_announcement(&core, text).await;
+                    }
+                    Ok(_) => {}
+                    Err(RecvError::Lagged(skipped)) => {
+                        tracing::warn!("Voice Director observer lagged by {skipped} events; continuing");
+                    }
+                    Err(RecvError::Closed) => break,
+                }
+            }
+        });
+    }
+
+    async fn log_announcement(&self, core: &GlassCore, text: String) {
+        *self.last_announcement.write().await = Some(text.clone());
+        self.push_interaction(VoiceInteraction {
+            id: Uuid::new_v4().to_string(),
+            kind: "announcement".to_string(),
+            transcript: None,
+            reply: text,
+            model_id: None,
+            spawned_chat_id: None,
+            open_in_split: false,
+            promotable: false,
+            mock: false,
+            created_at: Utc::now().to_rfc3339(),
+        })
+        .await;
+        self.publish_snapshot(core).await;
+    }
+
+    async fn push_interaction(&self, item: VoiceInteraction) {
+        let mut guard = self.interactions.write().await;
+        if guard.len() >= 20 {
+            guard.pop_back();
+        }
+        guard.push_front(item);
+    }
+
+    pub async fn snapshot(&self, core: &GlassCore) -> VoiceDirectorSnapshot {
+        let muted = self.tts.is_muted();
+        let raw_status = self.state.read().await.status;
+        let status = match raw_status {
+            VoiceStatus::Standby if self.tts.is_speaking() => VoiceStatus::Speaking,
+            VoiceStatus::Standby if muted => VoiceStatus::Muted,
+            other => other,
+        };
+        let stt_model = core.config.read().await.current_profile().voice_stt_model;
+        let stt_model_present = SttWorker::resolve_whisper_model(&stt_model).is_some();
+        let active_runs_watched = core.get_active_runs().await.len();
+
+        VoiceDirectorSnapshot {
+            status,
+            muted,
+            stt_model_present,
+            tts_model_present: tts::voice_model_present(),
+            active_runs_watched,
+            last_announcement: self.last_announcement.read().await.clone(),
+            interactions: self.interactions.read().await.iter().cloned().collect(),
+        }
+    }
+
+    async fn publish_snapshot(&self, core: &GlassCore) {
+        let snap = self.snapshot(core).await;
+        self.events.publish(AppEvent::VoiceStateUpdated(snap));
+    }
+
+    pub async fn set_muted(&self, core: &GlassCore, muted: bool) -> VoiceDirectorSnapshot {
+        self.tts.set_muted(muted);
+        let snap = self.snapshot(core).await;
+        self.events.publish(AppEvent::VoiceStateUpdated(snap.clone()));
+        snap
+    }
+
+    /// Stops listening, speech and any Quick Q&A answer still being generated.
+    pub async fn stop_speaking(&self, core: &GlassCore) -> VoiceDirectorSnapshot {
+        {
+            let mut state = self.state.write().await;
+            state.turn += 1;
+            state.status = VoiceStatus::Standby;
+        }
+        self.tts.stop();
+        self.stt.cancel_capture();
+        core.cancel_run(QUICK_QA_KEY).await;
+        let snap = self.snapshot(core).await;
+        self.events.publish(AppEvent::VoiceStateUpdated(snap.clone()));
+        snap
+    }
+
+    pub async fn start_listening(&self, core: &Arc<GlassCore>) -> Result<VoiceDirectorSnapshot> {
+        // Checked first: otherwise the user finds out only after speaking
+        let stt_model = core.config.read().await.current_profile().voice_stt_model;
+        if SttWorker::resolve_whisper_model(&stt_model).is_none() {
+            return Err(anyhow!(
+                "Speech input needs a model first. Download it in Settings > Voice, or type your request."
+            ));
+        }
+        let turn = {
+            let mut state = self.state.write().await;
+            match state.status {
+                VoiceStatus::Listening | VoiceStatus::Transcribing | VoiceStatus::Thinking => {
+                    return Err(anyhow!(BUSY));
+                }
+                _ => {}
+            }
+            state.turn += 1;
+            state.status = VoiceStatus::Listening;
+            state.turn
+        };
+        self.tts.stop();
+        if let Err(err) = self.stt.start_capture().await {
+            return self.fail(core, turn, anyhow!(err)).await;
+        }
+        if self.check_current(turn).await.is_err() {
+            // Stopped while the microphone was still opening
+            self.stt.cancel_capture();
+        }
+
+        let weak = Arc::downgrade(core);
+        tokio::spawn(async move {
+            tokio::time::sleep(stt::MAX_CAPTURE).await;
+            let Some(core) = weak.upgrade() else { return };
+            let still_listening = {
+                let state = core.voice.state.read().await;
+                state.turn == turn && state.status == VoiceStatus::Listening
+            };
+            if still_listening {
+                let outcome = core
+                    .voice
+                    .stop_listening_and_handle(Arc::clone(&core))
+                    .await;
+                core.voice.report(outcome.map(|_| ()));
+            }
+        });
+
+        let snap = self.snapshot(core).await;
+        self.events.publish(AppEvent::VoiceStateUpdated(snap.clone()));
+        Ok(snap)
+    }
+
+    pub async fn stop_listening_and_handle(
+        &self,
+        core: Arc<GlassCore>,
+    ) -> Result<VoiceInteraction> {
+        let turn = {
+            let mut state = self.state.write().await;
+            if state.status != VoiceStatus::Listening {
+                return Err(anyhow!(STOPPED));
+            }
+            state.status = VoiceStatus::Transcribing;
+            state.turn
+        };
+        self.publish_snapshot(&core).await;
+
+        let stt_model = core.config.read().await.current_profile().voice_stt_model;
+        let heard = match self.stt.stop_and_transcribe(stt_model).await {
+            Ok(t) if t.trim().is_empty() => Err(anyhow!("No speech was recognized")),
+            Ok(t) => Ok(t),
+            Err(err) => Err(anyhow!(err)),
+        };
+        match heard {
+            Ok(transcript) => {
+                if !self.advance(turn, VoiceStatus::Thinking).await {
+                    return Err(anyhow!(STOPPED));
+                }
+                self.run_directive(core, transcript.trim().to_string(), turn)
+                    .await
+            }
+            Err(err) => self.fail(&core, turn, err).await,
+        }
+    }
+
+    /// Handles a typed request: a question about what is running, a new chat, or a quick question.
+    pub async fn handle_directive(
+        &self,
+        core: Arc<GlassCore>,
+        transcript: String,
+    ) -> Result<VoiceInteraction> {
+        let cleaned = transcript.trim().to_string();
+        if cleaned.is_empty() {
+            return Err(anyhow!("Empty directive"));
+        }
+        let turn = {
+            let mut state = self.state.write().await;
+            match state.status {
+                VoiceStatus::Transcribing | VoiceStatus::Thinking => return Err(anyhow!(BUSY)),
+                // Typing instead of speaking after all
+                VoiceStatus::Listening => self.stt.cancel_capture(),
+                _ => {}
+            }
+            state.turn += 1;
+            state.status = VoiceStatus::Thinking;
+            state.turn
+        };
+        self.run_directive(core, cleaned, turn).await
+    }
+
+    /// Call with the status already set to `Thinking` for `turn`.
+    async fn run_directive(
+        &self,
+        core: Arc<GlassCore>,
+        text: String,
+        turn: u64,
+    ) -> Result<VoiceInteraction> {
+        self.publish_snapshot(&core).await;
+        let lower = text.to_lowercase();
+        let result = if is_status_query(&lower) {
+            Ok(self.answer_live_status(&core, text).await)
+        } else if is_spawn_command(&lower) {
+            self.spawn_chat_from_voice(&core, text, turn).await
+        } else {
+            self.answer_quick_research(&core, text, turn).await
+        };
+        let interaction = match result {
+            Ok(i) => i,
+            Err(err) => return self.fail(&core, turn, err).await,
+        };
+
+        self.push_interaction(interaction.clone()).await;
+        let current = self.advance(turn, VoiceStatus::Standby).await;
+        if current && !self.tts.is_muted() {
+            self.tts.speak(spoken_excerpt(&interaction.reply, 240), true);
+        }
+        self.publish_snapshot(&core).await;
+        Ok(interaction)
+    }
+
+    async fn answer_live_status(&self, core: &GlassCore, transcript: String) -> VoiceInteraction {
+        let active = core.get_active_runs().await;
+        let models = core.list_models().await.unwrap_or_default();
+        let loaded_names: Vec<String> = models
+            .iter()
+            .filter(|m| m.state == crate::provider::ModelState::Loaded)
+            .map(|m| m.display_name.clone())
+            .collect();
+
+        let reply = if active.is_empty() {
+            if loaded_names.is_empty() {
+                "All local runs are idle and no models are currently loaded in unified memory."
+                    .to_string()
+            } else {
+                format!(
+                    "No streams are actively running right now. {} {} loaded and ready.",
+                    loaded_names.join(", "),
+                    if loaded_names.len() == 1 { "is" } else { "are" }
+                )
+            }
+        } else {
+            let summaries: Vec<String> = active
+                .iter()
+                .map(|r| {
+                    let who = pretty_caller(&r.origin);
+                    let secs = (r.elapsed_ms as f64 / 1000.0).max(0.1);
+                    let tool_note = r
+                        .current_tool
+                        .as_ref()
+                        .map(|t| format!(" running `{t}`"))
+                        .unwrap_or_default();
+                    format!(
+                        "{who} on {} ({}{tool_note}, {secs:.1}s, {} tok): \"{}\"",
+                        pretty_model(&r.model_id),
+                        r.phase.replace('_', " "),
+                        r.output_tokens,
+                        r.title
+                    )
+                })
+                .collect();
+            format!(
+                "{} active {} running: {}.",
+                active.len(),
+                if active.len() == 1 { "stream is" } else { "streams are" },
+                summaries.join("; ")
+            )
+        };
+
+        VoiceInteraction {
+            id: Uuid::new_v4().to_string(),
+            kind: "status_brief".to_string(),
+            transcript: Some(transcript),
+            reply,
+            model_id: None,
+            spawned_chat_id: None,
+            open_in_split: false,
+            promotable: false,
+            mock: false,
+            created_at: Utc::now().to_rfc3339(),
+        }
+    }
+
+    async fn spawn_chat_from_voice(
+        &self,
+        core: &Arc<GlassCore>,
+        transcript: String,
+        turn: u64,
+    ) -> Result<VoiceInteraction> {
+        let models = core.list_models_waking().await?;
+        self.check_current(turn).await?;
+        let active_before = core.get_active_runs().await.len();
+        let ready_model = pick_for_voice(&*core.config.read().await, &models);
+        let chosen_model = match_requested_model(&transcript, &models)
+            .or_else(|| ready_model.map(|m| m.id.clone()))
+            .or_else(|| models.first().map(|m| m.id.clone()))
+            .ok_or_else(|| {
+                anyhow!("No local models available yet. Start LM Studio or pull a model in Model Shop.")
+            })?;
+
+        let folder = if transcript.to_lowercase().contains("coding")
+            || transcript.to_lowercase().contains("test")
+            || transcript.to_lowercase().contains("refactor")
+        {
+            Some("coding".to_string())
+        } else if transcript.to_lowercase().contains("writing")
+            || transcript.to_lowercase().contains("draft")
+        {
+            Some("writing".to_string())
+        } else {
+            None
+        };
+
+        let (started, _done_rx) = core
+            .start_chat_turn(StartTurnRequest {
+                chat_id: None,
+                title: None,
+                origin: "voice".to_string(),
+                sender_label: Some("Voice Director".to_string()),
+                model_id: chosen_model.clone(),
+                prompt: transcript.clone(),
+                context: Some("Spawned autonomously by Voice Director".to_string()),
+                folder_id: folder,
+                tools_enabled: true,
+                ..Default::default()
+            })
+            .await?;
+
+        let open_in_split = active_before >= 1;
+        self.events.publish(AppEvent::VoiceChatSpawned {
+            chat_id: started.chat.id.clone(),
+            open_in_split,
+        });
+
+        let reply = if open_in_split {
+            format!(
+                "Started a new chat with {} and opened Split-View alongside your active run.",
+                pretty_model(&chosen_model)
+            )
+        } else {
+            format!(
+                "Started a new local chat with {}.",
+                pretty_model(&chosen_model)
+            )
+        };
+
+        Ok(VoiceInteraction {
+            id: Uuid::new_v4().to_string(),
+            kind: "spawn_chat".to_string(),
+            transcript: Some(transcript),
+            reply,
+            model_id: Some(chosen_model),
+            spawned_chat_id: Some(started.chat.id),
+            open_in_split,
+            promotable: false,
+            mock: false,
+            created_at: Utc::now().to_rfc3339(),
+        })
+    }
+
+    async fn answer_quick_research(
+        &self,
+        core: &Arc<GlassCore>,
+        transcript: String,
+        turn: u64,
+    ) -> Result<VoiceInteraction> {
+        let models = core.list_models_waking().await?;
+        self.check_current(turn).await?;
+        let fast_model = pick_for_voice(&*core.config.read().await, &models)
+            .or_else(|| {
+                models.iter().min_by(|a, b| {
+                    a.size_gb
+                        .partial_cmp(&b.size_gb)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+            })
+            .map(|m| m.id.clone())
+            .ok_or_else(|| {
+                anyhow!("No local models available for Voice Quick Q&A.")
+            })?;
+
+        let (run, mut stop_rx) = core
+            .runner
+            .begin_aux_run(QUICK_QA_KEY, &transcript, "voice", &fast_model)
+            .await?;
+        let answer = tokio::select! {
+            biased;
+            _ = &mut stop_rx => Err(anyhow!(STOPPED)),
+            res = self.stream_quick_answer(core, &fast_model, &transcript) => res,
+        };
+        core.runner.end_aux_run(run).await;
+        let answer = answer?;
+
+        Ok(VoiceInteraction {
+            id: Uuid::new_v4().to_string(),
+            kind: "quick_qa".to_string(),
+            transcript: Some(transcript),
+            reply: answer,
+            model_id: Some(fast_model),
+            spawned_chat_id: None,
+            open_in_split: false,
+            promotable: true,
+            mock: core.active_provider().await.is_mock(),
+            created_at: Utc::now().to_rfc3339(),
+        })
+    }
+
+    async fn stream_quick_answer(
+        &self,
+        core: &Arc<GlassCore>,
+        fast_model: &str,
+        transcript: &str,
+    ) -> Result<String> {
+        let context = core.ensure_model_ready_for_inference(fast_model).await?;
+
+        let provider = core.active_provider().await;
+        let mut rx = provider
+            .stream_chat(ChatStreamRequest {
+                chat_id: QUICK_QA_KEY.to_string(),
+                model_id: fast_model.to_string(),
+                messages: vec![ChatMessageInput {
+                    role: "user".to_string(),
+                    content: transcript.to_string(),
+                }],
+                max_tokens: Some(answer_limit(estimate_tokens(transcript), context)),
+                origin: "voice".to_string(),
+                ..Default::default()
+            })
+            .await?;
+
+        let mut answer = String::new();
+        let mut thought = String::new();
+        while let Some(block) = rx.recv().await {
+            match block {
+                StreamBlock::ThoughtDelta(delta) => thought.push_str(&delta),
+                StreamBlock::ReasoningWasAnswer => answer = std::mem::take(&mut thought),
+                StreamBlock::TextDelta(delta) => answer.push_str(&delta),
+                StreamBlock::Error(msg) => return Err(anyhow!(msg)),
+                _ => {}
+            }
+        }
+        if answer.trim().is_empty() {
+            answer = "The local model returned no text for that question.".to_string();
+        }
+        Ok(answer)
+    }
+
+    /// Promotes an ephemeral Quick Research Q&A card into a persisted SQLite chat thread.
+    pub async fn promote_qa_to_chat(
+        &self,
+        core: &GlassCore,
+        interaction_id: &str,
+    ) -> Result<ChatRecord> {
+        let found = self
+            .interactions
+            .read()
+            .await
+            .iter()
+            .find(|i| i.id == interaction_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("Voice interaction not found: {interaction_id}"))?;
+
+        let prompt = found
+            .transcript
+            .clone()
+            .unwrap_or_else(|| "Voice Director Research".to_string());
+        let model_id = found
+            .model_id
+            .clone()
+            .ok_or_else(|| anyhow!("That answer has no model recorded, so it can't become a chat"))?;
+
+        let chat_id = Uuid::new_v4().to_string();
+        let title = if prompt.chars().count() <= 46 {
+            prompt.clone()
+        } else {
+            let mut s: String = prompt.chars().take(45).collect();
+            s.push('…');
+            s
+        };
+
+        let chat = core
+            .db
+            .create_chat(
+                &chat_id,
+                &title,
+                "voice",
+                Some("Voice Director"),
+                Some("research"),
+                &model_id,
+                "completed",
+            )
+            .await?;
+
+        let u_id = Uuid::new_v4().to_string();
+        core.db.insert_message(&u_id, &chat.id, "user").await?;
+        core.db
+            .upsert_block(&MessageBlockRecord {
+                id: Uuid::new_v4().to_string(),
+                message_id: u_id,
+                seq_index: 0,
+                block_type: "text".to_string(),
+                content: prompt,
+                metadata_json: json!({ "origin": "voice", "promoted": true }).to_string(),
+            })
+            .await?;
+
+        let a_id = Uuid::new_v4().to_string();
+        core.db.insert_answer(&a_id, &chat.id, &model_id).await?;
+        core.db.set_outcome(&a_id, "completed").await?;
+        core.db
+            .upsert_block(&MessageBlockRecord {
+                id: Uuid::new_v4().to_string(),
+                message_id: a_id,
+                seq_index: 0,
+                block_type: "text".to_string(),
+                content: found.reply.clone(),
+                metadata_json: json!({ "promoted_from_voice": true, "mock": found.mock }).to_string(),
+            })
+            .await?;
+
+        // Mark interaction promoted
+        if let Some(item) = self
+            .interactions
+            .write()
+            .await
+            .iter_mut()
+            .find(|i| i.id == interaction_id)
+        {
+            item.promotable = false;
+            item.spawned_chat_id = Some(chat.id.clone());
+        }
+
+        self.events.publish(AppEvent::ChatUpdated(chat.clone()));
+        self.publish_snapshot(core).await;
+        Ok(chat)
+    }
+
+    pub async fn shutdown_async(&self) {
+        self.stt.signal_shutdown();
+        self.tts.signal_shutdown();
+        let stt_h = self.stt.take_handle();
+        let tts_h = self.tts.take_handle();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            tokio::task::spawn_blocking(move || {
+                if let Some(h) = stt_h {
+                    let _ = h.join();
+                }
+                if let Some(h) = tts_h {
+                    let _ = h.join();
+                }
+            }),
+        )
+        .await;
+    }
+
+    pub fn shutdown(&self) {
+        self.stt.shutdown();
+        self.tts.shutdown();
+    }
+}
+
+fn is_status_query(lower: &str) -> bool {
+    lower.contains("what's running")
+        || lower.contains("whats running")
+        || lower.contains("what is running")
+        || lower.contains("active runs")
+        || lower.contains("which models are loaded")
+        || lower.contains("status of ")
+        || lower.contains("cockpit status")
+        || lower.contains("run status")
+        || lower.contains("my progress")
+        || lower.contains("refactor going")
+        || lower.contains("task going")
+        || lower.contains("how's neon")
+        || lower.contains("how is neon")
+        || lower.contains("how's claude")
+        || lower.contains("how is claude")
+        || lower.trim() == "status"
+}
+
+fn is_spawn_command(lower: &str) -> bool {
+    lower.starts_with("start ")
+        || lower.starts_with("open ")
+        || lower.starts_with("launch ")
+        || lower.starts_with("spin up")
+        || lower.starts_with("create a ")
+        || lower.contains("new chat")
+        || lower.contains("coding chat")
+        || lower.contains("research chat")
+}
+
+fn match_requested_model(
+    transcript: &str,
+    models: &[crate::provider::ModelInfo],
+) -> Option<String> {
+    let lower = transcript.to_lowercase();
+    for m in models {
+        let id_l = m.id.to_lowercase();
+        let name_l = m.display_name.to_lowercase();
+        if lower.contains(&id_l) || lower.contains(&name_l) {
+            return Some(m.id.clone());
+        }
+        if lower.contains("qwen4") && id_l.contains("qwen4") {
+            return Some(m.id.clone());
+        }
+        if lower.contains("qwen3") && id_l.contains("qwen3") {
+            return Some(m.id.clone());
+        }
+        if lower.contains("coder") && id_l.contains("coder") {
+            return Some(m.id.clone());
+        }
+        if lower.contains("mistral") && id_l.contains("mistral") {
+            return Some(m.id.clone());
+        }
+        if lower.contains("gemma") && id_l.contains("gemma") {
+            return Some(m.id.clone());
+        }
+    }
+    None
+}
+
+fn pretty_caller(origin: &str) -> &str {
+    match origin {
+        "neon" => "Neon",
+        "claude" => "Claude",
+        "voice" => "Voice",
+        "agent" => "Another agent",
+        _ => "Manual chat",
+    }
+}
+
+fn pretty_model(model_id: &str) -> String {
+    model_id
+        .replace("-mlx", "")
+        .replace("-4bit", "")
+        .replace("-fp8", "")
+        .replace('-', " ")
+}
+
+fn spoken_excerpt(text: &str, max_chars: usize) -> String {
+    let clean = text
+        .replace("```", " ")
+        .replace("###", "")
+        .replace("##", "")
+        .replace("**", "")
+        .replace('`', "");
+    let compact: String = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.chars().count() <= max_chars {
+        compact
+    } else {
+        compact.chars().take(max_chars).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn many_jobs_are_spoken_about_once_a_minute() {
+        let mut ended = EndedJobs::default();
+        assert!(ended.speak_at().is_none());
+        ended.add("cancelled");
+        assert!(ended.speak_at().is_none());
+        ended.add("completed");
+        let start = tokio::time::Instant::now();
+        assert_eq!(ended.speak_at(), Some(start), "the first one is spoken at once");
+        assert_eq!(ended.take_summary(), "One local job finished.");
+
+        for status in ["completed", "failed", "completed", "completed"] {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            ended.add(status);
+        }
+        assert_eq!(ended.speak_at(), Some(start + SPEAK_EVERY));
+        assert_eq!(ended.take_summary(), "3 local jobs finished, 1 failed.");
+        assert!(ended.speak_at().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_announcement_waits_while_the_user_talks() {
+        let mut ended = EndedJobs::default();
+        ended.add("completed");
+        ended.hold();
+        let now = tokio::time::Instant::now();
+        assert_eq!(ended.speak_at(), Some(now + HOLD));
+        tokio::time::sleep(HOLD).await;
+        assert_eq!(ended.speak_at(), Some(now + HOLD));
+        assert_eq!(ended.take_summary(), "One local job finished.");
+    }
+
+    #[tokio::test]
+    async fn talking_shows_and_can_be_stopped() {
+        let dir = std::env::temp_dir().join(format!("glassroom_voice_{}", Uuid::new_v4()));
+        let core = GlassCore::with_paths(crate::config::AppConfig::default(), &dir.join("g.db"))
+            .await
+            .unwrap();
+        core.voice.tts.pretend_speaking();
+        assert_eq!(core.voice.snapshot(&core).await.status, VoiceStatus::Speaking);
+        assert_eq!(core.voice.stop_speaking(&core).await.status, VoiceStatus::Standby);
+        // Asked for before the stop, ready only after it
+        let before = 0;
+        assert!(!core.voice.tts.may_speak(before));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

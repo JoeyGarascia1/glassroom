@@ -1,0 +1,261 @@
+/* GLASSROOM — True macOS Tahoe Liquid Glass Tokens (Single-Stack Translucent Vibrancy)
+ *
+ * Layer 0 is Apple's native NSGlassEffectView (Regular) synchronized with NSWindow.appearance
+ * via `set_window_theme`. Never double-stack high-alpha layers; keep the root canvas nearly
+ * transparent so native OS frosted glass breathes cleanly through the sidebar and chat stage.
+ */
+
+:root {
+  color-scheme: light;
+
+  /* Layer 0: 100% Pure Native macOS NSGlassEffectView (.clear) — zero cloudy veil */
+  --bg-canvas: transparent;
+
+  /* Layer 1: Crystal-Clear Structural Surfaces (single-stack optical glass, never milky) */
+  --bg-rail: transparent;
+  --bg-sidebar: rgba(255, 255, 255, 0.14);
+
+  /* Layer 2: Interactive Surfaces & Sheer Etched Wells */
+  --bg-card: rgba(255, 255, 255, 0.22);
+  --bg-card-hover: rgba(255, 255, 255, 0.42);
+  --bg-subtle: rgba(255, 255, 255, 0.16);
+  --bg-subtle-hover: rgba(255, 255, 255, 0.30);
+  --bg-input: rgba(255, 255, 255, 0.18);
+  --bg-recessed: rgba(15, 23, 42, 0.045);
+
+  /* Sharp high-contrast ink + subtle luminous glass halo for legibility on pure clear glass */
+  --ink-primary: rgba(10, 13, 20, 0.95);
+  --ink-secondary: rgba(16, 23, 36, 0.88);
+  --ink-muted: rgba(24, 34, 52, 0.80);
+  --ink-inverse: #ffffff;
+  --glass-text-halo: 0 1px 12px rgba(255, 255, 255, 0.62);
+
+  /* Crisp Specular Crystal Hairlines */
+  --border-hairline: rgba(15, 23, 42, 0.09);
+  --border-strong: rgba(15, 23, 42, 0.16);
+  --sidebar-border: rgba(255, 255, 255, 0.58);
+  --sidebar-shadow:
+    0 10px 30px rgba(15, 23, 42, 0.07),
+    0 1px 2px rgba(15, 23, 42, 0.04),
+    inset 0 1px 0.5px rgba(255, 255, 255, 0.90),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.28);
+
+  /* The one layer behind the whole window. How much of it there is follows the Clarity setting */
+  --veil-color: #ffffff;
+  --veil: 67%;
+
+  /* Semantic accents, dark enough for text on any wallpaper. Dots use the brighter ones */
+  --dot-sage: #0b8559;
+  --dot-rose: #cc2233;
+  --dot-cobalt: #1d5bd6;
+  --dot-amber: #cf6f08;
+  --accent-sage: #085c3c;
+  --accent-sage-soft: rgba(11, 133, 89, 0.14);
+  --accent-amber: #704200;
+  --accent-amber-soft: rgba(184, 98, 6, 0.14);
+  --accent-cobalt: #1646aa;
+  --accent-cobalt-soft: rgba(29, 91, 214, 0.13);
+  --accent-violet: #5824b4;
+  --accent-violet-soft: rgba(107, 47, 214, 0.13);
+  --accent-rose: #a01828;
+  --accent-rose-soft: rgba(204, 34, 51, 0.13);
+
+  /* Floating Optical Clear Liquid Glass Controls (Composer Dock, Drawers) */
+  --glass-bg: rgba(255, 255, 255, 0.18);
+  --glass-border: rgba(255, 255, 255, 0.72);
+  --glass-specular: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.68) 0%,
+    rgba(255, 255, 255, 0.14) 38%,
+    rgba(255, 255, 255, 0) 100%
+  );
+  --glass-pill-active: rgba(255, 255, 255, 0.68);
+  --glass-pill-shadow:
+    0 2px 10px rgba(15, 23, 42, 0.08),
+    inset 0 1px 0 rgba(255, 255, 255, 0.95),
+    inset 0 -1px 1px rgba(255, 255, 255, 0.35);
+  --glass-shadow:
+    0 14px 36px rgba(15, 23, 42, 0.10),
+    0 2px 8px rgba(15, 23, 42, 0.05),
+    inset 0 1px 0.5px rgba(255, 255, 255, 0.94),
+    inset 0 -1px 1.5px rgba(255, 255, 255, 0.32);
+  --cursor-light: radial-gradient(
+    closest-side,
+    rgba(255, 255, 255, 0.85),
+    rgba(255, 255, 255, 0.4) 42%,
+    transparent
+  );
+
+  /* Apple Activity Monitor Memory Pressure Tokens (Light) */
+  --pressure-ok: #24ad46;
+  --pressure-ok-stroke: #1c963b;
+  --pressure-ok-fill-top: rgba(52, 199, 89, 0.40);
+  --pressure-ok-fill-bot: rgba(52, 199, 89, 0.06);
+  --pressure-warn: #d47e00;
+  --pressure-warn-stroke: #bd6f00;
+  --pressure-warn-fill-top: rgba(245, 166, 35, 0.42);
+  --pressure-warn-fill-bot: rgba(245, 166, 35, 0.07);
+  --pressure-crit: #dc2620;
+  --pressure-crit-stroke: #c41d17;
+  --pressure-crit-fill-top: rgba(255, 59, 48, 0.44);
+  --pressure-crit-fill-bot: rgba(255, 59, 48, 0.07);
+
+  --blob-1: rgba(147, 197, 253, 0.30);
+  --blob-2: rgba(167, 243, 208, 0.24);
+  --blob-3: rgba(253, 230, 138, 0.20);
+
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+  --font-display: -apple-system, BlinkMacSystemFont, "SF Pro Display", system-ui, sans-serif;
+  --font-mono: "SF Mono", ui-monospace, Menlo, Monaco, Consolas, monospace;
+
+  /* What lies over text is solid, or a trace of the text shows through */
+  --bg-drawer: rgb(247, 248, 252);
+  --rail-width: 62px;
+  --sidebar-width: 294px;
+  /* Chat text as wide as the message box, and paragraphs about 75 characters */
+  --column: 720px;
+  --measure: 580px;
+  --spring-apple: cubic-bezier(0.34, 1.2, 0.64, 1);
+  --ease-smooth: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* Layer 0: 100% Pure Native Dark Crystal NSGlassEffectView (.clear) — zero dark fog */
+  --bg-canvas: transparent;
+
+  /* Layer 1: Sheer Crystal Glass (never muddy gray) */
+  --bg-rail: transparent;
+  --bg-sidebar: rgba(255, 255, 255, 0.035);
+  --bg-drawer: rgb(24, 27, 36);
+
+  /* Layer 2: Interactive Surfaces & Sheer Etched Wells */
+  --bg-card: rgba(255, 255, 255, 0.055);
+  --bg-card-hover: rgba(255, 255, 255, 0.105);
+  --bg-subtle: rgba(255, 255, 255, 0.05);
+  --bg-subtle-hover: rgba(255, 255, 255, 0.10);
+  --bg-input: rgba(0, 0, 0, 0.16);
+  --bg-recessed: rgba(0, 0, 0, 0.16);
+
+  /* Pure Crisp White Ink + Subtle Dark Contrast Halo */
+  --ink-primary: rgba(255, 255, 255, 0.97);
+  --ink-secondary: rgba(255, 255, 255, 0.88);
+  --ink-muted: rgba(255, 255, 255, 0.80);
+  --ink-inverse: #0b0e14;
+  --glass-text-halo: 0 1px 10px rgba(0, 0, 0, 0.55);
+
+  --border-hairline: rgba(255, 255, 255, 0.11);
+  --border-strong: rgba(255, 255, 255, 0.22);
+  --sidebar-border: rgba(255, 255, 255, 0.18);
+  --sidebar-shadow:
+    0 12px 36px rgba(0, 0, 0, 0.26),
+    inset 0 1px 0.5px rgba(255, 255, 255, 0.28),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.08);
+
+  --veil-color: rgb(16, 20, 30);
+  --dot-sage: #5de4a5;
+  --dot-rose: #ff7b8e;
+  --dot-cobalt: #7db6ff;
+  --dot-amber: #ffbe55;
+  --accent-sage: #5de4a5;
+  --accent-sage-soft: rgba(93, 228, 165, 0.18);
+  --accent-amber: #ffbe55;
+  --accent-amber-soft: rgba(255, 190, 85, 0.18);
+  --accent-cobalt: #9cc8ff;
+  --accent-cobalt-soft: rgba(125, 182, 255, 0.19);
+  --accent-violet: #c7a9ff;
+  --accent-violet-soft: rgba(199, 169, 255, 0.19);
+  --accent-rose: #ff9cab;
+  --accent-rose-soft: rgba(255, 123, 142, 0.19);
+
+  /* Floating Optical Clear Liquid Glass Controls (Dark) */
+  --glass-bg: rgba(255, 255, 255, 0.06);
+  --glass-border: rgba(255, 255, 255, 0.24);
+  --glass-specular: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.26) 0%,
+    rgba(255, 255, 255, 0.05) 38%,
+    rgba(255, 255, 255, 0) 100%
+  );
+  --glass-pill-active: rgba(255, 255, 255, 0.16);
+  --glass-pill-shadow:
+    0 3px 12px rgba(0, 0, 0, 0.26),
+    inset 0 1px 0 rgba(255, 255, 255, 0.38),
+    inset 0 -1px 1px rgba(255, 255, 255, 0.12);
+  --glass-shadow:
+    0 16px 40px rgba(0, 0, 0, 0.30),
+    0 3px 10px rgba(0, 0, 0, 0.18),
+    inset 0 1px 0.5px rgba(255, 255, 255, 0.32),
+    inset 0 -1px 1.5px rgba(255, 255, 255, 0.10);
+  --cursor-light: radial-gradient(
+    closest-side,
+    rgba(206, 224, 255, 0.24),
+    rgba(206, 224, 255, 0.1) 42%,
+    transparent
+  );
+
+  /* Apple Activity Monitor Memory Pressure Tokens (Dark — exact macOS colors) */
+  --pressure-ok: #30d158;
+  --pressure-ok-stroke: #30d158;
+  --pressure-ok-fill-top: rgba(48, 209, 88, 0.44);
+  --pressure-ok-fill-bot: rgba(48, 209, 88, 0.06);
+  --pressure-warn: #ffd60a;
+  --pressure-warn-stroke: #ffd60a;
+  --pressure-warn-fill-top: rgba(255, 214, 10, 0.42);
+  --pressure-warn-fill-bot: rgba(255, 214, 10, 0.06);
+  --pressure-crit: #ff453a;
+  --pressure-crit-stroke: #ff453a;
+  --pressure-crit-fill-top: rgba(255, 69, 58, 0.46);
+  --pressure-crit-fill-bot: rgba(255, 69, 58, 0.07);
+
+  --blob-1: rgba(96, 165, 250, 0.16);
+  --blob-2: rgba(52, 211, 153, 0.14);
+  --blob-3: rgba(251, 191, 36, 0.11);
+}
+
+/* macOS Accessibility: Reduce Transparency. WebKit has no media query for it, so the app reads the
+   setting and marks the page. */
+[data-reduce-transparency] {
+  --bg-canvas: #eef0f6;
+  --bg-sidebar: #f7f8fc;
+  --bg-drawer: #f7f8fc;
+  --glass-bg: #ffffff;
+}
+[data-theme="dark"][data-reduce-transparency] {
+  --bg-canvas: #14161d;
+  --bg-sidebar: #1c1f29;
+  --bg-drawer: #1c1f29;
+  --glass-bg: #232734;
+}
+[data-reduce-transparency] .liquid-glass,
+[data-reduce-transparency] .mission-sidebar {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+/* macOS Accessibility: Increase Contrast */
+@media (prefers-contrast: more) {
+  :root {
+    --bg-canvas: #ffffff;
+    --bg-sidebar: #ffffff;
+    --bg-drawer: #ffffff;
+    --glass-bg: #ffffff;
+      --ink-primary: #000000;
+    --ink-secondary: rgba(0, 0, 0, 0.88);
+    --ink-muted: rgba(0, 0, 0, 0.88);
+    --border-hairline: rgba(0, 0, 0, 0.45);
+    --border-strong: rgba(0, 0, 0, 0.7);
+  }
+  [data-theme="dark"] {
+    --bg-canvas: #000000;
+    --bg-sidebar: #0b0d12;
+    --bg-drawer: #0b0d12;
+    --glass-bg: #14171f;
+      --ink-primary: #ffffff;
+    --ink-secondary: rgba(255, 255, 255, 0.9);
+    --ink-muted: rgba(255, 255, 255, 0.9);
+    --border-hairline: rgba(255, 255, 255, 0.5);
+    --border-strong: rgba(255, 255, 255, 0.75);
+  }
+}

@@ -1,0 +1,319 @@
+//! Reads how much memory a model's context takes from the model's own `config.json`.
+//!
+//! LM Studio's API gives a model's size but not its attention layout, and the size classes in
+//! `sizing` are far off for models that keep only some of their layers in full. MLX models have the
+//! file next to their weights; a GGUF model has none and keeps the size class.
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+
+/// Context memory of one job: what every token adds, and what is there however long it gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextLayout {
+    pub bytes_per_token: u32,
+    pub fixed_bytes: u64,
+    /// What reading a prompt takes for a moment, for every token already in the context
+    pub read_bytes_per_token: u32,
+    /// Freed memory the engine doesn't hand back while jobs run, see `INDEX_PILE`
+    pub pile_bytes_per_token: u32,
+}
+
+/// Qwen4's full layers keep a search index next to the context. MLX copies the whole index for each
+/// new token and drops the old copies only every 512 tokens. The pile is this many times the index,
+/// times jobs x (jobs + 1), which fits 2, 6, 12 and 22 GB for one to four jobs of 48,000 tokens.
+/// Scaled up from small arrays, never measured on the model.
+const INDEX_PILE: u64 = 9;
+
+/// MLX reads a prompt in pieces of this many tokens.
+const READ_STEP: u64 = 2048;
+
+/// Head sizes for which MLX has a fast path. With any other it writes out a score for each new
+/// token against each earlier one, two bytes per head. Measured with MLX 0.32.5.
+const FAST_HEAD_SIZES: [u64; 5] = [64, 72, 80, 96, 128];
+
+/// The layout of an installed model, found by its LM Studio key and its size on disk.
+pub fn of_installed(key: &str, size_bytes: u64) -> Option<ContextLayout> {
+    parse(&read_json(
+        &find_folder(&models_dir()?, key, size_bytes)?.join("config.json"),
+    )?)
+}
+
+fn read_json(path: &Path) -> Option<Value> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+/// `~/.lmstudio/models`, unless the user moved LM Studio's folder or its downloads.
+fn models_dir() -> Option<PathBuf> {
+    let lm_home = lm_home()?;
+    Some(moved_models(&lm_home).unwrap_or_else(|| lm_home.join("models")))
+}
+
+/// The folder the user moved LM Studio's models to, if it isn't there now.
+pub fn missing_models_folder() -> Option<PathBuf> {
+    moved_models(&lm_home()?).filter(|folder| !folder.is_dir())
+}
+
+fn moved_models(lm_home: &Path) -> Option<PathBuf> {
+    let settings = read_json(&lm_home.join("settings.json"))?;
+    Some(PathBuf::from(settings.get("downloadsFolder")?.as_str()?))
+}
+
+fn lm_home() -> Option<PathBuf> {
+    let home = dirs::home_dir()?;
+    let pointer = std::fs::read_to_string(home.join(".lmstudio-home-pointer"));
+    Some(pointer.map_or_else(|_| home.join(".lmstudio"), |p| PathBuf::from(p.trim())))
+}
+
+/// Models sit in `<publisher>/<repository>`. The key can name another publisher than the folder
+/// does, so the folder has to match in name and in size. Quantizations of one model differ in size.
+fn find_folder(models: &Path, key: &str, size_bytes: u64) -> Option<PathBuf> {
+    let plain = |s: &str| -> String {
+        s.chars()
+            .filter(char::is_ascii_alphanumeric)
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
+    };
+    let tail = key.rsplit('/').next()?;
+    let name = plain(tail.split('@').next()?);
+    let folders = |dir: &Path| {
+        let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+        entries.map(|e| e.path()).filter(|p| p.is_dir())
+    };
+    let off_by = |dir: &PathBuf| {
+        let files = std::fs::read_dir(dir).into_iter().flatten().flatten();
+        let on_disk: u64 = files
+            .filter_map(|f| std::fs::metadata(f.path()).ok())
+            .map(|m| m.len())
+            .sum();
+        on_disk.abs_diff(size_bytes)
+    };
+    let (named, others): (Vec<_>, Vec<_>) = folders(models)
+        .flat_map(|publisher| folders(&publisher))
+        .filter(|dir| dir.join("config.json").is_file())
+        .partition(|dir| {
+            plain(&dir.file_name().unwrap_or_default().to_string_lossy()).contains(&name)
+        });
+    // LM Studio also counts a few small files kept elsewhere
+    if let Some(dir) = named.into_iter().find(|dir| off_by(dir) <= size_bytes / 50) {
+        return Some(dir);
+    }
+    // A model of one's own can have any folder name. Its size alone will do if no other has it
+    let mut same_size = others.into_iter().filter(|dir| off_by(dir) <= size_bytes / 200);
+    same_size.next().filter(|_| same_size.next().is_none())
+}
+
+/// What a layer keeps of the context.
+#[derive(Clone, Copy, PartialEq)]
+enum Kept {
+    All,
+    Window,
+    /// A small state that doesn't grow; the safety margin covers it
+    State,
+}
+
+/// Keys and values at two bytes each, times KV heads and head size, for every layer that keeps the
+/// whole context. A sliding layer keeps its window and no more.
+fn parse(config: &Value) -> Option<ContextLayout> {
+    let c = config.get("text_config").unwrap_or(config);
+    let n = |key: &str| c.get(key).and_then(Value::as_u64).filter(|n| *n > 0);
+    // DeepSeek stores a compressed form, and engines differ in how much of it they keep
+    if n("kv_lora_rank").is_some() {
+        return None;
+    }
+    let layers = n("num_hidden_layers")?;
+    let heads = n("num_attention_heads")?;
+    let kv_heads = n("num_key_value_heads").unwrap_or(heads);
+    let head_dim = n("head_dim").or_else(|| Some(n("hidden_size")? / heads))?;
+    let per_layer = 4 * kv_heads * head_dim;
+    // Gemma 4 has other heads in its full layers
+    let full_head_dim = n("global_head_dim").unwrap_or(head_dim);
+    let per_full_layer =
+        4 * n("num_global_key_value_heads").unwrap_or(kv_heads) * full_head_dim;
+    // With an index the engine only looks at part of the context, and reading grew by 1.6 GB between
+    // 2,000 and 90,000 tokens (lmstudio-ai/mlx-engine #389), which is the context itself
+    let index = 2 * n("indexer_head_dim").unwrap_or(0) * n("indexer_kv_heads").unwrap_or(1);
+    let index_blocks = n("indexer_compress_ratio").map_or(0, |ratio| index / ratio);
+    // One layer at a time, so this counts once however many layers there are
+    let read = if index > 0 || FAST_HEAD_SIZES.contains(&full_head_dim) {
+        0
+    } else {
+        2 * heads * READ_STEP
+    };
+
+    let window = n("sliding_window").or_else(|| n("sliding_window_size"));
+    let local = c.get("local_layer_ids").and_then(Value::as_array);
+    let kinds = c.get("layer_types").and_then(Value::as_array);
+    let kept = |layer: u64| {
+        let kept = if let Some(kinds) = kinds.filter(|k| k.len() as u64 == layers) {
+            match kinds[layer as usize].as_str() {
+                Some("sliding_attention" | "hybrid_sliding") => Kept::Window,
+                Some("linear_attention" | "mamba" | "conv") => Kept::State,
+                // Unknown kinds count in full, so a mistake can only reserve too much
+                _ => Kept::All,
+            }
+        } else if let Some(local) = local {
+            match local.iter().any(|id| id.as_u64() == Some(layer)) {
+                true => Kept::Window,
+                false => Kept::All,
+            }
+        } else {
+            match n("full_attention_interval") {
+                Some(every) if (layer + 1) % every != 0 => Kept::State,
+                _ => Kept::All,
+            }
+        };
+        if kept == Kept::Window && window.is_none() { Kept::All } else { kept }
+    };
+    // Some models run their middle layers several times, each time with a context of its own
+    let looped = |key: &str| c.pointer(&format!("/loop_config/{key}")).and_then(Value::as_u64);
+    let passes = |layer: u64| match (looped("core_start"), looped("core_end"), looped("num_passes")) {
+        (Some(from), Some(to), Some(times)) if (from..to).contains(&layer) => times.max(1),
+        _ => 1,
+    };
+    let count = |wanted: Kept| -> u64 {
+        (0..layers).filter(|&l| kept(l) == wanted).map(passes).sum()
+    };
+    let (full, sliding) = (count(Kept::All), count(Kept::Window));
+    if full == 0 {
+        return None;
+    }
+    Some(ContextLayout {
+        bytes_per_token: u32::try_from(full * (per_full_layer + index + index_blocks)).ok()?,
+        fixed_bytes: sliding * per_layer * window.unwrap_or(0),
+        read_bytes_per_token: u32::try_from(read).ok()?,
+        pile_bytes_per_token: u32::try_from(full * index * INDEX_PILE).ok()?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn kinds(full: usize, other: &str, others: usize) -> Vec<String> {
+        let mut all = vec!["full_attention".to_string(); full];
+        all.resize(full + others, other.to_string());
+        all
+    }
+
+    /// Fields copied from the published configs.
+    #[test]
+    fn published_configs_give_their_real_context_memory() {
+        let glimmer = json!({"model_type": "muse_glimmer", "text_config": {
+            "head_dim": 128, "hidden_size": 6656, "num_attention_heads": 32,
+            "num_hidden_layers": 52, "num_key_value_heads": 2, "sliding_window": 2048,
+            "layer_types": kinds(13, "sliding_attention", 39)}});
+        let layout = parse(&glimmer).unwrap();
+        assert_eq!((layout.bytes_per_token, layout.read_bytes_per_token), (13_312, 0));
+        let gb = (layout.bytes_per_token as u64 * 65_536 + layout.fixed_bytes) as f64 / 1024f64.powi(3);
+        assert!((0.8..1.1).contains(&gb), "got {gb}");
+
+        let qwen4 = json!({"text_config": {
+            "head_dim": 256, "hidden_size": 2048, "num_attention_heads": 16,
+            "num_hidden_layers": 40, "num_key_value_heads": 2,
+            "indexer_head_dim": 128, "indexer_kv_heads": 1, "indexer_compress_ratio": 4,
+            "layer_types": kinds(10, "linear_attention", 30)}});
+        let layout = parse(&qwen4).unwrap();
+        // The context itself, its index, and the index of blocks
+        assert_eq!(layout.bytes_per_token, 20_480 + 2_560 + 640);
+        assert_eq!((layout.fixed_bytes, layout.read_bytes_per_token), (0, 0));
+        let pile = |jobs: u64| {
+            (jobs * (jobs + 1) * layout.pile_bytes_per_token as u64 * 48_000) as f64 / 1e9
+        };
+        for (jobs, estimated) in [(1, 2.0), (2, 6.0), (3, 12.0), (4, 22.0)] {
+            assert!((pile(jobs) / estimated - 1.0).abs() < 0.15, "{jobs}: {}", pile(jobs));
+        }
+
+        // Only an interval instead of a list
+        let next = json!({"head_dim": 256, "num_attention_heads": 16, "num_hidden_layers": 48,
+            "num_key_value_heads": 2, "full_attention_interval": 4});
+        assert_eq!(parse(&next).unwrap().bytes_per_token, 12 * 2_048);
+
+        // The numbers of the layers with a window, and middle layers that run twice
+        let looped = |times: u64| {
+            json!({"text_config": {"head_dim": 128, "num_attention_heads": 48,
+                "num_hidden_layers": 12, "num_key_value_heads": 8, "sliding_window_size": 1024,
+                "local_layer_ids": [0, 1, 2, 3, 4, 6, 7, 8, 9, 10],
+                "loop_config": {"core_start": 6, "core_end": 12, "num_passes": times}}})
+        };
+        let (once, twice) = (parse(&looped(1)).unwrap(), parse(&looped(2)).unwrap());
+        assert_eq!((once.bytes_per_token, once.fixed_bytes), (2 * 4096, 10 * 4096 * 1024));
+        assert_eq!((twice.bytes_per_token, twice.fixed_bytes), (3 * 4096, 15 * 4096 * 1024));
+
+        let gemma4 = json!({"text_config": {
+            "head_dim": 256, "global_head_dim": 512, "num_attention_heads": 32,
+            "num_hidden_layers": 60, "num_key_value_heads": 16, "num_global_key_value_heads": 4,
+            "sliding_window": 1024, "layer_types": kinds(10, "sliding_attention", 50)}});
+        let expected = ContextLayout {
+            bytes_per_token: 81_920,
+            fixed_bytes: 50 * 16_384 * 1024,
+            read_bytes_per_token: 131_072,
+            pile_bytes_per_token: 0,
+        };
+        assert_eq!(parse(&gemma4), Some(expected));
+
+        let qwen3 = json!({"head_dim": 128, "hidden_size": 5120, "num_attention_heads": 64,
+            "num_hidden_layers": 64, "num_key_value_heads": 8, "sliding_window": null});
+        assert_eq!(parse(&qwen3).unwrap().bytes_per_token, 262_144);
+    }
+
+    #[test]
+    fn unclear_layouts_never_reserve_too_little() {
+        let base = |types: Value| {
+            json!({"head_dim": 64, "num_attention_heads": 8, "num_hidden_layers": 4,
+                "num_key_value_heads": 2, "layer_types": types})
+        };
+        let all_full = 4 * 4 * 2 * 64;
+        // A window without a size, a new kind of layer, a list of the wrong length
+        for types in [
+            json!(kinds(1, "sliding_attention", 3)),
+            json!(kinds(1, "something_new", 3)),
+            json!(kinds(1, "linear_attention", 1)),
+        ] {
+            assert_eq!(parse(&base(types)).unwrap().bytes_per_token, all_full);
+        }
+        // DeepSeek, and files that aren't a model's
+        let latent = json!({"num_hidden_layers": 61, "num_attention_heads": 128, "kv_lora_rank": 512});
+        assert_eq!(parse(&latent), None);
+        assert_eq!(parse(&json!({})), None);
+    }
+
+    #[test]
+    fn a_folder_on_a_drive_that_is_not_connected_is_noticed() {
+        let lm_home = std::env::temp_dir().join(format!("glassroom_{}", uuid::Uuid::new_v4()));
+        let drive = lm_home.join("drive");
+        std::fs::create_dir_all(&drive).unwrap();
+        assert_eq!(moved_models(&lm_home), None, "never moved");
+        let settings = json!({ "downloadsFolder": drive }).to_string();
+        std::fs::write(lm_home.join("settings.json"), settings).unwrap();
+        assert_eq!(moved_models(&lm_home).filter(|folder| !folder.is_dir()), None);
+        std::fs::remove_dir(&drive).unwrap();
+        assert_eq!(moved_models(&lm_home).filter(|folder| !folder.is_dir()), Some(drive));
+        let _ = std::fs::remove_dir_all(&lm_home);
+    }
+
+    #[test]
+    fn the_folder_is_found_by_name_and_size() {
+        let root = std::env::temp_dir().join(format!("glassroom_{}", uuid::Uuid::new_v4()));
+        for (repo, size) in [("Qwen4-35B-A3B-MLX-4bit", 5_000), ("Qwen4-35B-A3B-MLX-8bit", 9_000)] {
+            let dir = root.join("lmstudio-community").join(repo);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("config.json"), "{}").unwrap();
+            std::fs::write(dir.join("model.safetensors"), vec![0; size]).unwrap();
+        }
+        let find = |key: &str, size| {
+            find_folder(&root, key, size).map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+        };
+        assert_eq!(find("qwen/qwen4-35b-a3b", 9_050).as_deref(), Some("Qwen4-35B-A3B-MLX-8bit"));
+        assert_eq!(find("qwen4-35b-a3b@4bit", 5_002).as_deref(), Some("Qwen4-35B-A3B-MLX-4bit"));
+        assert_eq!(find("qwen/qwen4-35b-a3b", 7_000), None);
+        // Under another name only if it is the one model of that size
+        assert_eq!(find("my-tuned-model", 5_002).as_deref(), Some("Qwen4-35B-A3B-MLX-4bit"));
+        assert_eq!(find("my-tuned-model", 5_080), None);
+        let twin = root.join("me").join("other");
+        std::fs::create_dir_all(&twin).unwrap();
+        std::fs::write(twin.join("config.json"), "{}").unwrap();
+        std::fs::write(twin.join("model.safetensors"), vec![0; 5_000]).unwrap();
+        assert_eq!(find("my-tuned-model", 5_002), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

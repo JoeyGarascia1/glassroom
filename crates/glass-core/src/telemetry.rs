@@ -1,0 +1,627 @@
+use crate::config::{AppConfig, ProviderMode};
+use crate::provider::{ModelInfo, ModelState};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use sysinfo::System;
+
+const HISTORY_LEN: usize = 36;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemorySnapshot {
+    pub used_gb: f64,
+    pub budget_gb: f64,
+    pub total_system_gb: f64,
+    pub model_weights_gb: f64,
+    pub free_for_models_gb: f64,
+    pub app_memory_gb: f64,
+    pub wired_memory_gb: f64,
+    pub compressed_gb: f64,
+    pub cached_files_gb: f64,
+    pub pct: f64,
+    pub host_used_gb: f64,
+    pub host_total_gb: f64,
+    pub swap_used_gb: f64,
+    pub loaded_model_count: usize,
+    pub is_mock_budget: bool,
+    pub pressure_level: String, // "nominal" | "warn" | "critical"
+    pub pressure_pct: f32,
+    pub pressure_history: Vec<f32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryConsumer {
+    pub name: String,
+    pub memory_gb: f64,
+    pub pct_of_total: f64,
+    pub process_count: usize,
+    pub kind: String, // "model" | "app"
+    pub model_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryBreakdown {
+    pub snapshot: MemorySnapshot,
+    pub loaded_models: Vec<MemoryConsumer>,
+    pub top_apps: Vec<MemoryConsumer>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HourlyActivityPoint {
+    pub hour_label: String,
+    pub runs: u32,
+    pub orchestrator_runs: u32,
+}
+
+fn pressure_ring() -> &'static Mutex<VecDeque<f32>> {
+    static RING: OnceLock<Mutex<VecDeque<f32>>> = OnceLock::new();
+    RING.get_or_init(|| Mutex::new(VecDeque::with_capacity(HISTORY_LEN + 2)))
+}
+
+struct MacVmMetrics {
+    total_gb: f64,
+    used_gb: f64,
+    app_gb: f64,
+    wired_gb: f64,
+    compressed_gb: f64,
+    cached_gb: f64,
+    swap_used_gb: f64,
+    gpu_wired_limit_gb: Option<f64>,
+    pressure_pct: f32,
+    pressure_level: String,
+}
+
+/// macOS decides what counts as pressure: a large model that fits fills most of the memory without
+/// any. The percentage only decides when the kernel gives no level.
+fn pressure_level(kernel: Option<u8>, pct: f32) -> &'static str {
+    match kernel {
+        Some(4) => "critical",
+        Some(2) => "warn",
+        Some(_) => "nominal",
+        None if pct >= 82.0 => "critical",
+        None if pct >= 66.0 => "warn",
+        None => "nominal",
+    }
+}
+
+/// How long pressure has to last before the user hears about it.
+const WARN_AFTER: Duration = Duration::from_secs(30);
+/// How long it has to be gone before the user would hear about it again.
+const CALM_AFTER: Duration = Duration::from_secs(300);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PressureStep {
+    Nothing,
+    /// Tell the user, once per episode
+    Warn,
+    /// Free memory now
+    Unload,
+}
+
+/// Follows macOS's pressure level from sample to sample and says when to act on it.
+#[derive(Debug, Default)]
+pub struct PressureWatch {
+    high_since: Option<Instant>,
+    calm_since: Option<Instant>,
+    was_critical: bool,
+    /// Set once the user was told about this episode
+    pub told: bool,
+}
+
+impl PressureWatch {
+    pub fn step(&mut self, level: &str, now: Instant) -> PressureStep {
+        let critical = level == "critical";
+        let twice_critical = critical && self.was_critical;
+        self.was_critical = critical;
+        if level == "nominal" {
+            self.high_since = None;
+            if now - *self.calm_since.get_or_insert(now) >= CALM_AFTER {
+                self.told = false;
+            }
+            return PressureStep::Nothing;
+        }
+        self.calm_since = None;
+        let high_for = now - *self.high_since.get_or_insert(now);
+        if twice_critical {
+            // One reading can be a spike while something loads
+            PressureStep::Unload
+        } else if high_for >= WARN_AFTER && !self.told {
+            PressureStep::Warn
+        } else {
+            PressureStep::Nothing
+        }
+    }
+}
+
+/// Reads macOS Activity Monitor's exact Mach VM statistics (`vm_stat` + one `sysctl` call)
+/// so `Memory Used`, `App Memory`, `Wired`, `Compressed`, `Cached Files`, and `Memory Pressure` match Activity Monitor.
+#[cfg(target_os = "macos")]
+fn read_macos_activity_monitor_metrics() -> Option<MacVmMetrics> {
+    // One `sysctl` call for everything. `kern.memorystatus_level` is the free percentage that
+    // `memory_pressure -Q` prints. A key this macOS lacks is skipped without failing the others.
+    let sysctl_out = std::process::Command::new("sysctl")
+        .args([
+            "hw.memsize",
+            "vm.swapusage",
+            "kern.memorystatus_level",
+            "kern.memorystatus_vm_pressure_level",
+            "iogpu.wired_limit_mb",
+        ])
+        .output()
+        .ok()?;
+    let sysctl_text = String::from_utf8_lossy(&sysctl_out.stdout).to_string();
+    let sysctl = |key: &str| -> Option<String> {
+        sysctl_text
+            .lines()
+            .find_map(|l| l.strip_prefix(key)?.strip_prefix(':'))
+            .map(|v| v.trim().to_string())
+    };
+    let total_bytes: f64 = sysctl("hw.memsize")?.parse().ok()?;
+    let total_gb = total_bytes / (1024.0 * 1024.0 * 1024.0);
+
+    let vm_out = std::process::Command::new("vm_stat").output().ok()?;
+    if !vm_out.status.success() {
+        return None;
+    }
+    let vm_text = String::from_utf8_lossy(&vm_out.stdout);
+    let mut page_size: f64 = 16384.0;
+    let mut map: HashMap<String, f64> = HashMap::new();
+
+    for line in vm_text.lines() {
+        if let Some(idx) = line.find("page size of ") {
+            let tail = &line[idx + 13..];
+            if let Some(num) = tail.split_whitespace().next().and_then(|s| s.parse::<f64>().ok()) {
+                page_size = num;
+            }
+            continue;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let cleaned = v.trim().trim_end_matches('.');
+            if let Ok(pages) = cleaned.parse::<f64>() {
+                map.insert(k.trim().to_string(), pages);
+            }
+        }
+    }
+
+    let pages_to_gb = |key: &str| -> f64 {
+        map.get(key).copied().unwrap_or(0.0) * page_size / (1024.0 * 1024.0 * 1024.0)
+    };
+
+    let anonymous = pages_to_gb("Anonymous pages");
+    let purgeable = pages_to_gb("Pages purgeable");
+    let wired = pages_to_gb("Pages wired down");
+    let compressed = pages_to_gb("Pages occupied by compressor");
+    let file_backed = pages_to_gb("File-backed pages");
+    let free = pages_to_gb("Pages free");
+    let speculative = pages_to_gb("Pages speculative");
+
+    // Activity Monitor definitions:
+    // App Memory = Anonymous - Purgeable (approx internal - purgeable)
+    // Cached Files = File-backed + Purgeable
+    // Memory Used ≈ Total - (Free + Speculative + File-backed) or App + Wired + Compressed + kernel/GPU overhead
+    let app_gb = (anonymous - purgeable).max(0.0);
+    let cached_gb = file_backed + purgeable;
+    let used_gb = (total_gb - free - speculative - file_backed)
+        .max(app_gb + wired + compressed)
+        .min(total_gb);
+
+    // "total = 4096.00M  used = 3024.56M  free = ..."
+    let mut swap_used_gb = 0.0;
+    if let Some(txt) = sysctl("vm.swapusage") {
+        if let Some(tok) = txt
+            .split("used = ")
+            .nth(1)
+            .and_then(|r| r.split_whitespace().next())
+        {
+            if let Some(m) = tok.strip_suffix('M').and_then(|s| s.parse::<f64>().ok()) {
+                swap_used_gb = m / 1024.0;
+            } else if let Some(g) = tok.strip_suffix('G').and_then(|s| s.parse::<f64>().ok()) {
+                swap_used_gb = g;
+            }
+        }
+    }
+
+    let pressure_pct = sysctl("kern.memorystatus_level")
+        .and_then(|v| v.parse::<f32>().ok())
+        .map(|free_pct| (100.0 - free_pct).clamp(4.0, 99.0))
+        .unwrap_or(((used_gb / total_gb.max(1.0)) * 100.0) as f32);
+
+    let kernel_level = sysctl("kern.memorystatus_vm_pressure_level").and_then(|v| v.parse().ok());
+    let pressure_level = pressure_level(kernel_level, pressure_pct).to_string();
+
+    let gpu_wired_limit_gb = sysctl("iogpu.wired_limit_mb")
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|&mb| mb > 0.0)
+        .map(|mb| mb / 1024.0);
+
+    Some(MacVmMetrics {
+        total_gb,
+        used_gb,
+        app_gb,
+        wired_gb: wired,
+        compressed_gb: compressed,
+        cached_gb,
+        swap_used_gb,
+        gpu_wired_limit_gb,
+        pressure_pct,
+        pressure_level,
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn read_macos_activity_monitor_metrics() -> Option<MacVmMetrics> {
+    None
+}
+
+pub fn sample_memory(config: &AppConfig, models: &[ModelInfo]) -> MemorySnapshot {
+    sample_memory_inner(config, models, false)
+}
+
+pub fn sample_memory_and_record(config: &AppConfig, models: &[ModelInfo]) -> MemorySnapshot {
+    sample_memory_inner(config, models, true)
+}
+
+pub async fn sample_memory_async(
+    config: AppConfig,
+    models: Vec<ModelInfo>,
+    record_history: bool,
+) -> MemorySnapshot {
+    tokio::task::spawn_blocking(move || sample_memory_inner(&config, &models, record_history))
+        .await
+        .unwrap_or_else(|_| sample_memory_inner(&AppConfig::default(), &[], false))
+}
+
+/// Memory kept back for macOS and other apps: a sixteenth of RAM, between 1.2 and 8 GB.
+fn os_reserve_gb(total_ram_gb: f64) -> f64 {
+    (total_ram_gb * 0.0625).clamp(1.2, 8.0)
+}
+
+fn sample_memory_inner(
+    config: &AppConfig,
+    models: &[ModelInfo],
+    record_history: bool,
+) -> MemorySnapshot {
+    #[cfg_attr(not(debug_assertions), allow(unused_mut))]
+    let mut mac = read_macos_activity_monitor_metrics();
+    // Tests load pretend models, and whether those fit must not depend on what else is open.
+    // An installed app doesn't have this
+    #[cfg(debug_assertions)]
+    if let (Some(m), Some(used)) = (
+        &mut mac,
+        std::env::var("GLASSROOM_TEST_USED_GB").ok().and_then(|gb| gb.parse().ok()),
+    ) {
+        m.used_gb = used;
+        m.pressure_level = "nominal".to_string();
+    }
+    let (
+        host_total_gb,
+        host_used_gb,
+        app_gb,
+        wired_gb,
+        compressed_gb,
+        cached_gb,
+        swap_used_gb,
+        gpu_wired_limit_gb,
+        host_pressure_pct,
+        host_pressure_level,
+    ) = if let Some(m) = mac {
+        (
+            m.total_gb,
+            m.used_gb,
+            m.app_gb,
+            m.wired_gb,
+            m.compressed_gb,
+            m.cached_gb,
+            m.swap_used_gb,
+            m.gpu_wired_limit_gb,
+            m.pressure_pct,
+            m.pressure_level,
+        )
+    } else {
+        let mut sys = System::new();
+        sys.refresh_memory();
+        let tot = (sys.total_memory() as f64) / (1024.0 * 1024.0 * 1024.0);
+        let used = (sys.used_memory() as f64) / (1024.0 * 1024.0 * 1024.0);
+        let swap = (sys.used_swap() as f64) / (1024.0 * 1024.0 * 1024.0);
+        let p = ((used / tot.max(1.0)) * 100.0) as f32;
+        (
+            tot,
+            used,
+            used * 0.55,
+            used * 0.30,
+            used * 0.15,
+            0.4,
+            swap,
+            None,
+            p,
+            "nominal".to_string(),
+        )
+    };
+
+    let loaded_models: Vec<&ModelInfo> = models
+        .iter()
+        .filter(|m| matches!(m.state, ModelState::Loaded | ModelState::Loading))
+        .collect();
+    let loaded_model_count = loaded_models.len();
+
+    let model_weights_gb: f64 = loaded_models
+        .iter()
+        .map(|m| {
+            if m.state == ModelState::Loading {
+                m.size_gb * (m.load_progress_pct as f64 / 100.0)
+            } else {
+                m.loaded_vram_gb.max(m.size_gb)
+            }
+        })
+        .sum();
+
+    // Context the loaded models may still fill. MLX grows its KV cache while generating, so that
+    // memory is not in the host's "used" figure yet; llama.cpp (GGUF) allocates it at load.
+    let loaded_kv_gb: f64 = loaded_models.iter().map(|m| m.loaded_kv_gb()).sum();
+    let pending_kv_gb: f64 = loaded_models
+        .iter()
+        .filter(|m| !m.format.eq_ignore_ascii_case("gguf"))
+        .map(|m| m.loaded_kv_gb())
+        .sum();
+
+    let profile = config.current_profile();
+
+    let (
+        used_gb,
+        total_system_gb,
+        free_for_models_gb,
+        pct,
+        is_mock_budget,
+        raw_pressure_pct,
+        pressure_level,
+    ) = match config.provider_mode {
+        ProviderMode::Mock => {
+            // Scale simulated unified memory ceiling cleanly from active hardware profile
+            let metal_usable_ceiling = if profile.metal_budget_gb >= 32.0 {
+                profile.metal_budget_gb
+            } else {
+                96.0_f64
+            };
+            let total_ram = if profile.metal_budget_gb >= 32.0 {
+                (profile.metal_budget_gb / 0.75).round()
+            } else {
+                128.0_f64
+            };
+            let os_apps_gb = 14.2_f64;
+            let total_used = (os_apps_gb + model_weights_gb + loaded_kv_gb).min(total_ram);
+            let free_for_models = (metal_usable_ceiling - model_weights_gb - loaded_kv_gb)
+                .min(total_ram - total_used)
+                .max(0.0);
+            let p = ((total_used / total_ram) * 100.0).clamp(0.0, 100.0);
+            let gpu_load_pct = (model_weights_gb / metal_usable_ceiling.max(1.0)) * 100.0;
+            let pressure = (gpu_load_pct * 0.78 + 12.0).clamp(8.0, 96.0) as f32;
+            let lvl = if pressure >= 82.0 {
+                "critical"
+            } else if pressure >= 64.0 {
+                "warn"
+            } else {
+                "nominal"
+            }
+            .to_string();
+            (total_used, total_ram, free_for_models, p, true, pressure, lvl)
+        }
+        ProviderMode::Live => {
+            // Exact Activity Monitor host RAM readout bounded by profile metal_budget_gb and iogpu.wired_limit_mb
+            let total_ram = host_total_gb.max(1.0);
+            let os_reserve = os_reserve_gb(total_ram);
+            let free_phys = (total_ram - host_used_gb - os_reserve - pending_kv_gb).max(0.0);
+            let wired_cap = gpu_wired_limit_gb.unwrap_or(total_ram * 0.75);
+            let metal_cap = profile.metal_budget_gb.min(wired_cap);
+            let budget_remaining = (metal_cap - model_weights_gb - loaded_kv_gb).max(0.0);
+            let free_for_models = free_phys.min(budget_remaining).max(0.0);
+            let p = ((host_used_gb / total_ram) * 100.0).clamp(0.0, 100.0);
+            (
+                host_used_gb,
+                total_ram,
+                free_for_models,
+                p,
+                false,
+                host_pressure_pct,
+                host_pressure_level,
+            )
+        }
+    };
+
+    let pressure_pct = (raw_pressure_pct.clamp(4.0, 99.0) * 10.0).round() / 10.0;
+
+    let pressure_history = {
+        let mut ring = pressure_ring().lock().unwrap_or_else(|e| e.into_inner());
+        if ring.is_empty() {
+            // Seed flat baseline with the real current reading (no fabricated sine wave)
+            ring.push_back(pressure_pct);
+        } else if record_history {
+            if ring.len() >= HISTORY_LEN {
+                ring.pop_front();
+            }
+            ring.push_back(pressure_pct);
+        }
+        ring.iter().copied().collect::<Vec<f32>>()
+    };
+
+    let round1 = |v: f64| (v * 10.0).round() / 10.0;
+
+    MemorySnapshot {
+        used_gb: round1(used_gb),
+        budget_gb: round1(total_system_gb),
+        total_system_gb: round1(total_system_gb),
+        model_weights_gb: round1(model_weights_gb),
+        free_for_models_gb: round1(free_for_models_gb),
+        app_memory_gb: round1(app_gb),
+        wired_memory_gb: round1(wired_gb),
+        compressed_gb: round1(compressed_gb),
+        cached_files_gb: round1(cached_gb),
+        pct: pct.round(),
+        host_used_gb: round1(host_used_gb),
+        host_total_gb: round1(host_total_gb),
+        swap_used_gb: round1(swap_used_gb),
+        loaded_model_count,
+        is_mock_budget,
+        pressure_level,
+        pressure_pct,
+        pressure_history,
+    }
+}
+
+pub async fn sample_memory_breakdown_async(
+    config: AppConfig,
+    models: Vec<ModelInfo>,
+) -> MemoryBreakdown {
+    tokio::task::spawn_blocking(move || sample_memory_breakdown(&config, &models))
+        .await
+        .unwrap_or_else(|_| MemoryBreakdown {
+            snapshot: sample_memory(&AppConfig::default(), &[]),
+            loaded_models: Vec::new(),
+            top_apps: Vec::new(),
+        })
+}
+
+pub fn sample_memory_breakdown(config: &AppConfig, models: &[ModelInfo]) -> MemoryBreakdown {
+    let snapshot = sample_memory(config, models);
+
+    let mut loaded_models: Vec<MemoryConsumer> = models
+        .iter()
+        .filter(|m| matches!(m.state, ModelState::Loaded | ModelState::Loading))
+        .map(|m| {
+            let gb = (m.loaded_vram_gb.max(m.size_gb) * 10.0).round() / 10.0;
+            let pct = ((gb / snapshot.total_system_gb.max(1.0)) * 100.0 * 10.0).round() / 10.0;
+            MemoryConsumer {
+                name: m.display_name.clone(),
+                memory_gb: gb,
+                pct_of_total: pct,
+                process_count: 1,
+                kind: "model".to_string(),
+                model_id: Some(m.id.clone()),
+            }
+        })
+        .collect();
+    loaded_models.sort_by(|a, b| {
+        b.memory_gb
+            .partial_cmp(&a.memory_gb)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let mut sys = System::new();
+    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+    sys.refresh_memory();
+    let host_total = ((sys.total_memory() as f64) / (1024.0 * 1024.0 * 1024.0)).max(1.0);
+
+    let mut grouped: HashMap<String, (u64, usize)> = HashMap::new();
+    for proc_info in sys.processes().values() {
+        let mem_bytes = proc_info.memory();
+        if mem_bytes < 8 * 1024 * 1024 {
+            continue;
+        }
+        let raw_name = proc_info.name().to_string_lossy().to_string();
+        let group_name = normalize_macos_app_name(&raw_name);
+        let entry = grouped.entry(group_name).or_insert((0, 0));
+        entry.0 += mem_bytes;
+        entry.1 += 1;
+    }
+
+    let mut top_apps: Vec<MemoryConsumer> = grouped
+        .into_iter()
+        .map(|(name, (bytes, count))| {
+            let gb = (bytes as f64) / (1024.0 * 1024.0 * 1024.0);
+            let gb_round = (gb * 100.0).round() / 100.0;
+            let pct = ((gb / host_total) * 100.0 * 10.0).round() / 10.0;
+            MemoryConsumer {
+                name,
+                memory_gb: gb_round,
+                pct_of_total: pct,
+                process_count: count,
+                kind: "app".to_string(),
+                model_id: None,
+            }
+        })
+        .collect();
+
+    top_apps.sort_by(|a, b| {
+        b.memory_gb
+            .partial_cmp(&a.memory_gb)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    top_apps.truncate(8);
+
+    MemoryBreakdown {
+        snapshot,
+        loaded_models,
+        top_apps,
+    }
+}
+
+fn normalize_macos_app_name(raw: &str) -> String {
+    let lower = raw.to_lowercase();
+    if lower.starts_with("google chrome") || lower.contains("chrome helper") {
+        "Google Chrome".to_string()
+    } else if lower.starts_with("code helper") || lower == "electron" || lower == "code" {
+        "VS Code".to_string()
+    } else if lower.starts_with("antigravity") {
+        "Antigravity".to_string()
+    } else if lower.starts_with("lm studio") || lower == "llmster" {
+        "LM Studio".to_string()
+    } else if lower.starts_with("safari") || lower.contains("webkit") {
+        "Safari / WebKit".to_string()
+    } else if lower.starts_with("slack") {
+        "Slack".to_string()
+    } else if lower.starts_with("discord") {
+        "Discord".to_string()
+    } else if lower.starts_with("glassroom") {
+        "GLASSROOM".to_string()
+    } else if lower.starts_with("cursor") {
+        "Cursor".to_string()
+    } else if lower.starts_with("claude") {
+        "Claude".to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_decides_what_counts_as_pressure() {
+        // A large model that fits: 80% used, no pressure
+        assert_eq!(pressure_level(Some(1), 80.0), "nominal");
+        assert_eq!(pressure_level(Some(2), 30.0), "warn");
+        assert_eq!(pressure_level(Some(4), 30.0), "critical");
+        assert_eq!(pressure_level(None, 70.0), "warn");
+        assert_eq!(pressure_level(None, 90.0), "critical");
+        assert_eq!(pressure_level(None, 50.0), "nominal");
+    }
+
+    #[test]
+    fn pressure_is_acted_on_when_it_lasts() {
+        use PressureStep::*;
+        let start = Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        let mut watch = PressureWatch::default();
+        assert_eq!(watch.step("warn", at(0)), Nothing);
+        assert_eq!(watch.step("nominal", at(5)), Nothing);
+        assert_eq!(watch.step("warn", at(10)), Nothing);
+        assert_eq!(watch.step("warn", at(35)), Nothing, "only 25 s in a row");
+        assert_eq!(watch.step("warn", at(40)), Warn);
+        watch.told = true;
+        assert_eq!(watch.step("warn", at(80)), Nothing, "once per episode");
+
+        assert_eq!(watch.step("critical", at(85)), Nothing, "may be a spike");
+        assert_eq!(watch.step("critical", at(90)), Unload);
+        assert_eq!(watch.step("critical", at(95)), Unload, "until it is over");
+
+        // A short pause is the same episode, a long one isn't
+        assert_eq!(watch.step("nominal", at(100)), Nothing);
+        assert_eq!(watch.step("warn", at(110)), Nothing);
+        assert_eq!(watch.step("warn", at(150)), Nothing);
+        assert_eq!(watch.step("nominal", at(160)), Nothing);
+        assert_eq!(watch.step("nominal", at(460)), Nothing);
+        assert_eq!(watch.step("warn", at(470)), Nothing);
+        assert_eq!(watch.step("warn", at(500)), Warn);
+    }
+}

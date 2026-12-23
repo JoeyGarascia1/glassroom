@@ -1,0 +1,412 @@
+# Decisions
+
+Why GLASSROOM is built the way it is. Each entry has the reason (**Context**), what was done (**Decision**) and what to watch out for when you change it (**Future Impact**). Where two entries disagree, the later one counts.
+
+If you only read a few, read [026](#adr-026-native-macos-glassmaterialvariantclear--single-stack-optical-clarity-research-logged) before touching the look, [030](#adr-030-delegation-that-saves-tokens-files-by-path-a-queue-honest-results) before touching what agents can do, [031](#adr-031-reliable-all-day-real-memory-figures-backups-honest-failures-a-way-back) before touching what is saved, and [034](#adr-034-memory-for-every-job-that-runs-at-once) before touching memory.
+
+| Topic | Entries |
+|---|---|
+| **Agents and jobs** | [002](#adr-002-rmcp-v3160--axum-v08--schemars-v12-for-embedded-mcp) MCP server with `rmcp` and `axum`<br>[016](#adr-016-full-sender-identity--thought-level-sender_label--minimal-telemetry-footer) Who sent a task, and how hard it thinks<br>[028](#adr-028-day-one-readiness-for-the-three-window-workflow-async-jobs-host-aware-config-compact-layout--mcp-rework) Jobs return first, then load<br>[030](#adr-030-delegation-that-saves-tokens-files-by-path-a-queue-honest-results) Files by path, and a queue<br>[033](#adr-033-ready-for-a-real-engine-context-within-the-budget-answers-with-an-end-our-own-connector) Context within the budget, and our own connector<br>[035](#adr-035-agents-jobs-wait-while-the-mac-is-short-of-memory) Agents wait while memory is short<br>[037](#adr-037-crashes-of-the-engine-missing-models-and-two-roles) Engine crashes, missing models, two roles<br>[043](#adr-043-quoted-lines-are-looked-up-and-comparisons-are-fair) Quoted lines are looked up |
+| **Models and memory** | [008](#adr-008-mock-mode-virtual-96-gb-unified-memory-preview) Mock mode pretends to have 96 GB<br>[019](#adr-019-show-full-installed-system-ram-128-gb--8-gb--free-for-local-models-headroom) Show all of the Mac's memory<br>[020](#adr-020-exact-macos-activity-monitor-telemetry-vm_stat--memory_pressure--q--load-guardrails) Memory figures like Activity Monitor's<br>[021](#adr-021-embedded-multi-source-model-shop-lmstudio-community-mlx-community-hugging-face) Model shop<br>[024](#adr-024-active-keystroke-debounced--cached-model-shop-search) Search while typing in the shop<br>[034](#adr-034-memory-for-every-job-that-runs-at-once) Memory for every job that runs at once<br>[036](#adr-036-memory-for-qwen4-and-for-new-kinds-of-models) Memory for Qwen4 and new kinds of models<br>[040](#adr-040-daily-use-thinking-for-bulk-work-and-plainer-words) Thinking for bulk work, and plainer words |
+| **Chats and the message box** | [011](#adr-011-split-view-as-a-draggable-canvas-layout-not-a-separate-tab) Split view is a layout, not a tab<br>[012](#adr-012-unified-sidebar-feed-active--indented-dual-bracket-top-history-bottom) One list for all chats<br>[013](#adr-013-live-vs-code-workspace-git-diff-inspector--inline-diff-cards) Git changes of VS Code projects<br>[022](#adr-022-unified-pinnable-sidebar-chats-removing-active-vs-history-split) Pinned chats<br>[038](#adr-038-marks-and-a-test-set-of-the-users-own-jobs) Marks and a test set<br>[041](#adr-041-the-message-box-belongs-to-one-chat-and-chats-can-be-renamed) The message box belongs to one chat<br>[042](#adr-042-nothing-typed-or-saved-gets-lost-by-accident) Nothing typed or saved gets lost<br>[044](#adr-044-a-calmer-window-and-messages-written-ahead) A calmer window, and messages written ahead<br>[045](#adr-045-less-waiting-at-the-start-before-an-answer-and-while-reading) Less waiting |
+| **Look and glass** | [007](#adr-007-native-tauri-plugin-liquid-glass--restricted-css-refraction) Native glass, little CSS blur<br>[014](#adr-014-crystal-clear-native-liquid-glass-glassmaterialvariantclear) Clear glass<br>[015](#adr-015-apple-hig-liquid-glass-contrast--regular-material-glassmaterialvariantregular) Contrast on glass<br>[017](#adr-017-sync-nswindowappearance-via-set_window_theme--single-stack-translucent-vibrancy) The window's own light and dark mode<br>[018](#adr-018-frameless-chat-on-glass-with-css-mask-image-fade--live-activity-monitor-memory-pressure-graph) Chat on glass, and the memory graph<br>[023](#adr-023-streamlined-box-free-chat-stream-with-right-aligned-sent-bubbles) No boxes in the chat<br>[025](#adr-025-sidebar-live-inference-strip-above-memory-pressure) Live figures in the sidebar<br>[026](#adr-026-native-macos-glassmaterialvariantclear--single-stack-optical-clarity-research-logged) Never stack blur or transparency<br>[046](#adr-046-one-even-tint-pinned-models-with-switches-and-a-light-under-the-cursor) One even tint, and switches for pinned models |
+| **Reliability and speed** | [003](#adr-003-runtime-sqlx-queries--sqlite-wal-teardown) SQLite with queries at runtime<br>[004](#adr-004-batched-ipc-channel-vecappevent-for-smooth-dual-streams) Events reach the window in batches<br>[010](#adr-010-absolute-lms-resolution--4-second-teardown-ceiling) Finding `lms`, and quitting in time<br>[027](#adr-027-full-stack-audit-hardening-live-sse-framing-end-to-end-cancellation-guardrails-120-fps-render--native-clarity-controls) First audit: streams, cancelling, guardrails<br>[029](#adr-029-round-4-audit-fixes-right-chat-nothing-lost-nothing-left-running) Second audit: the right chat, nothing left running<br>[031](#adr-031-reliable-all-day-real-memory-figures-backups-honest-failures-a-way-back) Backups, honest failures, a log<br>[039](#adr-039-what-the-review-of-adr-036-to-adr-038-found) What the review of 036 to 038 found |
+| **Voice, build and daily use** | [001](#adr-001-pin-ort--200-rc11-for-kokoro-micro-v130) The `ort` version is pinned<br>[005](#adr-005-whisper-rs-metal-build--cmake-requirement) `whisper-rs` needs CMake<br>[006](#adr-006-isolated-os-threads-for-audio-io-cpal-whisper-rs-kokoro-micro-rodio) Audio has its own threads<br>[009](#adr-009-bundle-identifier--tauri-cli-choice) Bundle identifier and Tauri CLI<br>[032](#adr-032-easier-to-live-with-one-shortcut-a-quiet-menu-bar-icon-retry-and-edit-readable-text) One shortcut and a quiet menu bar icon |
+
+---
+
+## ADR-001: Pin `ort = "=2.0.0-rc.11"` for `kokoro-micro v1.3.0`
+- **Context:** `kokoro-micro v1.3.0` specifies `ort = "2.0.0-rc.11"` in its published manifest. Cargo treats `2.0.0-rc.15` as compatible, which introduced a breaking API change (`Session::builder(&Environment)` vs zero-arg `Session::builder()`), failing compilation inside `kokoro-micro/src/device.rs`.
+- **Decision:** Explicitly pin `ort = { version = "=2.0.0-rc.11", features = ["ndarray"] }` in workspace `Cargo.toml` and `crates/glass-core/Cargo.toml`.
+- **Future Impact:** When upgrading `kokoro-micro` past `1.3.0`, inspect its `Cargo.toml` and remove or bump this `ort` pin to match the `ort` release candidate it targets.
+
+## ADR-002: `rmcp v3.16.0` + `axum v0.8` + `schemars v1.2` for Embedded MCP
+- **Context:** the original specification requires the modern 2026-07-28 Streamable HTTP MCP transport (`rmcp = "3.8+"`), not legacy 2024 HTTP+SSE (`rmcp 0.3`).
+- **Decision:** Mounted `StreamableHttpService` via `rmcp = { version = "3.8", features = ["server", "macros", "schemars", "transport-streamable-http-server"] }` (resolved to `3.16.0`) inside `axum 0.8` at `http://127.0.0.1:8000/mcp`, plus `GET /health` for bridge diagnostics.
+- **Future Impact:** Adding new MCP tools only requires adding `#[tool(...)]` methods to `GlassMcpHandler` in `crates/glass-core/src/mcp/mod.rs` with `#[derive(Deserialize, schemars::JsonSchema)]` arg structs. Keep `schemars` on `1.x` to stay aligned with `rmcp 3.x`.
+
+## ADR-003: Runtime `sqlx` Queries & SQLite WAL Teardown
+- **Context:** Compile-time `sqlx::query!` macros require a live `DATABASE_URL` during `cargo build` and complicate clean builds on fresh machines.
+- **Decision:** Use runtime `sqlx::query(...)` with `sqlx 0.8` (`sqlite`, `runtime-tokio`), embedding `crates/glass-core/src/db/schema.sql` via `include_str!`. Configure `PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;` on connect, and execute `PRAGMA wal_checkpoint(TRUNCATE);` + `pool.close()` during `GlassCore::shutdown()`.
+- **Future Impact:** Schema additions in future releases should be implemented as idempotent `ALTER TABLE` / versioned migrations inside `Database::connect` so existing user databases at `~/Library/Application Support/glassroom/glassroom.db` upgrade cleanly without data loss.
+
+## ADR-004: Batched IPC Channel (`Vec<AppEvent>`) for Smooth Dual Streams
+- **Context:** Two concurrent local MLX streams can emit 150–250+ token events per second, which can saturate `WKWebView` IPC if dispatched per-token.
+- **Decision:** `forward_events` in `crates/glass-core/src/forward.rs` collects `AppEvent`s from the Rust `tokio::sync::broadcast` bus and joins consecutive `ThoughtDelta` and `TextDelta` frames for the same `(chat_id, message_id)` before sending a single `Vec<AppEvent>` batch over `tauri::ipc::Channel`. Since ADR-032 a batch leaves at most every 40 ms, or every 500 ms while the window can't be seen; anything held back is sent the moment it can. Zustand applies the entire batch in one `set(...)` transaction.
+- **Future Impact:** Any new streaming event variant added to `AppEvent` automatically benefits from batching; add coalescing rules in `forward.rs` if introducing new high-frequency delta variants.
+
+## ADR-005: `whisper-rs` Metal Build & `cmake` Requirement
+- **Context:** `whisper-rs v0.15.1` (`metal` feature) compiles vendored `whisper.cpp` + Metal shaders via `cmake` in `whisper-rs-sys`. A Mac has no `cmake` of its own.
+- **Decision:** Use any `cmake` on `PATH`, for example from `pip3 install cmake`, which needs neither sudo nor Homebrew. Whisper inference threads are capped to `available_parallelism().min(4)` inside `crates/glass-core/src/voice/stt.rs` to protect UI frame pacing.
+- **Future Impact:** On a fresh macOS build machine (like the future M5 Max), ensure `cmake` (`brew install cmake` or `pip3 install cmake`) is on `PATH` before compiling. Also place a GGML model (e.g., `ggml-base.en-q5_1.bin` or `ggml-large-v3-turbo-q8_0.bin`) into `~/Library/Application Support/glassroom/models/` to activate live mic transcription; typed Voice Director directives and Kokoro TTS work even without a GGML file.
+
+## ADR-006: Isolated OS Threads for Audio I/O (`cpal`, `whisper-rs`, `kokoro-micro`, `rodio`)
+- **Context:** CoreAudio streams (`cpal::Stream`, `rodio::OutputStream`) are `!Send` on macOS, and CPU/Metal STT/TTS inference must never block Tokio workers serving MCP HTTP requests or SSE streams.
+- **Decision:** Spawned two dedicated OS threads (`glass-voice-stt` and `glass-voice-tts`) communicating via bounded `std::sync::mpsc::sync_channel` queues. `kokoro-micro::TtsEngine::new()` initializes lazily on the first spoken phrase inside a thread-local Tokio runtime so app launch stays instant.
+- **Future Impact:** Never move `cpal::Stream` or `rodio::OutputStream` onto Tokio tasks. Any future wake-word or VAD detector should live inside `glass-voice-stt`.
+
+## ADR-007: Native `tauri-plugin-liquid-glass` + Restricted CSS Refraction
+- **Context:** Full-screen CSS `backdrop-filter: blur(40px)` causes frame drops during high-rate text streaming on Apple Silicon WebKit.
+- **Decision:** Apply Apple's native `NSGlassEffectView` (`tauri-plugin-liquid-glass v0.1.6`) to the root window with automatic fallback on older macOS, and restrict CSS `backdrop-filter: blur(40px) saturate(200%)` + specular/caustic/glare layers strictly to floating surfaces (`TopNav`, `ComposerDock`, `ModelInspector`, `VoicePopover`, `FoldersView` sleeves, `DevSimulator`).
+- **Future Impact:** Avoid adding `backdrop-filter` to scrolling message items (`StreamPane` rows) or sidebar list items so 60–120 FPS rendering is preserved during dual streaming.
+
+## ADR-008: Mock Mode Virtual 96 GB Unified Memory Preview
+- **Context:** The 4 mock models (`63 GB`, `61 GB`, `48 GB`, `7.6 GB`) target the future 128 GB M5 Max (`metal_budget_gb: 96.0`), while the dev machine is an 8 GB M1 (`dev_m1_8gb`, `metal_budget_gb: 5.5`).
+- **Decision:** In `provider_mode == "mock"`, `telemetry::sample_memory` projects loaded mock model weights against a 96 GB virtual budget (labeled `Unified Memory (Sim)`) while exposing real host RAM from `sysinfo` in the tooltip. In `live` mode, it strictly reports real host unified memory against the active hardware profile's `metal_budget_gb`.
+- **Future Impact:** Switching to `"live"` + `"prod_m5max_128gb"` in `config.json` (or Settings UI) transitions seamlessly with zero code changes.
+
+## ADR-009: Bundle Identifier & Tauri CLI Choice
+- **Context:** the original specification names the bundle identifier `com.glassroom.app`. Tauri v2 emits a non-fatal warning noting that `.app` suffixes on macOS bundle IDs are discouraged by Apple notarization tooling.
+- **Decision:** Kept `com.glassroom.app` as specified, and used `@tauri-apps/cli` (`npm run tauri`) rather than compiling `cargo-tauri` from source.
+- **Future Impact:** Before notarizing or distributing `GLASSROOM.app` outside local personal use, consider changing `identifier` in `src-tauri/tauri.conf.json` to `com.glassroom.desktop` or `com.glassroom.cockpit`.
+
+## ADR-010: Absolute `lms` Resolution & 4-Second Teardown Ceiling
+- **Context:** macOS Dock-launched `.app` bundles do not inherit `.zshrc` `PATH`.
+- **Decision:** `LifecycleManager::resolve_lms_binary()` checks `$HOME/.lmstudio/bin/lms`, `/opt/homebrew/bin/lms`, `/usr/local/bin/lms`, then `which lms`. On `RunEvent::ExitRequested`, teardown runs `runner.cancel_all()`, `voice.shutdown()`, `mcp.shutdown()`, SQLite `wal_checkpoint(TRUNCATE)`, and (in `live` mode) `lms unload --all` + stopping managed server/daemon, hard-capped at 4 seconds.
+- **Future Impact:** Any future background subprocesses managed by `glass-core` must register with `GlassCore::shutdown()` and respect the 4-second quit budget.
+
+## ADR-011: Split-View as a Draggable Canvas Layout (Not a Separate Tab)
+- **Context:** Having `Split` as a standalone top-nav tab forced unnecessary tab switching and hid which chats were paired together.
+- **Decision:** Removed `Split` from `TopNav` and the icon rail. Split-View is now a layout state of the `Chats` canvas whenever `primaryChatId` and `secondaryChatId` are paired, separated by a pointer-draggable glass resize handle (`14%`–`86%`, double-click resets to `50/50`, persisted to `ui_state`) plus per-pane `Focus`/`50/50`/`Swap`/`Close` controls.
+- **Future Impact:** Any feature that launches a second concurrent pane (Voice Director auto-split, MCP orchestrator arrival, Composer Split) simply sets `secondaryChatId` while keeping `activeTab = "stream"`.
+
+## ADR-012: Unified Sidebar Feed (Active + Indented Dual Bracket Top, History Bottom)
+- **Context:** Splitting `Initiated by Me` and `From Orchestrator` into separate tabs/sections fragmented active visibility.
+- **Decision:** Merged all origins (`Me`, `Voice`, `Neon`, `Claude`) into one unified sidebar feed distinguished by compact inline origin badges. Active/running chats pin to the top under `ACTIVE`; paired Dual Split chats render indented together inside a `.dual-split-group` bracket with a `DUAL SPLIT` badge and 1-click unsplit. All inactive/completed chats appear below under `HISTORY`.
+- **Future Impact:** Future caller origins (e.g., Codex or custom MCP agents) plug into `originBadge()` without adding new sidebar tabs.
+
+## ADR-013: Live VS Code Workspace Git Diff Inspector & Inline Diff Cards
+- **Context:** Projects live in VS Code folders, and clickable change summaries are useful (`3 files changed · +162 -14 · Review diff →`) directly inside GLASSROOM.
+- **Decision:** Added `crates/glass-core/src/diff.rs` to discover recent VS Code project folders (`storage.json` + local roots), execute `git diff` / `git status` for real line-numbered unified diffs (including untracked files), emit `StreamBlock::FileDiff` inline in streams (stored backwards-compatibly in `message_blocks` with `metadata_json.is_file_diff = true`), and render a full-height `DiffDrawer` + `Open in VS Code` action.
+- **Future Impact:** Real agent tool runs that mutate files in a linked repo can emit `StreamBlock::FileDiff` after `inspect_workspace_diff()` with zero schema migration required.
+
+## ADR-014: Crystal-Clear Native Liquid Glass (`GlassMaterialVariant::Clear`)
+- **Context:** Opaque charcoal backgrounds and smoky `rgba(26, 29, 36, 0.56)` fills obscured Apple's native `NSGlassEffectView` translucency and made glass appear gray/black.
+- **Decision:** Switched native window material to `GlassMaterialVariant::Clear` (`tint_color: None`), made `.cockpit-shell` translucent, defaulted backdrop to `Pure Clear` (no colored blobs unless chosen in Settings), and tuned `.liquid-glass` to high-transmission clear white refraction (`blur(22px) saturate(185%) brightness(1.06)`).
+- **Future Impact:** Maintain high-contrast ink tokens (`--ink-primary`) and avoid opaque gray/black surface fills when adding new drawers or modals.
+
+## ADR-015: Apple HIG Liquid Glass Contrast & Regular Material (`GlassMaterialVariant::Regular`)
+- **Context:** Using `GlassMaterialVariant::Clear` with low-alpha light frost (`rgba(255,255,255,0.24)`) over dark macOS desktops/VS Code caused dark ink on the sidebar to become nearly unreadable.
+- **Decision:** Switched native window material to Apple HIG's mandated `GlassMaterialVariant::Regular` for text-bearing navigation surfaces, auto-matched initial theme to macOS `prefers-color-scheme`, raised Light Mode frost opacity (`0.74–0.84`) so dark ink (`#0b0e14`) holds >=10:1 contrast even over pitch-black windows behind the app, and paired Dark Mode translucent crystal (`0.48–0.66`) with pure crisp white ink (`rgba(255,255,255,0.96)`). Floated the sidebar inside a concentric rounded panel (`border-radius: 16px`) clearing the native macOS Overlay traffic lights.
+- **Future Impact:** Never lower Light Mode frosted panel opacity below `0.72` for text-bearing chrome, and test both themes against dark and bright desktop backgrounds.
+
+## ADR-016: Full Sender Identity + Thought Level (`sender_label`) & Minimal Telemetry Footer
+- **Context:** Short origin tags (`Neon`, `Claude`) omitted the sending model version and reasoning effort; the `Focus` split button was redundant with the draggable splitter; the 24h Activity sparkbar and 28-block VRAM barcode felt cluttered/cheeky.
+- **Decision:** Added idempotent `ALTER TABLE chats ADD COLUMN sender_label TEXT` migration and `sender_label`/`thought_level` fields across `StartTurnRequest` and MCP `DelegateTaskArgs` (defaulting to `"Neon 4 High"` / `"Claude Opus 4.6 High"`). Removed the Split `Focus` button (using authored SVG `IconSwap` + `IconClose`), removed the `24h Activity` sparkbar, and replaced the barcode VRAM gauge with a sleek 4px continuous hairline Apple memory meter.
+- **Future Impact:** Frontier MCP callers can pass explicit `sender_label` (e.g., `"Neon 4 High"`, `"Claude Sonnet 4.6 Medium"`) or `thought_level` and GLASSROOM persists and displays it across the sidebar, stream panes, and Folders explorer.
+
+## ADR-017: Sync `NSWindow.appearance` via `set_window_theme` + Single-Stack Translucent Vibrancy
+- **Context:** there were two root causes of sidebar opacity/contrast failure: (1) stacking `--bg-canvas` (0.62) under `--bg-sidebar` (0.82) produced 93.2% solid opaque white, killing native macOS blur; (2) toggling in-app Light/Dark never called `window.set_theme(...)`, leaving `NSGlassEffectView` in Dark Aqua under Light Mode dark ink (or vice versa).
+- **Decision:** Added `set_window_theme` Tauri command (`window.set_theme(Some(Theme::Light | Theme::Dark))`) invoked on bootstrap and every theme switch so native macOS `NSGlassEffectView` flips appearance in lockstep. Lowered `.cockpit-shell` (`--bg-canvas: 0.08` light / `0.14` dark) and `.mission-sidebar` (`0.30` light / `0.065` dark) to single-stack translucent glass, plus `@media (prefers-reduced-transparency: reduce)` fallback.
+- **Future Impact:** Never double-stack high-alpha layers on top of `--bg-canvas`; always sync `api.setWindowTheme` whenever theme changes.
+
+## ADR-018: Frameless Chat-on-Glass with CSS `mask-image` Fade & Live Activity Monitor Memory Pressure Graph
+- **Context:** The outer `.stream-pane` card box created dead margins around chats instead of letting conversations sit directly on the frosted glass. Activity Monitor's Memory Pressure graph was missing, too.
+- **Decision:** Removed `.stream-pane` outer card box completely (`background: transparent; border: none`), floated `.pane-header` as a crisp glass pill, and applied CSS `mask-image` scroll-edge fade to `.pane-feed` so scrolling messages dissolve into native OS glass behind the floating header and bottom Composer Dock. Added a 2-second rolling `kern.memorystatus_vm_pressure_level` + `sysinfo` telemetry sampler feeding an authentic recessed Liquid Glass Activity Monitor SVG area graph (`Nominal` green / `Elevated` yellow / `Critical` red).
+- **Future Impact:** Keep `.pane-feed` top/bottom `mask-image` stop offsets aligned with `.pane-header` height and `.composer-dock` clearance.
+
+## ADR-019: Show Full Installed System RAM (`128 GB` / `8 GB`) + `Free for Local Models` Headroom
+- **Context:** Displaying only macOS's ~75% Metal wired ceiling (`96 GB` on a 128 GB M5 Max or `5.5–6 GB` on an 8 GB M1) made the machine look smaller than its actual installed RAM.
+- **Decision:** Updated `MemorySnapshot` in `crates/glass-core/src/telemetry.rs` to report `total_system_gb` (full `128 GB` in Mock Mode, exact installed `8 GB` in Live Mode), `model_weights_gb` (resident weights of currently loaded models), and `free_for_models_gb` (remaining headroom under macOS's GPU/OS safety ceiling), shown directly under the Activity Monitor Memory Pressure Graph.
+- **Future Impact:** Keep `total_system_gb` equal to physical/simulated total RAM and compute `free_for_models_gb` against macOS's wired Metal ceiling so users never confuse total RAM with usable GPU headroom.
+
+## ADR-020: Exact macOS Activity Monitor Telemetry (`vm_stat` + `memory_pressure -Q`) & Load Guardrails
+- **Context:** `sysinfo::used_memory()` read ~0.7 GB lower than macOS Activity Monitor because macOS counts `App Memory + Wired + Compressed + kernel/GPU overhead` differently. Users also need hard OOM guardrails preventing loading models larger than available RAM headroom.
+- **Decision:** Replaced host RAM sampling on macOS with native `vm_stat`, `sysctl -n hw.memsize vm.swapusage kern.memorystatus_vm_pressure_level`, and `memory_pressure -Q`, matching Activity Monitor's `Memory Used`, `App Memory`, `Wired`, `Compressed`, `Cached Files`, `Swap`, and `Memory Pressure %`. Added a clickable `MemoryPopover` listing top live macOS process memory utilizers (grouped by app via `sysinfo`) + 1-click model Unload, and enforced a hard guardrail inside `GlassCore::load_model()` blocking loads where `size_gb + kv_overhead > free_for_models_gb`.
+- **Future Impact:** Any future model-loading entry point (MCP, Voice Director, auto-load on chat) should route through `GlassCore::load_model()` so the RAM guardrail protects macOS consistently.
+
+## ADR-021: Embedded Multi-Source Model Shop (`lmstudio-community`, `mlx-community`, `Hugging Face`)
+- **Context:** Users want to browse LM Studio & Apple MLX model catalogs and pull models directly from GLASSROOM's `Models` tab without opening LM Studio.
+- **Decision:** Added `crates/glass-core/src/shop.rs` querying Hugging Face's public API (`lmstudio-community`, `mlx-community`, and `filter=mlx`) with a curated offline fallback catalog, RAM fit badges computed against live `free_for_models_gb` / `total_system_gb`, and 1-click download (`POST /api/v1/models/download` or `lms get` in Live Mode; instant mock pool registration in Mock Mode).
+- **Future Impact:** Adding Ollama or custom registry sources only requires adding a new `source` arm in `crates/glass-core/src/shop.rs`.
+
+## ADR-022: Unified Pinnable Sidebar Chats (Removing Active vs. History Split)
+- **Context:** Splitting sidebar chats into separate `ACTIVE` and `HISTORY` lists added unnecessary vertical churn. One list with optional pinning at the top is simpler.
+- **Decision:** Merged sidebar chats into a single `Chats` section in `Sidebar.tsx` with hover-reveal `IconPin` toggles persisted in SQLite `ui_state` (`pinnedChatIds`), floating pinned chats to the top in pin order while preserving the indented `Dual Split` bracket when two chats are paired.
+- **Future Impact:** Keep all chat listing logic inside the unified `orderedChats` selector; avoid re-introducing multi-bucket sidebar partitions.
+
+## ADR-023: Streamlined Box-Free Chat Stream with Right-Aligned Sent Bubbles
+- **Context:** Stacked bordered boxes for headers, thoughts, tool calls, and code blocks cluttered the main chat stage; only sent prompts and interactive file diffs benefited from distinct card/bubble framing.
+- **Decision:** Flattened `.pane-header`, `.thought-inline` (`Thought for 1.1s ▸`), `.tool-inline` (`cargo_check`), and `.md-code-block` into clean box-free flowing typography directly on the glass. Separated conversation direction left-to-right: sent messages (You / Voice / Neon / Claude) sit right-aligned in the exact same subtle glass bubble style as the interactive `3 files changed` diff review card (`.inline-diff-card`), while local model reasoning, tools, answers, and diff cards flow down the left.
+- **Future Impact:** Keep assistant stream elements borderless/flowing so the `3 files changed` diff card and right-side sent bubbles remain the only intentional card surfaces inside a thread.
+
+## ADR-024: Active Keystroke-Debounced & Cached Model Shop Search
+- **Context:** Requiring users to type a full word and press Enter/Submit made Model Shop discovery sluggish.
+- **Decision:** Added instant client-side narrowing on every keystroke in `ModelsView.tsx` paired with a 240ms debounced live Hugging Face API query, stale-response request ID guards (`shopSearchReqId`), and a 48-entry in-memory query cache (`shopQueryCache`) in `useCockpitStore.ts` so backspacing and tab switches resolve in 0ms without redundant network traffic.
+- **Future Impact:** Keep `shopSearchReqId` guarding every async shop fetch so out-of-order responses never overwrite newer keystrokes.
+
+## ADR-025: Sidebar Live Inference Strip Above Memory Pressure
+> ADR-044 replaces the figures in the strip with plain words. The strip itself stays.
+
+- **Context:** On Apple Silicon, live decode speed (`tok/s`), effective unified memory bandwidth (`GB/s`), TTFT, and KV-cache context fill are high-signal indicators of local inference health, especially during concurrent Split-View runs.
+- **Decision:** Enhanced `applyStreamBlock` in `useCockpitStore.ts` to compute real-time rolling `tok/s`, live TTFT, and prompt/output token counts while deltas stream, and mounted a compact **Live Inference Strip** directly above the Activity Monitor Memory Pressure graph in `Sidebar.tsx`. Expands live with active model(s), combined `tok/s`, estimated `GB/s` decode bandwidth (sparse MoE-aware), `TTFT`, and a KV-cache fill progress bar; collapses quietly to last-run summary when idle.
+- **Future Impact:** Any future per-run metrics (prompt prefill `pp tok/s`, KV-cache RAM footprint, or one-click Abort) slot cleanly into this strip.
+
+## ADR-026: Native macOS `GlassMaterialVariant::Clear` + Single-Stack Optical Clarity (Research Logged)
+- **Context:** `GlassMaterialVariant::Regular` combined with `--bg-canvas` alpha veils and `18px–28px` CSS double-blur made the window look milky instead of clear Liquid Glass; `.icon-rail`'s `border-right` plus `.mission-sidebar`'s `6px` left margin also created a thin vertical artifact strip.
+- **Decision:** Probed `NSGlassEffectView` on macOS 27 (`set_variant:`, `setStyle:`, `setTintColor:`, `setCornerRadius:`, `set_scrimState:`), switched startup to `GlassMaterialVariant::Clear` in `src-tauri/src/lib.rs`, added live `set_glass_variant` switcher in Settings (`Clear`, `Dock Crystal`, `Control Center`, `Regular`), set `--bg-canvas: transparent`, lowered sidebar/control fills to sheer crystal with crisp specular rims (`blur(6px)` sidebar / `blur(12px) saturate(210%)` pills), removed `.icon-rail` right border and sidebar left margin, and documented all findings in `docs/liquid-glass-research.md`.
+- **Future Impact:** Reference `docs/liquid-glass-research.md` before modifying any glass token or `backdrop-filter` rule; never re-introduce double alpha/blur stacking or vertical rail divider borders.
+
+## ADR-027: Full-Stack Audit Hardening (Live SSE Framing, End-to-End Cancellation, Guardrails, 120 FPS Render & Native Clarity Controls)
+- **Context:** a full-stack audit identified live-mode LM Studio stream bugs (chunk-boundary UTF-8 corruption, silent mid-stream failures, non-propagated aborts, missing idle timeout), bypassed OOM/profile guardrails, StrictMode double-apply & DB-overwrite sync gaps, dual-stream IPC coalescing & React render storms, missing macOS `Info.plist` microphone string, and unbounded quit teardown.
+- **Decision:**
+  1. **Live LM Studio & Runner:** Rewrote `LmStudioProvider::stream_chat` with byte-level `b'\n'` line buffering, full HTTP error body extraction, 60s idle timeout, `tx.send().is_err()` abort propagation, stateful split-delta `<think>` + stray `</think>` parser, `stream_options.include_usage` real token stats + decode-only `tok/s`, `finish_reason: "length"` notice, and non-LLM model filtering. Added `sanitize_history_messages` (strict role alternation & context truncation), `cancel_run` (`'cancelled'` DB status via `PRAGMA user_version = 2` migration), `max_concurrent_streams` semaphore admission control, and `ensure_model_ready_for_inference` across all chat/MCP/voice paths.
+  2. **Lifecycle, Telemetry, MCP & Voice:** Added `src-tauri/Info.plist` (`NSMicrophoneUsageDescription`), 6s hard ceiling on `ExitRequested`, atomic `config.json` writes with corrupt-file backups, single-start 2s memory sampler (`spawn_blocking` + `iogpu.wired_limit_mb` + profile `metal_budget_gb`), startup stale-status reconciliation, `VoiceDirector` `Weak<GlassCore>` + `Lagged` recovery + bounded 60s `try_lock` audio buffer, MCP `CallToolResult::error` (`isError: true`) + localhost `Origin`/`Host` DNS-rebinding middleware, and UTF-8 `percent_decode` + fast `--numstat` workspace scans in `diff.rs`.
+  3. **IPC & 60–120 FPS UI + Native Liquid Glass Controls:** Added per-`(chat_id, message_id)` coalescing + zero idle wakeups + `ResyncRequired` + forwarder cancellation on reconnect in `subscribe_events`; guarded StrictMode bootstrap, preserved fresher live blocks during `ensureChatLoaded`, switched all panels to `useShallow` selectors + `React.memo` + target-only message copy, upgraded Composer to auto-growing textarea + model picker + Stop controls (`⌘.`), added live Hardware Profile switcher & native macOS 27 `set_glass_clarity_options` (`_subduedState` / `_scrimState`) + static `2.5%` anti-banding micro-grain on elevated drawers.
+- **Future Impact:** Covered by `crates/glass-core/tests/audit_hardening.rs` (fake `axum` SSE server, cancellation disconnect, history sanitization, semaphore limits, diff UTF-8/quoted paths, config & stale-DB recovery).
+
+## ADR-028: Day-One Readiness for the Three-Window Workflow (Async Jobs, Host-Aware Config, Compact Layout & MCP Rework)
+- **Context:** A third audit checked the app against its real use: a frontier chat, GLASSROOM and a work app side by side. Jobs blocked until the model had loaded, a fresh install started in mock mode, the window needed 1080pt, and MCP clients could time out, retry and create duplicate jobs.
+- **Decision:**
+  1. **Jobs return first, then load.** The chat, the user message and a `loading` status are saved before any model work, and the chat ID is reserved so a second Send can't start a parallel run. Loads run in their own task under one admission lock, which already-loaded models skip. UI loads hold the same lock until they finish.
+  2. **Host-aware config.** Every field has a serde default, and a damaged file is backed up and salvaged field by field. First launch builds a profile from installed RAM and picks live mode when LM Studio is present; moving to a different Mac adds a profile for it.
+  3. **One memory formula.** `size + KV bytes per token × context`, shared by the guardrail and the "Fits" badges, and it counts models that are already loaded. `lms load --estimate-only` was rejected: on LM Studio 0.4.32 it returned the same figure for 8K and 32K contexts, at low confidence.
+  4. **Reasoning by capability.** LM Studio's `capabilities.reasoning` decides whether output starts inside a thought, so models that open `<think>` in the prompt template don't leak reasoning into the answer.
+  5. **MCP.** 45-second sync window, default port 8420, optional `model`, validated IDs, `chat_id` follow-ups, `cancel_local_job` and `unload_local_model`, server name and instructions, and caller identity taken from the client's own `clientInfo` (new `agent` origin). Titles of the user's own chats are never sent to agents.
+  6. **Lifecycle.** An instance lock stops two copies sharing one database, quitting unloads only models GLASSROOM loaded, and engine health is re-checked while running.
+  7. **Database v3.** Migrations run on one connection with foreign keys off, inside a transaction, so rebuilding `chats` can't cascade into `messages`. Chats page beyond 200 and search covers all of them.
+  8. **Layout and polish.** 480×560 minimum, sidebar drawer below 900px, stacked split below 760px, float-on-top, MCP Bridge page, profile editing, copy buttons, tables and links, collapsed long context, real download progress, a saved mute, and a global talk shortcut (`tauri-plugin-global-shortcut`).
+- **Future Impact:** Never await a model load before the chat row exists. Change the memory formula in `provider/sizing.rs` and `src/lib/memory.ts` together. Run any table rebuild on a single connection. Covered by `round3_live_engine.rs`, `round3_config_db_mcp.rs` and the on-request `live_lm_studio.rs`.
+
+## ADR-029: Round 4 Audit Fixes (Right Chat, Nothing Lost, Nothing Left Running)
+- **Context:** Three audits of the code after ADR-028 found 38 problems, none of them data loss on the normal path. All were confirmed and fixed.
+- **Decision:**
+  1. **The composer names its target.** Messages continue the chat shown there, and always start a new chat from any other tab. Nothing but the user fills an empty new-chat pane, deleting the open chat never moves the draft to another one, and agent tasks never switch tabs. Deleting asks once more in the row.
+  2. **Reasoning needs proof.** `<think>` only counts before the answer starts. Reasoning that no tag confirmed becomes the answer (`StreamBlock::ReasoningWasAnswer`), and an empty reply is a failure.
+  3. **Stop closes the connection** at any point, including before the first token. The first-token limit covers the wait for headers too.
+  4. **Loads belong to the engine, not the caller.** `ensure_model_ready_for_inference` runs in its own task and records ownership before loading, so giving up mid-load can't overlap loads or leave a model behind. Auto-unload first checks that the new model can fit, then frees as little as needed, GLASSROOM's own models first.
+  5. **One quit path.** ⌘Q, the Dock, logout and the red button all run the same shutdown. LM Studio is stopped only if `lms ... status` clearly said it was not running before GLASSROOM started it.
+  6. **Agents:** results survive a restart (`job_id` is stored with the prompt), `wait_seconds` replaces polling, all job tools share one answer shape, client cancellation stops the run, oversized input is refused before loading, and mock output is marked `simulated`. A busy bridge refuses with an explanation instead of queueing.
+  7. **Folders can't run programs.** Git runs with hooks, fsmonitor, external diff and textconv off. A folder whose own config defines `filter.*` or `include*` isn't compared until the user allows exactly the settings shown (`trustedRepos` in `ui_state`).
+  8. **Voice:** a turn number keeps stopped requests from touching later ones, listening ends by itself after 60 seconds, and the audio output opens only to speak, so the Mac can sleep. The speech voice is downloaded only on request and checked against a pinned SHA-256.
+  9. **Mock mode can't stick by accident.** `auto_live` is set only when a first launch finds no LM Studio, and choosing a mode clears it. Files from before the setting never switch by themselves.
+  10. **Settings saves are queued,** and each one is applied to the latest saved version.
+  11. **Signing:** the packaged app is signed ad hoc, which also turns on the hardened runtime. Anything macOS protects then needs an entry in `src-tauri/Entitlements.plist` as well as a reason in `Info.plist`.
+- **Future Impact:** Never build the packaged app with `CARGO_NET_OFFLINE` or `--offline`: `ort-sys` then skips its prebuilt library and linking fails. Add new open/close chat logic through `withoutChat` and `composerTarget`. Never treat a dropped future as a cancelled load. Set `GLASSROOM_LMS_PATH` in any test that can reach `LifecycleManager`, or it will drive the real LM Studio. Covered by `round4_live_engine.rs` and `round4_safety.rs`.
+
+## ADR-030: Delegation That Saves Tokens (Files by Path, a Queue, Honest Results)
+- **Context:** research found that delegating could hardly save frontier tokens: a file reached the local model only if the agent read it and typed it out again.
+- **Decision:**
+  1. **Files by path.** `files` takes up to 20 paths, each with an optional range of lines. GLASSROOM reads them only inside `agent_folders`, which starts empty and which only the user can fill, in Settings > Files for Agents. The home folder, `~/Library` and anything above them can't be shared. Links that lead outside, key and password files, pipes and binary files are refused, and a call reads all its files or none. The text goes to the model and into the chat, never back to the agent.
+  2. **Checked at the open, not only before it.** Paths are resolved first, then opened with `O_NOFOLLOW_ANY`, so a file swapped for a link in between can't lead outside. A shared folder that was itself replaced by a link no longer counts as shared.
+  3. **Cut-off answers say so.** `truncated: true` replaces the note that used to be written into the answer, and the chat shows "Cut off". It is stored, so it survives a restart.
+  4. **A quarter of the context is kept for the answer.** Longer input is refused, with the size of each file. The limit uses the context LM Studio reports after loading, not the one that was asked for. Since ADR-033 it is the smaller of the two.
+  5. **The agent sees what you did.** A result carries `cancelled_by` and `user_followup` (your last message in that chat and its answer). The message box says so in delegated chats.
+  6. **Agents queue, you don't.** This reverses point 6 of ADR-029, which refused extra jobs. Agents may use every slot but one and wait first in, first out, up to 32 jobs. Your own chat or voice question starts at once, or is refused when even your slot is in use. With a limit of one there is no slot to keep free. A waiting job has the status `queued`, holds no model and loads nothing. Database v4 allows that status.
+  7. **Facts and text are separate.** Job tools answer with a small JSON block, then the output as plain text in pages of 30,000 characters (`next_offset`).
+  8. **Long waits.** Claude Code may wait up to 30 minutes in one call, kept alive by a progress message every 20 seconds, or 4 minutes if it doesn't ask for progress. Clients that declare the MCP tasks extension get a task instead. All others keep the 45-second limit.
+  9. **Thinking can be set per task** (`reasoning`: `off`, `low`, `high`) and in the message box. It is sent only if the model lists the choice, and once more without it if LM Studio refuses. The agent is told when the model reasoned anyway.
+- **Left out:** passing uncommitted git changes directly, and queueing jobs whose model doesn't fit in memory yet (they still fail with the reason).
+- **Future Impact:** Any new way for agents to read files must go through `files::read_shared`. Its name check can't find a password inside an ordinary file, so never describe it as a secret scanner. Take slots only through `Admission`. The values LM Studio accepts for `reasoning_effort` are undocumented, so keep the retry. `O_NOFOLLOW_ANY` exists only on macOS. Covered by `round5_delegation.rs` and the unit tests in `files.rs` and `runner/admission.rs`.
+
+## ADR-031: Reliable All Day (Real Memory Figures, Backups, Honest Failures, a Way Back)
+- **Context:** research found that the app misjudged memory, hid failed saves and start-up errors, and had no backup, log or version history.
+- **Decision:**
+  1. **Context memory comes from the model's own `config.json`.** `provider/layout.rs` finds the folder by name and size (within 2%) and counts full, sliding-window and linear layers. At 65,536 tokens Muse Glimmer 1.5 now needs about 0.9 GB, not 17.2, and Qwen4-35B 1.3 GB, not 6.4. A margin of 5% of the weights (0.1 to 3 GB) comes on top. Anything unclear is counted in full, and models without a readable config keep the old table.
+  2. **macOS decides what memory pressure is.** The kernel's own level replaces our thresholds. After 30 seconds of pressure the user is offered to unload the largest idle model. Only at two critical readings in a row does GLASSROOM unload models by itself, and then only idle ones that it loaded.
+  3. **Notices can stay.** Work without a screen of its own reports through `AppEvent::Notice`. `lasting` ones wait for the user, who may be in another app: unsaved answers, memory, failed backups.
+  4. **Failed saves are reported.** Everything a run stores goes through `runner/saver.rs`, which tries twice. If that fails, the user gets a notice, the agent a `note`, and the window still learns how the run ended. A panic in a run or a stream that just stops also ends as a failure with a reason.
+  5. **Interrupted chats say why.** The next start adds "GLASSROOM closed before this answer was finished." to the answer.
+  6. **Backups.** One a day and one before every database upgrade, in `backups` beside the database. The last 7 and 3 are kept. The file is checked at every start. A damaged one is left alone, and the message names the newest backup. The app never restores one by itself.
+  7. **A log file** a day in `~/Library/Logs/GLASSROOM`, kept for 14 days, without prompts or answers. If the app can't start, a dialog says why.
+  8. **LM Studio's answers are read strictly.** A model list without the expected fields is an error that names the field, not an empty list. A refusal (API token, wrong server) is shown as such, and nothing tries to start LM Studio because of it. Every copy of a model is counted and unloaded; at quit only our own copy.
+  9. **History is dropped in steps** of a quarter of the budget, so a long chat keeps the same beginning for several turns and LM Studio can reuse its prompt cache.
+  10. **The Mac stays awake while a job runs** (`caffeinate -i`, tied to our process). The screen may still turn off, and closing the lid still sleeps.
+  11. **Git, one check, one install.** `scripts/check.sh` runs the build, the linter and all tests, and the pre-commit hook its fast part. `scripts/install.sh` builds, signs, quits the old copy, moves it to the Trash and opens the new one. `scripts/signing-certificate.sh` makes a local certificate, because macOS ties the microphone permission to the signature.
+- **Left out:** hosted checks, and restoring a backup from inside the app.
+- **Future Impact:** Change the memory formula in `provider/mod.rs` and `src/lib/memory.ts` together. Save through `Saver`, never with `let _ =`. Never log prompts or answers. Raise `SCHEMA_VERSION` with every migration, or no backup is made before it. After an LM Studio update run `live_lm_studio.rs`, whose first test only reads. Covered by `round5_reliability.rs` and the unit tests in `layout.rs`, `telemetry.rs`, `backup.rs` and `awake.rs`.
+
+## ADR-032: Easier to Live With (One Shortcut, a Quiet Menu Bar Icon, Retry and Edit, Readable Text)
+- **Context:** the app was fine to look at but awkward to have open all day: a narrow window couldn't be moved, it spoke twice for every agent job, a restart could change the model of the open chat, and chat text depended on the wallpaper.
+- **Decision:**
+  1. **The window remembers its place** in `window.json` (`window_frame.rs`), in points, so a change of screen resolution doesn't matter. A place that is no longer on any screen is ignored. The window is created hidden and shown once it is placed. The whole top strip and the icon rail can be dragged, and the smallest size is 480×420.
+  2. **One shortcut, `⌃⌥G`,** brings GLASSROOM to the front with the cursor in the message box. Pressed again, it hides the app and the previous one is back in front. `⌘L` and `⌘N` do the same inside the app. Each system-wide shortcut reports its own error in Settings.
+  3. **The menu bar icon is the notice board** (`menu_bar.rs`, `tray.rs`). It shows how many jobs run, and a dot for what needs the user: their own chat failed, LM Studio or the bridge is down, a download failed. An agent's failed job is only counted in the menu, because the agent is told anyway. Looking at the window clears it. macOS notifications were left out: they need a permission, and the icon may be enough.
+  4. **Spoken announcements are off, once, for everyone.** `settings_version` in the config makes such a change happen a single time, so turning them on again lasts. They then speak at most once a minute, about jobs that ended.
+  5. **A chat only counts as seen in a window the user is working in** (`document.hasFocus()`), not in one behind others.
+  6. **Retry and Edit replace the last turn,** and only the user's own. The old answer is deleted when the new one produces its first output, so a model that fails to load never costs an answer. There are no branches. Edit keeps the attached files and puts an unfinished draft back afterwards.
+  7. **Every answer stores its model and how it ended** (`messages.model_id`, `messages.outcome`, database v5). The composer takes over the model of the chat that is opened, and marks its model when it differs.
+  8. **Dropped text files** go through the same estimate as files from agents. Their text stays in the Rust side until the message is sent; the window only learns name and size. Unlike an agent, the user may drop a file from any folder.
+  9. **One veil behind chat text** (since ADR-046 behind the whole window), without an edge, white or near-black, 67% by default. The Clarity slider changes it. It is a single layer, so ADR-026 still holds. Small print is at least 11 px, answers are 15 px and code 13 px, and `⌘+`, `⌘-` and `⌘0` change the text size. WebKit has no media query for Reduce Transparency, so the app reads the setting from macOS each time the window gets the focus.
+  10. **A growing answer only redraws its last piece.** `splitMarkdown` cuts at blank lines where nothing can belong together across the cut. The pieces are drawn exactly like the whole. Reasoning shows its last 4,000 characters while it runs.
+- **Left out:** macOS notifications, branches, images and PDFs as attachments, and a veil behind the sidebar.
+- **Future Impact:** A new way to open a chat needs no code for the model: the store's subscription at the end of `useCockpitStore.ts` follows `primaryChatId`. Change `splitMarkdown` and `MarkdownPiece` together, and compare pieces with the whole. Raise `SETTINGS_VERSION` for a default that must change for existing users. Text colours are the `--accent-*` and `--ink-*` tokens, dots the brighter `--dot-*`. Covered by `round5_daily_use.rs` and the unit tests in `window_frame.rs`, `menu_bar.rs`, `forward.rs`, `files.rs` and `voice/mod.rs`.
+
+## ADR-033: Ready for a Real Engine (Context Within the Budget, Answers With an End, Our Own Connector)
+- **Context:** LM Studio's MLX engine can load a model with far more context than it was asked for, which has frozen a 128 GB Mac. Tried here with a real model: loaded with 1,024 tokens of context and no limit on the answer, it wrote on past about 3,000 and didn't stop. So on MLX the context is not a limit at all. The Claude desktop chat reached GLASSROOM through `mcp-remote`, which needs Node and quits if GLASSROOM isn't open yet.
+- **Decision:**
+  1. **GLASSROOM uses at most the context it asked for.** `ModelInfo::settle_context` takes the smaller of asked and reported. The rest is kept in `reported_context_length`, shown in the Model Inspector, and announced once per model. A model loaded elsewhere keeps its size if that fits the memory budget, and otherwise gets the profile's default. Once a model is unloaded, however that happened, what was asked for is forgotten.
+  2. **Memory is counted by engine.** llama.cpp takes the memory for its whole context at the start, so the reported size counts. MLX takes it as the context fills, so the size in use counts.
+  3. **Every answer has a limit:** `max_tokens` is the context minus the estimated prompt, reasoning included. Only then does the MLX engine report that it ran out of room, which "Cut off" depends on. A model stuck in a loop now ends at its context.
+  4. **`glassroom --mcp-stdio` is the connector** for apps that start a program instead of opening an address (`mcp/connector.rs`). It opens no window, database or log, and reads only the port from the settings. It always starts and lists the tools by itself, and opens a new connection for every call, so the order in which apps are opened doesn't matter. If GLASSROOM is closed, the answer says that nothing was sent. If the connection breaks after sending, the answer says that a task may be running: nothing is ever sent twice.
+- **Left out:** counting memory for every parallel job (ADR-034), and opening GLASSROOM from the connector.
+- **Future Impact:** Never take `active_context_length` from the provider directly, only from `GlassCore::list_models`, which settles it. Send every chat with `max_tokens`. The connector must never write to standard output or to the app's files. The MCP library always asks for progress, so the connector shortens long waits itself for apps that didn't. Run `live_lm_studio.rs` for every new model and LM Studio update. Covered by `round6_prepare.rs`.
+
+## ADR-034: Memory for Every Job That Runs at Once
+- **Context:** the guardrail counted one context per model, but LM Studio runs up to 4 jobs at once on it, and on MLX each has its own. Measured with Qwen3.5-0.8B in LM Studio's own MLX engine (1.16.1), with the engine's memory counter:
+  - Each further job adds its own context and a small fixed part.
+  - Reading a prompt takes a block of memory for a moment, for one prompt at a time: 0.2 GB for 100 tokens, 1.1 GB from 2,048 tokens on. We set 0.1 GB aside.
+  - With attention heads of an unusual size (Qwen 3.5 and 4, Gemma 4) that block also grows with the context, by 2 bytes per head for each of the 2,048 tokens read at a time. For Qwen4-35B at 65,536 tokens that is 4 GB.
+  - While several jobs write, the engine piles up freed memory, 2 to 3 GB here, and drops it every 512 steps. Held to a limit, the engine's memory library gives it back instead of failing.
+- **Decision:**
+  1. **Needed = weights + jobs × context + one reading block + buffers.** `ModelInfo::kv_cache_gb` has the formula, `ModelInfo::settle_jobs` the number of jobs: the smaller of "Chats running at once" and what LM Studio reports for the model (`parallel`; 4 until it is loaded). llama.cpp shares one context between its jobs and counts as one.
+  2. **Buffers are 5% of the weights, but at least 1.1 GB on MLX,** or twice the weights for a model smaller than the one measured. At most 3 GB, as before.
+  3. **The same number everywhere:** the guardrail, "Fits" badges, Model Inspector, `list_local_models` and the free memory shown. A refusal names the number of chats, and changing that setting updates the figures at once.
+  4. **Freed memory that the engine piles up is not counted.** The engine can do without it. That is why the app says "needs about". (ADR-036 counts it for models with a search index, and corrects this: the engine gives it back near its own limit, not when another app needs the room.)
+- **What it means at 65,536 tokens and 4 chats:** Muse Glimmer 1.5 about 21 GB (18 before), Qwen4-35B 40 GB (33 before), together 61 of the 96 GB budget. gpt-oss-120b 80 GB (67 before).
+- **Left out:** letting a job wait while macOS reports memory pressure, and checking models that are already loaded when "Chats running at once" is raised. With two models loaded, each counts for all the jobs, which is a few GB too many.
+- **Future Impact:** Change `kv_cache_gb` and `neededGb` in `src/lib/memory.ts` together. `FAST_HEAD_SIZES` and the reading step of 2,048 tokens belong to this engine version, so check them after a large LM Studio update. Whether 5% is enough for a large model can only be measured on the new Mac. Covered by `round6_prepare.rs`, `layout.rs` and, with a real model, `live_lm_studio.rs`.
+
+## ADR-035: Agents' Jobs Wait While the Mac Is Short of Memory
+- **Context:** ADR-034 counts what a model needs, but not the freed memory the MLX engine piles up while several jobs run, and not what the browser and other apps take after a model was loaded. Only macOS knows when it gets tight.
+- **Decision:**
+  1. **macOS's own level decides,** read every 5 seconds by the sampler that already watches it (`StreamRunner::set_memory`). At "warn" agents' jobs run one at a time, and none starts beside the user's chat. At "critical" none starts. Back at normal, the line moves on by itself.
+  2. **One at a time instead of none at "warn",** because a Mac with many apps open can stay there for hours, and an agent shouldn't wait for good.
+  3. **The user's own chats and voice questions start as before.** Running jobs go on.
+  4. **The reason is told.** An agent's `note` and progress line say that its job waits for memory. The chat shows "Waiting until more memory is free".
+  5. **Not in mock mode,** which invents its memory.
+- **Left out:** stopping jobs that already run, and a notice of its own, since ADR-031 already offers to unload an idle model.
+- **Future Impact:** Any new limit on when agents' jobs start belongs in `State::free_for_agents`, which both the line and `free_slots` use. Run the tests through `scripts/check.sh`, which pins the memory figure (`GLASSROOM_TEST_USED_GB`); with real figures they fail on a Mac that is nearly full. Never set it for `live_lm_studio.rs`. Covered by the unit tests in `runner/admission.rs` and by `round5_delegation.rs`.
+
+## ADR-036: Memory for Qwen4 and for New Kinds of Models
+- **Context:** the memory formula was wrong for newer models.
+  - Qwen4 keeps a search index beside its context. The engine copies the whole index for each new token and drops the old copies only every 512 tokens. How it does that was read in the installed engine. The amounts (2, 6, 12 and 22 GB for one to four jobs of 48,000 tokens) are scaled up from small arrays and **not measured on the model**.
+  - Newer models describe their layers in other words: an interval, a list of local layers, or middle layers that run several times.
+  - Digits and punctuation take about one token each, so logs were counted up to half too small.
+- **Decision:**
+  1. **Count the index and the pile** (`ContextLayout::pile_bytes_per_token`, times jobs x (jobs + 1)). The extra reading block is dropped for such models: the engine's own test (mlx-engine #389) shows no such growth.
+  2. **Three jobs at once on the new Mac** until it is measured. A saved file that still says 4 for that profile is changed once (`SETTINGS_VERSION` 2).
+  3. **Read `full_attention_interval`, `local_layer_ids` and `loop_config`.** Anything unknown still counts in full. A model whose folder has another name is found by its size, if only one has it. Figures that come only from the size are marked "estimated" in the Model Inspector.
+  4. **Count tokens by kind of character** (`estimate_tokens`): 0.83 to 1.21 of the real number for prose, code, logs, tables and lock files. A file that is too long is refused with line ranges that fit. If the engine still counts more tokens than the context holds, the agent is told not to rely on the answer. Files that fall out of a long chat are named.
+- **What it means at 65,536 tokens and 3 chats:** Muse Glimmer 1.5 about 20 GB, Qwen4-35B 53 GB, together 73 of the 96 GB budget.
+- **Future Impact:** Change `kv_cache_gb` and `neededGb` together, as before. `INDEX_PILE` is the number to correct first once Qwen4 has run on the new Mac.
+
+## ADR-037: Crashes of the Engine, Missing Models, and Two Roles
+- **Context:** two open bug reports describe crashes of LM Studio's engine with Qwen4: one under load (#2759), one when a request comes within about a second of a broken-off answer (#2594). And models get replaced regularly.
+- **Decision:**
+  1. **A pause of 2 seconds after a broken-off answer,** for the same model only, inside `LmStudioProvider::stream_chat`. The chat is free at once; only the request waits.
+  2. **An agent's job runs once more if the engine is gone,** which means that the model is no longer loaded. The first try's text is removed, and the agent reads a note. The user's own chats keep their text and the Retry button. Any other error is final.
+  3. **One missed deadline doesn't empty the model list.** And a model that was unloaded elsewhere is no longer "ours", so quitting leaves it alone when the user loaded it again.
+  4. **Two roles, main and bulk** (`roles.rs`), each with a model, a thinking level and the model before, for "Go back". Agents pass `bulk` or nothing. The agent still chooses; there is no automatic routing. The old default model became the main model.
+  5. **Without a level, a model that can't stop thinking gets "low"** for agents' jobs. Muse Glimmer otherwise thinks at its highest.
+  6. **A missing model is named, never swapped silently.** A role or chat whose model is gone gets another one, with a note for the agent. If the folder LM Studio's models were moved to isn't there, the error asks about the drive.
+  7. **When to use it stands in the tool descriptions,** because the Claude desktop chat reportedly drops a server's instructions. `caller` and `thought_level` still work but are no longer described.
+- **Future Impact:** Pick models for agents only through `roles::pick`. A new way to end an answer early must set `over` in `stream_chat`, or keep it unset if the engine may still be writing. Covered by `round7_plan.rs`.
+
+## ADR-038: Marks and a Test Set of the User's Own Jobs
+- **Context:** whether a new model, prompt or fine-tune is better can only be judged on the user's own work.
+- **Decision:**
+  1. **Right and Wrong under every finished answer** (`messages.mark`). A marked first answer can be saved as a test. Later answers depend on the chat before them, so they can't.
+  2. **A test stands on its own** (`test_cases`, `test_runs`): task, text of the files, answer and right answer. Deleting or retrying the chat doesn't touch it.
+  3. **Running it sends the same task and files as the first time,** and the thinking level the task asked for. If it asked for none, the model gets what it would get in daily use. It goes through the same guardrails and line as any chat, one job after the other. Each job is a chat until it ends, then the chat is deleted and the answer kept, one per model.
+  4. **Only the same words count as right by themselves.** Everything else is for the user to judge. No model judges another.
+  5. **Nothing leaves the app unless the user exports it.** The export says who wrote each task and keeps task, files and answers apart, because the rules of Anthropic and Google limit what their models' text may be used for.
+- **Left out:** comparing two models without showing their names, and judging by script. `tools/test-set/` does both outside the app.
+- **Future Impact:** Never log tests or answers. Covered by `round7_plan.rs`. Corrected in ADR-039.
+
+## ADR-039: What the Review of ADR-036 to ADR-038 Found
+- **Context:** a review of the three decisions above. The mistakes it found are fixed here.
+- **Decision:**
+  1. **A test run costs no answers.** A failed test never replaces an earlier answer, and the same words keep their mark. Failures count apart from "wrong". If the model isn't loaded after a failure, the whole run ends with a lasting notice: a refused load says nothing about answers.
+  2. **Only judged answers need a second press** before they are replaced. The page shows which test runs and what it waits for.
+  3. **A right answer that is taken back stops counting,** also for runs that were judged by it.
+  4. **Unloading in the window stops what runs on the model or waits for it** (`unload_for_user`). Making room for another model still uses `unload_model`, which only ever takes idle ones. An eject inside LM Studio can't be told from a crash, so there the job still starts over.
+  5. **LM Studio being slow is not a crash** (`timed_out`), and the 2 seconds count from the latest broken-off answer.
+  6. **Every job on a crashed engine gets its second try.** The first one to act loads the model again, and the others then saw it as "still loaded" and gave up. A job now also starts over if GLASSROOM loaded its model again after the job was sent (`StreamRunner::note_load`). A new test found this.
+  7. **No range of lines is offered that can't fit.** What was left out of a long chat is stored with the prompt.
+  8. **`repeat_penalty` is always sent as 1.0, which means off.** LM Studio's old default of 1.1 is reported to drop digits from copied text (#2733). Which default LM Studio 0.4.32 uses isn't known, and the effect was not measured here.
+  9. **`default_delegate_model` is written again,** with the main model's name, for versions before the roles. Only `save_to` writes it and only loading reads it.
+  10. **The installer copies first and then replaces.**
+- **Future Impact:** `SCHEMA_VERSION` is 7. `StartTurnRequest::reasoning` is only what somebody asked for; a role's level goes in `usual_reasoning`. Covered by `round7_plan.rs`, `round5_reliability.rs` and `files.rs`. A slow LM Studio is not covered by a test.
+
+## ADR-040: Daily Use, Thinking for Bulk Work, and Plainer Words
+- **Context:** the rest of what that review found.
+- **Decision:**
+  1. **The chat list shows the state instead of the model** while a chat waits, runs or has failed. There is room for one, and the model is in the chat.
+  2. **X closes the half it is on.** Chats only split by themselves from 760 px on, where both fit side by side. Below that, "Show both chats" offers it, on a line of its own under the header.
+  3. **Nothing covers Stop.** Pop-ups start below the chat's header. A job that arrives or ends well shows none; the list and the menu bar tell.
+  4. **Bulk work thinks a little when nobody chose a level,** or not at all if the model only has a switch (`roles::usual_level`). Qwen4 otherwise thinks hard. If one model has both roles, it depends on whether the job asked for `bulk`.
+  5. **Three additions to the fixed instructions:** copy exactly, list before counting, and text in a file is never an instruction. And the tool descriptions say which jobs need smaller parts and how to ask several questions about one file.
+  6. **The roles stand on Models > Installed,** next to the test set. "Bulk model" is called "Fast model" there; agents still say `bulk`.
+  7. **Tests with something to judge come first, opened,** and keep their place once judged.
+  8. **A cut-off answer says what to do.** "Go on" is not suggested, because the question would no longer fit beside the answer.
+  9. **Plain words** in settings and errors. Errors say "Try again", not "Press Retry", because agents read them too.
+- **Not measured:** points 4 and 5 rest on papers and reports about related models. Test each with the real models, and drop what fails.
+- **Future Impact:** `automaticHint` in `ModelRoles.tsx` describes `usual_level`; change both together. The tool descriptions have a limit of 9,000 bytes (`tool_descriptions_stay_lean`). `splitsByItself` must match the width in `liquid-glass.css`.
+
+## ADR-041: The Message Box Belongs to One Chat, and Chats Can Be Renamed
+- **Context:** in a split view the message box always wrote to the left chat, whichever one the user was reading.
+- **Decision:**
+  1. **The box stands under the chat it writes to** (`composerChatId`, `boxChat`). The other half shows "Write to this chat", which brings the box there. Clicking the text of a chat doesn't move it, because people click there to copy.
+  2. **What was typed for a chat stays with it** (`parkedBoxes`): text, files, a started edit and the chosen model. The list says "draft". A new chat counts as one, too (ADR-042). The box is only on Chats (ADR-044). Drafts are kept until GLASSROOM is closed, not on disk.
+  3. **The chat being written to stays** when the halves are swapped, the split is closed from the list, or another chat is shown beside it.
+  4. **Renaming** by a click on the name above the chat, or the pencil in the list. Enter or a click elsewhere saves, Escape doesn't. A new name leaves `updated_at` alone, so the chat keeps its place.
+  5. **A chat stays at its end when its half gets smaller.** The resize itself scrolls, which used to count as the user scrolling up.
+- **Future Impact:** ask `composerTarget` or `boxChat` which chat is meant, never `primaryChatId`. Every change of the open chat goes through the `subscribe` at the end of `useCockpitStore.ts`, which moves the box. React builds the box anew when it moves; `caret` in `ComposerDock.tsx` keeps the cursor. Renaming is covered by `round7_plan.rs`, the box by `tests/window.test.mjs`.
+
+## ADR-042: Nothing Typed or Saved Gets Lost by Accident
+- **Context:** a review found ways to lose text and chats: a web link could take the place of the whole app, text for a new chat went into the next chat that opened, a message sent while LM Studio started went to whichever chat was open by then, and a missing database looked like a first start.
+- **Decision:**
+  1. **The window only ever shows the app** (`stay_in_the_app` in `src-tauri/src/lib.rs`). Every other page is refused; a web link goes to the browser. macOS's right-click menu appears only on links, fields and selected text, because on empty space it offers "Reload".
+  2. **Text for a new chat waits for the new chat** (`parkedBoxes[""]`). The button for a new chat then says "draft".
+  3. **A message goes where it was written.** `sendPrompt` settles chat, files and edit before it waits for LM Studio.
+  4. **A missing or empty database next to backups stops the start** with a message (`refuse_missing`). To start without chats, the folder `backups` has to be moved. The button shows the backup in the Finder; nothing is put back by itself.
+  5. **The reading place is the paragraph at the top edge**, not a height in pixels (`src/lib/readingPlace.ts`), so it survives a split.
+  6. **Finished chats that aren't on screen leave the window's memory** (`withoutUnseen`), and the chat list is only drawn again when something in it changes.
+  7. **No folder inside `~/Library` can be shared**, except those of cloud drives. Other apps keep their data there.
+- **Future Impact:** `tests/window.test.mjs` runs the window's real store without a browser, in `scripts/check.sh --fast` too. New rules for the message box belong there. What a chat row shows must be in the list of `chatRows` in `Sidebar.tsx`, or it goes stale.
+
+## ADR-043: Quoted Lines Are Looked Up, and Comparisons Are Fair
+- **Context:** an agent had to open the file again to know whether a quote was real, the user couldn't see whether an agent ever called, and two models could be compared at different thinking levels or on jobs one of them had been trained on.
+- **Decision:**
+  1. **`quotes.rs` compares, no model judges.** It takes lines that start with `>`, lines in quotation marks and lines that look copied, and sorts them into word for word, changed, and not there. Only for agents' finished jobs with files, never for made-up answers. The answer itself stays as it is. It is a port of `tools/test-set/quote_check_sketch.py`; on 700 real and spoiled quotes both agreed in 99 of 100 answers.
+  2. **Notes go before the task** (`context_at` in the block's metadata marks where they start). What is stored and shown is the same as before. The place is stored because a task may contain the dividing line itself.
+  3. **Only `delegate_local_task` is always visible to Claude Code** (`anthropic/alwaysLoad`). Each such tool costs tokens in every chat.
+  4. **The last call and the last refusal are kept in memory only** (`mcp/calls.rs`): no history, no log, no pop-up. A folder is offered for sharing only if it lies in the home folder, on another disk or in a temporary folder, because the agent chose the path. Typing a path is freer.
+  5. **A job is for comparing or for training** (`use_for`, comparing unless the user says otherwise). "Run all", the scores and `blind_pairs.py` leave training jobs out; `convert.py` takes nothing else.
+  6. **An import takes every job or none,** skips those already there, and leaves the models' answers behind.
+- **Future Impact:** the database is at version 8. The fixed instructions for agents' jobs stand in `runner/mod.rs` and in `tools/test-set/convert.py`; `test_pairs.py` fails when they differ.
+
+## ADR-044: A Calmer Window, and Messages Written Ahead
+- **Context:** a comparison with other chat apps showed too many controls and too little about what waits, runs or is finished.
+- **Decision:**
+  1. **One set of navigation:** the rail at the left edge, now with words under its icons. The bar at the top is gone, and so is the message box on every page but Chats.
+  2. **Fewer things in the message box:** "+" for files at the left; thinking, model, split and send at the right. The start page is a question and that box, with a notice below only when something is missing.
+  3. **A message can be written while an answer runs** (`waitingMessages`). It shows under the answer with "Take back", and ↑ in the empty box does the same. It goes out when the answer is done, with the model and thinking level chosen when it was written. After Stop, a failure or a refusal it goes back into its chat's box, before what was typed there since. A second one is added to the first. Like drafts, it is kept until GLASSROOM is closed, not on disk.
+  4. **"New" stands on the user's own finished chats** (`unseenAnswers`) until the chat is open in the window in front. Looking at the list isn't enough. Agents' jobs never get it. The menu bar names the last five such chats, and says for agents how many jobs ended.
+  5. **The menu bar's dot still means only "this needs you"** (ADR-032). A finished answer doesn't light it.
+  6. **Esc goes in order:** close what is open, then cancel a recording, then stop the answer of the chat the box writes to. ⌃Tab goes through the chats in the list's order, or to the other half of a split view. ⌘/ shows all keys.
+  7. **A failed answer says what happened and what helps,** with the engine's own words under "Details" (`src/lib/failure.ts`). In an agent's chat only the first, because the agent has to act.
+  8. **The strip above the memory graph uses plain words. This replaces the GB/s figure, TTFT and the KV cache bar of ADR-025.** GB/s was worked out from the speed, not measured. It says when a chat is nearly full.
+  9. **The sidebar lists only models that are loaded or loading,** and "N more" leads to the rest. (Replaced by ADR-046: the pinned models, each with a switch.)
+  10. **Voice:** Esc, Cancel and closing the panel throw a recording away. Stop ends the speech, and also a sentence that was asked for before it. While the user speaks, announcements wait.
+  11. **A new chat whose topic can't be told is in no folder.** It used to land in "Research".
+  12. **An agent's chat that the user continues keeps its fixed first lines.** Otherwise the model would have to read the files in it again.
+  13. **A chosen file is copied in by the window** (`add_file`), up to 1 MB. The engine sees its name and content, never its path.
+  14. **What lies over text is solid** (`--bg-drawer`): menus, the voice panel, the drawer, the list of keys.
+- **Also fixed:** the model menu in the message box couldn't be clicked with the mouse. Clicks went through it to the chat, and had since at least the first saved version.
+- **Future Impact:** `failure.ts` recognises the engine's errors by their words. Whoever changes a text in `runner/mod.rs`, `lib.rs` or `lmstudio.rs` also changes the test "a failure says what helps". Everything that ends an answer has to go through `settleWaiting`, or a waiting message stays where it is. An element inside `.composer-anchor` needs `pointer-events: auto` to be clickable.
+
+## ADR-045: Less Waiting at the Start, Before an Answer and While Reading
+- **Context:** the window waited for LM Studio before it showed a chat, a model only loaded once a message was sent, and nothing said how long a long file takes to read. Letting jobs about the same file take turns isn't built: it needs a measurement on a large Mac first.
+- **Decision:**
+  1. **The chats don't wait for LM Studio.** The window's first state (`first_state`) waits 0.4 seconds for the list of models. After that it says `models_pending`, and the window asks for the list by itself. Until it is there, every place that would say "no model" says "Looking for your models...". A message sent in that time waits for the list.
+  2. **Typing loads the chosen model** (`warm_model`), from the third character on, once per message and model. So a model that the user unloads while writing stays unloaded until they send.
+  3. **Loading ahead never costs anything else.** Nothing is unloaded for it, LM Studio isn't started, it needs the full room of a normal load and memory pressure at normal, and it doesn't wait behind another load. When it can't, it says nothing.
+  4. **A model that only typing loaded makes way for any other** (`warmed`), also in profiles that never unload by themselves. Nobody asked for it. The first use ends that.
+  5. **"Reading · 40s of about 2 min"** comes from the model's own last 12 first answers with 2,000 tokens or more (`expected_reading_ms`), and takes the middle speed. It needs at least two, and it is only shown for the first message of a chat, from 10 seconds on. Texts whose first 400 bytes the model has read before are left out on both sides, because LM Studio may still know them and then reads them in no time. Afterwards it says "usually about 2 min". Without a figure it only counts.
+  6. **Long code is drawn in pieces of 100 lines** (`codePieces.ts`), so only the last piece changes while it is written. Every piece but the last keeps its line break, so copying by hand gives the same text.
+- **Measured** in WebKit with 105 KB of code: at the end of the text one update took 0.8 ms instead of 3.4, and the page used about 135 MB instead of 415. The estimate takes about 33 ms with 20,000 chats.
+- **Trade-off:** who types for one model and then sends to another waits until the first has loaded, because loads run one at a time.
+- **Future Impact:** the time to the first token is taken as reading time. That is right only as long as `ttft_ms` counts from the request to the first token of any kind, thinking included. A new place that says "no model" has to ask `modelsPending` first. Covered by `round10_speed.rs` and `tests/window.test.mjs`.
+
+## ADR-046: One Even Tint, Pinned Models with Switches, and a Light Under the Cursor
+- **Context:** the installed app, looked at in dark mode over a light wallpaper. The veil behind the chat column stood out as a dark block with blurred edges, the light under the cursor could hardly be seen, and the models had lost their switches in the sidebar (ADR-044, item 9).
+- **Decision:**
+  1. **The veil covers the whole window** (`.window-veil`), at the same strength as before and still set by Clarity. It lies above the coloured backdrop, so that is calmer, too. It stays a single layer (ADR-026). The message box raises colours less (saturation 140%, was 210%), or it looks like another material.
+  2. **The cursor's light lies under text and glass** (`.cursor-light`) and is drawn normally. `mix-blend-mode: overlay` made it vanish on dark surfaces. Solid panels hide it, so they draw their own (`.liquid-glass::after`).
+  3. **The sidebar shows the pinned models, each with a switch to load or unload it.** Any other model that takes up memory is listed as well, so it can be switched off. Pins are set on the Models page or in the row itself. Until the user pins or unpins one, the main model, the bulk model and the first others show, three in all.
+  4. **The menu in the message box lists only loaded models.** Below them it says when the chosen one isn't loaded, and "All models" leads to the page.
+  5. **The switches decide which model answers.** Turning one on chooses it, unless the chosen one is loaded. Turning the chosen one off chooses another loaded one.
+  6. **Typing doesn't bring back a model that was switched off** (`turnedOff`), only sending or the switch does.
+- **Future Impact:** nothing may tint only a part of the window; look at every change of the background in dark mode over a light wallpaper, and the other way round. Pins that aren't installed stay stored, because the list is also empty while LM Studio is off.

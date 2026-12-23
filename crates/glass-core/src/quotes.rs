@@ -1,0 +1,433 @@
+//! Looks up the lines a model quotes in the files it was given, so an agent needn't open them to
+//! check. Only the form may differ: shortened, bold, a line number in front. A quote that is merely
+//! similar is never called found. Nothing here says whether the quote supports the answer.
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
+
+/// What one job may cost the agent to read. The rest is only counted.
+const MAX_FOUND: usize = 20;
+const MAX_WRONG: usize = 10;
+const MAX_SHOWN_CHARS: usize = 200;
+/// Looking for the most similar line is slow, so not for every line of a long answer.
+const MAX_SEARCHES: usize = 60;
+const MAX_LINE_CHARS: usize = 1000;
+
+/// A file as the model got it.
+#[derive(Debug, Clone)]
+pub struct Material {
+    pub path: String,
+    pub first_line: u32,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Quotes {
+    /// File and line of each quote that is there word for word
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub in_file: Vec<String>,
+    /// Quotes that are almost a line of a file
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub differs: Vec<Differs>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_in_file: Vec<String>,
+    /// More quotes than are listed here
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub more: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Differs {
+    pub said: String,
+    pub line: String,
+    pub file_says: String,
+}
+
+fn re(pattern: &str) -> Regex {
+    Regex::new(pattern).expect("a fixed pattern")
+}
+
+static LINE_NUMBER: LazyLock<Regex> =
+    LazyLock::new(|| re(r"^(?:[Ll]ines?\s*)?\d{1,7}\s*(?:[:|)\t]|\.\s|-\s)\s*"));
+static PATH_AND_LINE: LazyLock<Regex> =
+    LazyLock::new(|| re(r"^\S*[\w)]\.[A-Za-z]{1,5}:\d+(?::\d+)?:?\s*"));
+static BULLET: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*(?:[-*•+]|\d{1,3}[.)])\s+"));
+static AROUND: LazyLock<Regex> = LazyLock::new(|| re(r#"^["'*]+|["'*]+$"#));
+static LAST_SIGN: LazyLock<Regex> = LazyLock::new(|| re(r"[.,;:]$"));
+static LEFT_OUT: LazyLock<Regex> = LazyLock::new(|| re(r"\s*(?:\[\s*)?(?:\.\.\.|…)(?:\s*\])?\s*"));
+static MARK: LazyLock<Regex> = LazyLock::new(|| re(r"^(?:>\s*)+"));
+static WORD: LazyLock<Regex> = LazyLock::new(|| re(r"\w{3,}"));
+
+/// The same text without differences of form: one kind of quotation mark, dash and space, and no
+/// bold or code marks.
+fn plain(text: &str) -> String {
+    let same: String = text
+        .chars()
+        .filter(|c| !matches!(c, '`' | '\u{200b}'))
+        .map(|c| match c {
+            '“' | '”' | '„' => '"',
+            '‘' | '’' => '\'',
+            '–' | '—' | '−' | '‑' => '-',
+            c if c.is_whitespace() => ' ',
+            c => c,
+        })
+        .collect();
+    same.replace("**", "").split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// One file as a single line of text, with the place where each of its lines starts.
+struct FlatFile {
+    name: String,
+    text: String,
+    starts: Vec<(usize, u32)>,
+}
+
+impl FlatFile {
+    fn place(&self, at: usize) -> String {
+        let n = self.starts.partition_point(|(start, _)| *start <= at);
+        format!("{}:{}", self.name, self.starts[n.saturating_sub(1)].1)
+    }
+}
+
+struct Line {
+    place: String,
+    chars: Vec<char>,
+}
+
+struct Library {
+    files: Vec<FlatFile>,
+    lines: Vec<Line>,
+    /// The lines that have a word
+    words: HashMap<String, Vec<usize>>,
+}
+
+impl Library {
+    fn new(files: &[Material]) -> Self {
+        let short = |path: &str| path.rsplit('/').next().unwrap_or(path).to_string();
+        let mut all = Self { files: Vec::new(), lines: Vec::new(), words: HashMap::new() };
+        for file in files {
+            let alone = !files.iter().any(|f| f.path != file.path && short(&f.path) == short(&file.path));
+            let name = if alone { short(&file.path) } else { file.path.clone() };
+            let mut flat = FlatFile { name, text: String::new(), starts: Vec::new() };
+            for (number, line) in (file.first_line..).zip(file.text.lines()) {
+                let line = plain(line);
+                if line.is_empty() {
+                    continue;
+                }
+                if !flat.text.is_empty() {
+                    flat.text.push(' ');
+                }
+                flat.starts.push((flat.text.len(), number));
+                flat.text.push_str(&line);
+                let words: HashSet<&str> = WORD.find_iter(&line).map(|w| w.as_str()).collect();
+                for word in words {
+                    all.words.entry(word.to_string()).or_default().push(all.lines.len());
+                }
+                let place = format!("{}:{number}", flat.name);
+                all.lines.push(Line { place, chars: line.chars().collect() });
+            }
+            all.files.push(flat);
+        }
+        all
+    }
+
+    fn find(&self, quote: &str) -> Option<String> {
+        let digit = |c: Option<char>| c.is_some_and(|c| c.is_numeric());
+        let (first, last) = (quote.chars().next(), quote.chars().next_back());
+        self.files.iter().find_map(|file| {
+            let mut from = 0;
+            while let Some(at) = file.text[from..].find(quote).map(|i| i + from) {
+                let before = file.text[..at].chars().next_back();
+                let after = file.text[at + quote.len()..].chars().next();
+                // "5 ms" is not a quote of "15 ms"
+                let cut = (digit(first) && before.is_some_and(char::is_alphanumeric))
+                    || (digit(last) && digit(after));
+                if !cut {
+                    return Some(file.place(at));
+                }
+                from = at + first.map_or(1, char::len_utf8);
+            }
+            None
+        })
+    }
+
+    /// A quote with something left out: its parts, one soon after the other.
+    fn find_parts(&self, parts: &[&str]) -> Option<String> {
+        let (first, rest) = parts.split_first()?;
+        self.files.iter().find_map(|file| {
+            file.text.match_indices(first).find_map(|(at, _)| {
+                let mut end = at + first.len();
+                for part in rest {
+                    let mut until = (end + 600).min(file.text.len());
+                    while !file.text.is_char_boundary(until) {
+                        until -= 1;
+                    }
+                    end += file.text[end..until].find(part)? + part.len();
+                }
+                Some(file.place(at))
+            })
+        })
+    }
+
+    /// The line that shares most with the quote, if that is at least four fifths of it.
+    fn nearest(&self, quote: &[char]) -> Option<&Line> {
+        if quote.len() > MAX_LINE_CHARS {
+            return None;
+        }
+        let text: String = quote.iter().collect();
+        let mut words: Vec<&Vec<usize>> = WORD
+            .find_iter(&text)
+            .map(|w| w.as_str())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .filter_map(|w| self.words.get(w))
+            .collect();
+        words.sort_by_key(|lines| lines.len());
+        let mut shared: HashMap<usize, usize> = HashMap::new();
+        for lines in words.iter().take(12).filter(|lines| lines.len() <= 4000) {
+            lines.iter().for_each(|line| *shared.entry(*line).or_default() += 1);
+        }
+        let mut likely: Vec<(usize, usize)> = shared.into_iter().collect();
+        likely.sort_by_key(|(line, count)| (Reverse(*count), *line));
+        let mut best: Option<(f64, &Line)> = None;
+        for (line, _) in likely.into_iter().take(25) {
+            let line = &self.lines[line];
+            if line.chars.len() > MAX_LINE_CHARS {
+                continue;
+            }
+            let shared: usize = common(&line.chars, quote).into_iter().filter(|n| *n > 1).sum();
+            // A quote may be part of a longer line, but not the other way round
+            let of = quote.len() as f64;
+            let of = if line.chars.len() as f64 >= of { of } else { (line.chars.len() as f64 + of) / 2.0 };
+            let ratio = shared as f64 / of.max(1.0);
+            if best.as_ref().is_none_or(|(r, _)| ratio > *r) {
+                best = Some((ratio, line));
+            }
+        }
+        best.filter(|(ratio, _)| *ratio >= 0.8).map(|(_, line)| line)
+    }
+}
+
+/// Lengths of the pieces two texts share, longest first and in the same order in both.
+fn common(a: &[char], b: &[char]) -> Vec<usize> {
+    let mut found = Vec::new();
+    let mut open = vec![(a, b)];
+    while let Some((a, b)) = open.pop() {
+        let mut row = vec![0; b.len() + 1];
+        let (mut size, mut end_a, mut end_b) = (0, 0, 0);
+        for (i, x) in a.iter().enumerate() {
+            let mut diagonal = 0;
+            for (j, y) in b.iter().enumerate() {
+                let length = if x == y { diagonal + 1 } else { 0 };
+                diagonal = std::mem::replace(&mut row[j + 1], length);
+                if length > size {
+                    (size, end_a, end_b) = (length, i + 1, j + 1);
+                }
+            }
+        }
+        if size > 0 {
+            found.push(size);
+            open.push((&a[..end_a - size], &b[..end_b - size]));
+            open.push((&a[end_a..], &b[end_b..]));
+        }
+    }
+    found
+}
+
+/// What a quote looks like without what models put around it.
+fn forms(quote: &str) -> Vec<String> {
+    let mut forms = vec![plain(quote)];
+    for around in [&*BULLET, &*AROUND, &*PATH_AND_LINE, &*LINE_NUMBER, &*LAST_SIGN, &*AROUND] {
+        for form in forms.clone() {
+            let form = around.replace_all(&form, "").trim().to_string();
+            if !forms.contains(&form) {
+                forms.push(form);
+            }
+        }
+    }
+    forms.retain(|form| form.chars().count() >= 8);
+    forms
+}
+
+enum Looked<'a> {
+    Found(String),
+    Differs(&'a Line),
+    Missing,
+}
+
+fn shown(text: &str) -> String {
+    let mut short: String = text.chars().take(MAX_SHOWN_CHARS).collect();
+    if short.len() < text.len() {
+        short.push('…');
+    }
+    short
+}
+
+/// `asked` is what the agent wrote itself: a quote from there says nothing about the files. None if
+/// the answer quotes nothing.
+pub fn check(answer: &str, files: &[Material], asked: &str) -> Option<Quotes> {
+    let library = Library::new(files);
+    let asked = plain(asked);
+    let mut fenced = false;
+    // Lines marked as quotes are promises. Any other line counts only if it is in a file, or
+    // almost: most of what an answer says was never meant as a quote
+    let (mut marked, mut others) = (Vec::new(), Vec::new());
+    for line in answer.lines().map(str::trim) {
+        if line.starts_with("```") {
+            fenced = !fenced;
+            continue;
+        }
+        let is_marked = line.starts_with('>');
+        let quote = MARK.replace(line, "").to_string();
+        if quote.chars().count() >= if is_marked { 12 } else { 25 } {
+            if is_marked { &mut marked } else { &mut others }.push((quote, is_marked, fenced));
+        }
+    }
+
+    let mut result = Quotes::default();
+    let (mut more, mut searches) = (0, 0);
+    let mut seen = HashSet::new();
+    for (quote, is_marked, fenced) in marked.into_iter().chain(others) {
+        let forms = forms(&quote);
+        let Some(shortest) = forms.iter().min_by_key(|form| form.chars().count()) else {
+            continue;
+        };
+        if !seen.insert(shortest.clone()) {
+            continue;
+        }
+        let whole = || forms.iter().find_map(|form| library.find(form));
+        let in_parts = || {
+            forms.iter().filter(|form| LEFT_OUT.is_match(form)).find_map(|form| {
+                let parts: Vec<&str> =
+                    LEFT_OUT.split(form).filter(|part| part.chars().count() >= 6).collect();
+                library.find_parts(&parts)
+            })
+        };
+        let looked = if let Some(place) = whole().or_else(in_parts) {
+            Looked::Found(place)
+        } else if forms.iter().any(|form| asked.contains(form.as_str())) {
+            continue;
+        } else if searches == MAX_SEARCHES {
+            more += usize::from(is_marked);
+            continue;
+        } else {
+            searches += 1;
+            let quote: Vec<char> = shortest.chars().collect();
+            match library.nearest(&quote) {
+                Some(line) => {
+                    let both = line.chars.len() + quote.len();
+                    let alike = || {
+                        2.0 * common(&line.chars, &quote).iter().sum::<usize>() as f64 / both as f64
+                    };
+                    if !is_marked && (fenced || alike() < 0.92) {
+                        continue;
+                    }
+                    Looked::Differs(line)
+                }
+                None if is_marked => Looked::Missing,
+                None => continue,
+            }
+        };
+        let full = match looked {
+            Looked::Found(place) => {
+                if result.in_file.contains(&place) {
+                    continue;
+                }
+                add(&mut result.in_file, place, MAX_FOUND)
+            }
+            Looked::Differs(line) => {
+                let file_says: String = line.chars.iter().collect();
+                let differs = Differs {
+                    said: shown(&quote),
+                    line: line.place.clone(),
+                    file_says: shown(&file_says),
+                };
+                add(&mut result.differs, differs, MAX_WRONG)
+            }
+            Looked::Missing => add(&mut result.not_in_file, shown(&quote), MAX_WRONG),
+        };
+        more += usize::from(full);
+    }
+    result.more = (more > 0).then_some(more);
+    (result != Quotes::default()).then_some(result)
+}
+
+/// True if there was no room for it.
+fn add<T>(list: &mut Vec<T>, item: T, limit: usize) -> bool {
+    if list.len() < limit {
+        list.push(item);
+        return false;
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn log() -> Vec<Material> {
+        let text = "2026-08-01 INFO  main listening on port 22829\n\n\tError: request timed out after 60s\nshared state is `poisoned` — giving up\nwrote 115 ms late\nDone.";
+        vec![Material { path: "/work/build.log".into(), first_line: 101, text: text.into() }]
+    }
+
+    fn checked(answer: &str) -> Quotes {
+        check(answer, &log(), "Why did it fail? Quote \"the build broke on Monday\".").unwrap_or_default()
+    }
+
+    #[test]
+    fn a_quote_is_found_however_it_is_dressed() {
+        for quote in [
+            "> Error: request timed out after 60s",
+            ">Error:  request timed out   after 60s.",
+            "> **Error: request timed out after 60s**",
+            "> 103: Error: request timed out after 60s",
+            "> build.log:103: Error: request timed out after 60s",
+            "> - \"Error: request timed out after 60s\"",
+            "> Error: request … after 60s",
+            "Error: request timed out after 60s",
+        ] {
+            assert_eq!(checked(quote).in_file, ["build.log:103"], "{quote}");
+        }
+        assert_eq!(checked("> shared state is poisoned - giving up").in_file, ["build.log:104"]);
+        // Over two lines, as a model wraps it
+        assert_eq!(checked("> after 60s shared state is poisoned").in_file, ["build.log:103"]);
+    }
+
+    #[test]
+    fn a_changed_quote_is_not_called_found() {
+        let wrong = checked("The cause:\n> Error: request timed out after 30s");
+        assert_eq!(wrong.in_file, Vec::<String>::new());
+        assert_eq!(wrong.differs[0].line, "build.log:103");
+        assert_eq!(wrong.differs[0].file_says, "Error: request timed out after 60s");
+        // A number that is only the end of another one
+        assert_eq!(checked("> 15 ms late").in_file, Vec::<String>::new());
+        assert_eq!(checked("> The disk was full at noon").not_in_file, ["The disk was full at noon"]);
+    }
+
+    #[test]
+    fn what_was_never_a_quote_raises_no_alarm() {
+        let prose = "The build failed because a request took too long, see port 22830.\n- Restart the service and try it again tomorrow\n> short one\n> the build broke on Monday\n```\n> \n```";
+        assert_eq!(check(prose, &log(), "Quote \"the build broke on Monday\"."), None);
+    }
+
+    #[test]
+    fn a_long_answer_stays_cheap_to_read() {
+        let text: String = (0..400).map(|n| format!("entry number {n} of the list\n")).collect();
+        let files = vec![Material { path: "/a/list".into(), first_line: 1, text: text.clone() }];
+        let all = check(&text, &files, "").unwrap();
+        assert_eq!((all.in_file.len(), all.more), (MAX_FOUND, Some(400 - MAX_FOUND)));
+        let invented: String = (0..100).map(|n| format!("> nothing like it, {n} times\n")).collect();
+        let none = check(&invented, &files, "").unwrap();
+        assert_eq!((none.not_in_file.len(), none.more), (MAX_WRONG, Some(100 - MAX_WRONG)));
+    }
+
+    #[test]
+    fn files_with_the_same_name_keep_their_paths() {
+        let file = |path: &str, text: &str| Material { path: path.into(), first_line: 1, text: text.into() };
+        let files = [file("/a/mod.rs", "fn first_function()"), file("/b/mod.rs", "fn second_function()")];
+        let found = check("> fn second_function()", &files, "").unwrap();
+        assert_eq!(found.in_file, ["/b/mod.rs:1"]);
+    }
+}

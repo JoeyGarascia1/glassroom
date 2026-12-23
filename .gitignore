@@ -1,0 +1,14 @@
+# Built
+target/
+dist/
+node_modules/
+src-tauri/gen/
+
+# Working notes and copies, only on this Mac
+notes/
+backup-before-changes/
+
+# This Mac
+.DS_Store
+*.local
+.env*

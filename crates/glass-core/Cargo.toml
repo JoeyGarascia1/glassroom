@@ -1,0 +1,35 @@
+[package]
+name = "glass-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+chrono.workspace = true
+cpal.workspace = true
+dirs.workspace = true
+libc = "0.2"
+futures.workspace = true
+kokoro-micro.workspace = true
+ort.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+rmcp.workspace = true
+rodio.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+sysinfo.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+whisper-rs.workspace = true
+
+[dev-dependencies]
+# Lets tests about timing run without waiting
+tokio = { workspace = true, features = ["test-util"] }
