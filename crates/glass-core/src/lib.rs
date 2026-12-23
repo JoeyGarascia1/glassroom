@@ -156,7 +156,7 @@ impl GlassCore {
     ) -> Result<Arc<Self>> {
         let db = Database::connect(db_path)
             .await
-            .map_err(|err| db::backup::explain_failure(db_path, &err))?;
+            .map_err(|err| db::backup::explain_failure(db_path, &err, false))?;
         let db = Arc::new(db);
         match db.reconcile_stale_statuses().await {
             Ok(0) => {}
@@ -269,14 +269,19 @@ impl GlassCore {
     pub async fn startup(self: &Arc<Self>) {
         let cfg = self.config.read().await.clone();
 
-        if let Err(err) = self.start_mcp(cfg.mcp_port).await {
-            tracing::warn!(
-                "Could not bind embedded MCP server on :{} ({err})",
-                cfg.mcp_port
-            );
-        }
-
-        self.wake_engine().await;
+        // Agents' jobs write to the chats, so they wait until a large file is checked
+        let bridge = async {
+            if self.db.is_sound().await.is_err() {
+                return;
+            }
+            if let Err(err) = self.start_mcp(cfg.mcp_port).await {
+                tracing::warn!(
+                    "Could not bind embedded MCP server on :{} ({err})",
+                    cfg.mcp_port
+                );
+            }
+        };
+        tokio::join!(bridge, self.wake_engine());
 
         // Immediately publish the fresh model list + memory snapshot once the engine wakes up
         // (crucial on reboot when UI bootstraps before LM Studio finishes starting).
@@ -309,6 +314,10 @@ impl GlassCore {
     }
 
     async fn back_up(&self, today: chrono::NaiveDate) {
+        // Then the app is about to close with a message of its own
+        if self.db.is_sound().await.is_err() {
+            return;
+        }
         match self.db.back_up(today).await {
             Ok(Some(path)) => tracing::info!("Backed up the chats to {}", path.display()),
             Ok(None) => {}
@@ -1247,6 +1256,19 @@ impl GlassCore {
 
     pub async fn list_chats_page(&self, offset: u32) -> Result<Vec<ChatRecord>> {
         self.db.list_chats_page(offset).await
+    }
+
+    pub async fn folder_counts(&self) -> Result<Vec<(Option<String>, u32)>> {
+        self.db.folder_counts().await
+    }
+
+    pub async fn list_folder_page(
+        &self,
+        folder: Option<&str>,
+        known: &[String],
+        offset: u32,
+    ) -> Result<Vec<ChatRecord>> {
+        self.db.list_folder_page(folder, known, offset).await
     }
 
     pub async fn search_chats(&self, query: &str) -> Result<Vec<ChatRecord>> {

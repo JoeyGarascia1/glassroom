@@ -384,6 +384,77 @@ async fn files_go_to_the_model_and_never_back() {
     }
 }
 
+/// A log as programs write it, and an agent that misspells a parameter: neither may end in an answer
+/// about something else.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_reads_what_the_agent_meant() {
+    let r = Rig::new(3).await;
+    let mcp = Mcp::plain(&r.core).await;
+    let shared = std::fs::canonicalize(r.dir.join("shared")).unwrap();
+    let mut cfg = r.core.config.read().await.clone();
+    cfg.agent_folders = vec![shared.display().to_string()];
+    r.core.update_config(cfg).await.unwrap();
+    let log = shared.join("run.log");
+    std::fs::write(&log, b"\x1b[1;31merror:\x1b[0m disk full\nna\xefve line\n").unwrap();
+
+    let refused = async |tool: &str, args: Value| {
+        let reply = mcp.rpc("tools/call", json!({"name": tool, "arguments": args})).await;
+        reply.last().unwrap().to_string()
+    };
+    let with = |files: Value| json!({"task": "What failed?", "model": "echo", "files": files});
+    let said = refused("delegate_local_task", with(json!([{"path": log, "lines": "1-1"}]))).await;
+    assert!(said.contains("`lines`") && said.contains("`start_line`"), "{said}");
+    let args = json!({"task": "What failed?", "model": "echo", "file": [log]});
+    let said = refused("start_local_job", args).await;
+    assert!(said.contains("`file`") && said.contains("`files`"), "{said}");
+    let said = refused("get_local_job_status", json!({"job": "x"})).await;
+    assert!(said.contains("`job`") && said.contains("`job_id`"), "{said}");
+    assert!(r.fake.chats.lock().unwrap().is_empty(), "no model was asked");
+    assert!(r.core.list_chats().await.unwrap().is_empty(), "and no chat is left behind");
+
+    let job = mcp.ok("delegate_local_task", with(json!([log]))).await;
+    let sent = r.last_chat()["messages"][0]["content"].as_str().unwrap().to_string();
+    assert!(sent.contains("error: disk full\nna\u{fffd}ve line"), "{sent:?}");
+    assert!(job["note"].as_str().unwrap().contains("run.log"), "{job}");
+}
+
+/// The IDs of finished jobs are gone with the session that started them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_session_finds_finished_jobs() {
+    let r = Rig::new(3).await;
+    let mcp = Mcp::plain(&r.core).await;
+    let mut jobs = Vec::new();
+    for n in 1..=6 {
+        let args = json!({"task": format!("Task {n}"), "model": "echo"});
+        jobs.push(mcp.ok("delegate_local_task", args).await);
+    }
+    let cut = mcp.ok("delegate_local_task", json!({"task": "Task 7", "model": "cut"})).await;
+    jobs.push(cut);
+    r.core.db.create_chat("mine", "Private", "me", None, None, "echo", "completed").await.unwrap();
+    let running = mcp.ok("start_local_job", json!({"task": "Task 8", "model": "held"})).await;
+
+    let next = Mcp::plain(&r.core).await;
+    let seen = next.ok("get_active_runs", json!({})).await;
+    let listed = seen["finished"].as_array().unwrap().clone();
+    let ids: Vec<&Value> = listed.iter().map(|j| &j["job_id"]).collect();
+    let latest: Vec<&Value> = jobs.iter().rev().take(5).map(|j| &j["job_id"]).collect();
+    assert_eq!(ids, latest, "{seen}");
+    assert_eq!(listed[1]["title"], "Task 6");
+    assert_eq!(listed[1]["status"], jobs[5]["status"]);
+    assert!(!seen.to_string().contains("Private"), "{seen}");
+    assert_eq!(seen["runs"][0]["job_id"], running["job_id"]);
+    let again = next.ok("get_local_job_status", json!({"job_id": ids[1]})).await;
+    assert_eq!(again["status"], jobs[5]["status"]);
+    r.fake.release.add_permits(1);
+    let done = json!({"job_id": running["job_id"], "wait_seconds": 5});
+    next.ok("get_local_job_status", done).await;
+
+    let core = r.restarted().await;
+    let seen = Mcp::plain(&core).await.ok("get_active_runs", json!({})).await;
+    assert_eq!(seen["finished"][0]["job_id"], running["job_id"], "{seen}");
+    assert_eq!(seen["finished"][4]["job_id"], jobs[3]["job_id"], "{seen}");
+}
+
 /// The engine knows how long the prompt was, and a follow-up may have lost its file.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_answer_on_half_the_material_says_so() {

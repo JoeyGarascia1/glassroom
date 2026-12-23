@@ -35,7 +35,7 @@ http://127.0.0.1:8420/mcp
 | `get_local_job_status` | Status (`queued`, `running`, `completed`, `failed`, `cancelled`), elapsed time and, once finished, the output. Takes a `job_id`, or a `chat_id` for the latest task in that chat. `wait_seconds` waits for the result instead of polling, and `offset` reads the next part of a long output. Finished tasks stay readable after a restart, as long as their chat exists. If GLASSROOM could not save an answer, a `note` says so: that reply is then the only copy. |
 | `cancel_local_job` | Stops a delegated job that is waiting, loading or running. It can't stop your own chats. |
 | `unload_local_model` | Frees a loaded model's memory. Refuses while the model is in use. |
-| `get_active_runs` | What is running or waiting now, `queued_count`, `max_parallel` and `free_slots`. Your own chats are counted, but their titles aren't shown. |
+| `get_active_runs` | What is running or waiting now, `queued_count`, `max_parallel` and `free_slots`. Your own chats are counted, but their titles aren't shown. `finished` lists the last five finished jobs of agents, so a new session can read a result again. |
 
 ### Waiting
 
@@ -56,6 +56,7 @@ http://127.0.0.1:8420/mcp
 - **Every job tool answers in the same shape:** first the facts as JSON (`job_id`, `chat_id`, `model`, `status`, `queue_position`, `elapsed_ms`, token counts, `error` and so on), then the output as plain text. Fields without a value are left out. Output over 30,000 characters comes in parts: pass `next_offset` as `offset` to read on.
 - **`truncated: true` means the answer is cut off,** because the model's context was full.
 - **`quotes` tells the agent which quoted lines are real.** GLASSROOM looks up each quoted line in the files of that chat: `in_file` lists those that are there word for word, with their line, `differs` those that were changed, next to what the file says, and `not_in_file` the rest. That says nothing about whether the conclusion is right.
+- **A misspelled parameter is an error** that names the right ones. Nothing runs, so no answer is about the wrong lines.
 - **`cancelled_by` and `user_followup`** tell the agent that you stopped its task, or what you wrote in its chat and the answer you got.
 - **`simulated: true` means mock mode.** The output is invented, not a model's answer. Switch to live in Settings.
 
@@ -83,6 +84,7 @@ An agent saves tokens only if it doesn't have to read a file first. Share your p
 - **Never read:** links that lead outside a shared folder, and files named like keys or passwords (`.env`, `.pem`, `id_rsa`, `credentials.json` and similar). This goes by name only. **A password inside an ordinary file is read like any other text.**
 - **The agent gets only the model's answer,** but that answer can quote the file.
 - **You can see what was read:** the chat lists each file under the task, and a click shows its text.
+- **Logs may be messy:** colour codes are taken out. A few bytes that aren't UTF-8 are replaced by �, and the `note` says so. A file with many of them has to be converted first.
 - **Limits:** 20 files per task, 1 MB of text each, and three quarters of the model's context in total.
 
 ## Tell agents when to use it

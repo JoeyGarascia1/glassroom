@@ -148,8 +148,7 @@ async fn gate3_rmcp_streamable_http_end_to_end() {
                 "caller": "neon",
                 "model": "mistral-5-nano-mlx",
                 "task": "Verify rmcp Streamable HTTP bridge end-to-end",
-                "context": "Gate 3 automated MCP integration test",
-                "tools_enabled": true
+                "context": "Gate 3 automated MCP integration test"
             }
         }),
     )
@@ -185,8 +184,7 @@ async fn gate3_rmcp_streamable_http_end_to_end() {
             "arguments": {
                 "caller": "claude",
                 "model": "qwen4-35b-a3b-fp8",
-                "task": "Async refactor verification",
-                "tools_enabled": false
+                "task": "Async refactor verification"
             }
         }),
     )

@@ -529,6 +529,77 @@ async fn the_chats_are_backed_up_daily_and_before_an_upgrade() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A large file is checked after the window opened. Damage is found all the same, and no copy of it
+/// takes the place of a good backup.
+#[tokio::test]
+async fn a_large_file_is_checked_while_the_app_opens() {
+    let dir = tmp();
+    let path = dir.join("glassroom.db");
+    let db = Database::connect(&path).await.unwrap();
+    for n in 0..300 {
+        db.create_chat(&format!("c{n}"), &"Harbour ".repeat(200), "me", None, None, "m", "completed")
+            .await
+            .unwrap();
+    }
+    db.shutdown().await;
+    let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+
+    let db = Database::open(&path, 0).await.unwrap();
+    db.is_sound().await.unwrap();
+    assert!(db.back_up(day).await.unwrap().is_some());
+    db.shutdown().await;
+
+    let mut bytes = std::fs::read(&path).unwrap();
+    let middle = bytes.len() / 2 / 4096 * 4096;
+    bytes[middle..middle + 3 * 4096].fill(7);
+    std::fs::write(&path, &bytes).unwrap();
+    // Checked first, it never opens
+    assert!(Database::open(&path, bytes.len() as u64).await.is_err());
+    let db = Database::open(&path, 0).await.unwrap();
+    let err = db.is_sound().await.unwrap_err();
+    assert!(err.newest_backup.is_some());
+    let said = err.to_string();
+    assert!(said.contains("closes now") && said.contains("the file is damaged"), "{said}");
+    assert!(!said.contains("Nothing was changed"), "{said}");
+    assert!(db.back_up(day.succ_opt().unwrap()).await.is_err());
+    assert_eq!(std::fs::read_dir(db.backups_dir()).unwrap().count(), 1);
+    db.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The window holds the latest 200 chats. A folder has all of them.
+#[tokio::test]
+async fn folders_know_all_their_chats() {
+    let dir = tmp();
+    let db = Database::connect(&dir.join("g.db")).await.unwrap();
+    for n in 0..450 {
+        // "gone" is a folder the window doesn't know any more
+        let folder = [Some("coding"), Some("gone"), None][n % 3];
+        db.create_chat(&format!("c{n:03}"), "t", "me", None, folder, "m", "completed").await.unwrap();
+    }
+    let mut counts = db.folder_counts().await.unwrap();
+    counts.sort();
+    assert_eq!(counts, [(None, 150), (Some("coding".into()), 150), (Some("gone".into()), 150)]);
+
+    let known = ["coding".to_string(), "writing".to_string()];
+    let ids = async |folder: Option<&str>, offset: u32| -> Vec<String> {
+        let page = db.list_folder_page(folder, &known, offset).await.unwrap();
+        page.into_iter().map(|c| c.id).collect()
+    };
+    let coding = ids(Some("coding"), 0).await;
+    assert_eq!((coding.len(), coding[0].as_str(), coding[149].as_str()), (150, "c447", "c000"));
+    assert!(ids(Some("writing"), 0).await.is_empty());
+    let first = ids(None, 0).await;
+    let rest = ids(None, 200).await;
+    assert_eq!((first.len(), rest.len()), (200, 100));
+    assert!(first.iter().chain(&rest).all(|id| !coding.contains(id)));
+
+    db.update_chat_folder("c000", Some("writing")).await.unwrap();
+    assert_eq!(ids(Some("writing"), 0).await, ["c000"]);
+    db.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn a_long_chat_keeps_the_same_start_for_many_turns() {
     // One such message counts as about 200 tokens. A context of 8,192 leaves 6,144 for the chat

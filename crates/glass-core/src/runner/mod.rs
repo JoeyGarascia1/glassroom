@@ -15,7 +15,7 @@ use saver::Saver;
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -432,6 +432,20 @@ impl StreamRunner {
         let mut job = live.unwrap_or_else(|| stored_job(&detail, at));
         job.user_followup = user_followup(&detail, at);
         Ok(Some(job))
+    }
+
+    /// The latest finished job of each of the last `limit` chats that agents started, with the
+    /// chat's title.
+    pub async fn finished_jobs(&self, limit: u32) -> Result<Vec<(String, JobStatusSnapshot)>> {
+        let mut found = Vec::new();
+        for chat in self.db.finished_delegated_chats(limit).await? {
+            if let Some(job) = self.find_delegated_job(None, Some(&chat.id)).await? {
+                if job.ended() {
+                    found.push((chat.title, job));
+                }
+            }
+        }
+        Ok(found)
     }
 
     /// Registers a run that has no chat (voice Quick Q&A) so it takes a stream slot, shows up in
@@ -1826,22 +1840,19 @@ fn infer_folder(origin: &str, prompt: &str) -> Option<String> {
     if is_delegated(origin) {
         return Some("orchestrator".to_string());
     }
+    // Whole words: "latest" isn't about a test, and a doctor isn't a doc
     let lower = prompt.to_lowercase();
-    if lower.contains("refactor")
-        || lower.contains("rust")
-        || lower.contains("code")
-        || lower.contains("test")
-        || lower.contains("bug")
-        || lower.contains("cargo")
-        || lower.contains("typescript")
-    {
+    let words: HashSet<&str> = lower.split(|c: char| !c.is_alphanumeric()).collect();
+    let about = |topic: &[&str]| topic.iter().any(|word| words.contains(word));
+    if about(&[
+        "refactor", "refactoring", "rust", "code", "coding", "codebase", "test", "tests",
+        "testing", "bug", "bugs", "debug", "debugging", "cargo", "typescript",
+    ]) {
         Some("coding".to_string())
-    } else if lower.contains("draft")
-        || lower.contains("write")
-        || lower.contains("blog")
-        || lower.contains("summary")
-        || lower.contains("doc")
-    {
+    } else if about(&[
+        "draft", "drafts", "write", "writing", "rewrite", "blog", "summary", "summaries", "doc",
+        "docs", "document", "documents", "documentation",
+    ]) {
         Some("writing".to_string())
     } else {
         None
@@ -1857,5 +1868,25 @@ fn derive_title(prompt: &str) -> String {
         let mut s: String = cleaned.chars().take(45).collect();
         s.push('…');
         s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_chats_are_sorted_by_whole_words() {
+        for (prompt, folder) in [
+            ("Why does this test fail?", Some("coding")),
+            ("Fix the bugs in main.rs, please", Some("coding")),
+            ("Write the docs/setup page", Some("writing")),
+            ("What's the latest news on trust funds?", None),
+            ("Which doctor treats this?", None),
+            ("Decode this barcode for me", None),
+        ] {
+            assert_eq!(infer_folder("me", prompt).as_deref(), folder, "{prompt}");
+        }
+        assert_eq!(infer_folder("claude", "Hi").as_deref(), Some("orchestrator"));
     }
 }

@@ -277,6 +277,58 @@ fn os_reserve_gb(total_ram_gb: f64) -> f64 {
     (total_ram_gb * 0.0625).clamp(1.2, 8.0)
 }
 
+/// What LM Studio takes for itself, without any model. Generous, so that its own memory is never
+/// mistaken for that of a chat.
+const ENGINE_OWN_GB: f64 = 1.5;
+
+/// Context memory the loaded MLX models may still ask for. What their chats fill already is in the
+/// Mac's used memory; setting it aside once more could refuse a model that fits. `engine_gb` is
+/// what LM Studio holds in all, and `known_gb` the part of it that isn't MLX context.
+fn unfilled_gb(may_fill_gb: f64, engine_gb: f64, known_gb: f64) -> f64 {
+    let filled = (engine_gb - known_gb - ENGINE_OWN_GB).max(0.0);
+    (may_fill_gb - filled).max(0.0)
+}
+
+/// What LM Studio holds in all.
+fn engine_memory_gb() -> f64 {
+    processes_gb(|path| path.contains("/LM Studio.app/") || path.contains("/.lmstudio/"))
+}
+
+/// Memory (GB) of the processes whose program `belongs`, as Activity Monitor counts it: with what
+/// a model takes on the graphics side. Zero if it can't be read.
+#[cfg(target_os = "macos")]
+fn processes_gb(belongs: impl Fn(&str) -> bool) -> f64 {
+    // SAFETY: each call gets a buffer of its own and that buffer's size
+    let bytes: u64 = unsafe {
+        let count = libc::proc_listallpids(std::ptr::null_mut(), 0).max(0) as usize;
+        let mut pids = vec![0 as libc::pid_t; count + 64];
+        let room = (pids.len() * size_of::<libc::pid_t>()) as libc::c_int;
+        let count = libc::proc_listallpids(pids.as_mut_ptr().cast(), room).max(0) as usize;
+        pids.truncate(count);
+        pids.into_iter()
+            .filter(|pid| {
+                let mut path = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+                let length = libc::proc_pidpath(*pid, path.as_mut_ptr().cast(), path.len() as u32);
+                belongs(&String::from_utf8_lossy(&path[..length.max(0) as usize]))
+            })
+            .map(|pid| {
+                let mut usage: libc::rusage_info_v2 = std::mem::zeroed();
+                let into = (&raw mut usage).cast();
+                match libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V2, into) {
+                    0 => usage.ri_phys_footprint,
+                    _ => 0,
+                }
+            })
+            .sum()
+    };
+    bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn processes_gb(_: impl Fn(&str) -> bool) -> f64 {
+    0.0
+}
+
 fn sample_memory_inner(
     config: &AppConfig,
     models: &[ModelInfo],
@@ -356,14 +408,23 @@ fn sample_memory_inner(
         })
         .sum();
 
-    // Context the loaded models may still fill. MLX grows its KV cache while generating, so that
-    // memory is not in the host's "used" figure yet; llama.cpp (GGUF) allocates it at load.
+    // Context the loaded models may still fill. MLX grows its KV cache while generating, so only
+    // the part in use is in the host's "used" figure; llama.cpp (GGUF) allocates it at load.
     let loaded_kv_gb: f64 = loaded_models.iter().map(|m| m.loaded_kv_gb()).sum();
-    let pending_kv_gb: f64 = loaded_models
+    let mlx_kv_gb: f64 = loaded_models
         .iter()
         .filter(|m| !m.format.eq_ignore_ascii_case("gguf"))
         .map(|m| m.loaded_kv_gb())
         .sum();
+    let pending_kv_gb = if mlx_kv_gb > 0.0 && config.provider_mode == ProviderMode::Live {
+        // A model on its way in or out counts in full: its weights must not look like a chat
+        let present = models.iter().filter(|m| m.state != ModelState::Unloaded);
+        let weights: f64 = present.map(|m| m.loaded_vram_gb.max(m.size_gb)).sum();
+        let known = weights + loaded_kv_gb - mlx_kv_gb;
+        unfilled_gb(mlx_kv_gb, engine_memory_gb(), known)
+    } else {
+        mlx_kv_gb
+    };
 
     let profile = config.current_profile();
 
@@ -595,6 +656,31 @@ mod tests {
         assert_eq!(pressure_level(None, 70.0), "warn");
         assert_eq!(pressure_level(None, 90.0), "critical");
         assert_eq!(pressure_level(None, 50.0), "nominal");
+    }
+
+    #[test]
+    fn context_in_use_is_counted_once() {
+        // Two models of 63 GB that may fill 23 GB. Just loaded, nothing is filled yet
+        assert_eq!(unfilled_gb(23.0, 64.0, 63.0), 23.0);
+        // Their chats hold 15 GB, which is in the Mac's used memory already
+        assert_eq!(unfilled_gb(23.0, 63.0 + ENGINE_OWN_GB + 15.0, 63.0), 8.0);
+        // More than expected is no memory to give away
+        assert_eq!(unfilled_gb(23.0, 100.0, 63.0), 0.0);
+        // LM Studio's memory can't be read, or doesn't hold the weights: all of it is set aside
+        assert_eq!(unfilled_gb(23.0, 0.0, 63.0), 23.0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_program_s_memory_can_be_read() {
+        let own = std::env::current_exe().unwrap().canonicalize().unwrap();
+        let held = vec![1u8; 200 << 20];
+        let gb = processes_gb(|path| Some(path) == own.to_str());
+        assert!(held.iter().all(|b| *b == 1));
+        assert!((0.19..4.0).contains(&gb), "{gb}");
+        assert_eq!(processes_gb(|_| false), 0.0);
+        let start = Instant::now();
+        println!("LM Studio holds {:.2} GB, read in {:?}", engine_memory_gb(), start.elapsed());
     }
 
     #[test]

@@ -92,7 +92,11 @@ export const App: React.FC = () => {
   useEffect(() => {
     const store = useCockpitStore.getState;
     const onVisible = () => void api.setOnScreen(!document.hidden).catch(() => {});
+    // Beside other windows the backdrop stands still: moving it costs power all day
+    const away = (isAway: boolean) => document.documentElement.toggleAttribute("data-away", isAway);
+    const onBlur = () => away(true);
     const onFocus = () => {
+      away(false);
       store().windowFocused();
       void api
         .reducesTransparency()
@@ -108,13 +112,16 @@ export const App: React.FC = () => {
     const onOpenChat = (e: Event) => void store().openChat((e as CustomEvent<string>).detail);
     onVisible();
     onFocus();
+    away(!document.hasFocus());
     document.addEventListener("visibilitychange", onVisible);
     window.addEventListener("focus", onFocus);
+    window.addEventListener("blur", onBlur);
     window.addEventListener("glassroom:summon", onSummon);
     window.addEventListener("glassroom:open-chat", onOpenChat);
     return () => {
       document.removeEventListener("visibilitychange", onVisible);
       window.removeEventListener("focus", onFocus);
+      window.removeEventListener("blur", onBlur);
       window.removeEventListener("glassroom:summon", onSummon);
       window.removeEventListener("glassroom:open-chat", onOpenChat);
     };

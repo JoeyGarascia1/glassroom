@@ -210,6 +210,15 @@ export const api = {
     });
   },
 
+  /** The uncommitted changes of a project as a file for the next message. */
+  async attachChanges(repoPath: string): Promise<DroppedFile> {
+    if (!isTauriRuntime()) {
+      const name = repoPath.split("/").pop();
+      return { id: crypto.randomUUID(), path: `Changes in ${name}.diff`, tokens: 1200 };
+    }
+    return invoke<DroppedFile>("attach_changes", { repoPath });
+  },
+
   async forgetDropped(ids: string[]): Promise<void> {
     if (!isTauriRuntime()) return;
     await invoke("forget_dropped", { ids });
@@ -234,6 +243,22 @@ export const api = {
   async listChats(offset = 0): Promise<ChatRecord[]> {
     if (!isTauriRuntime()) return [];
     return invoke<ChatRecord[]>("list_chats", { offset });
+  },
+
+  /** How many chats each folder has; `null` stands for those without one. */
+  async folderCounts(): Promise<[string | null, number][]> {
+    if (!isTauriRuntime()) return [];
+    return invoke<[string | null, number][]>("folder_counts");
+  },
+
+  /** One page of a folder's chats, newest first. `null`: those in none of the `known` folders. */
+  async listFolderChats(
+    folder: string | null,
+    known: string[],
+    offset: number
+  ): Promise<ChatRecord[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke<ChatRecord[]>("list_folder_chats", { folder, known, offset });
   },
 
   /** Searches titles, models, senders and message text across every chat. */

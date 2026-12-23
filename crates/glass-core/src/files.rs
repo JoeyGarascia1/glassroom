@@ -4,15 +4,18 @@
 //! user added in Settings can be read, and the contents never go back to the agent. The user drops
 //! them on the window, from anywhere.
 use crate::runner::estimate_tokens;
-use std::fmt::Write as _;
 use anyhow::{Result, anyhow, bail};
+use regex::Regex;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::borrow::Cow;
+use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, ErrorKind, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 pub const MAX_FILES: usize = 20;
 /// Per file, after cutting it to the requested lines. More than a local model's context holds.
@@ -48,14 +51,15 @@ const SECRET_ENDS: [&str; 7] = [
 ];
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 #[schemars(inline)]
 pub struct FileRequest {
     /// Absolute path of a text file. No wildcards.
     pub path: String,
-    /// First line to include, counting from 1. Omit to begin at the start.
+    /// First line to include, counting from 1.
     #[serde(default)]
     pub start_line: Option<u32>,
-    /// Last line to include. Omit to read to the end.
+    /// Last line to include.
     #[serde(default)]
     pub end_line: Option<u32>,
 }
@@ -101,12 +105,52 @@ impl AttachedFile {
         wrapping(&self.path)
     }
 
+    /// What to say if the text has characters nobody can read.
+    pub fn damage(&self) -> Option<String> {
+        let count = self.text.matches(char::REPLACEMENT_CHARACTER).count();
+        (count > 0).then(|| {
+            let what = if count == 1 { "1 character".into() } else { format!("{count} characters") };
+            format!("{what} in {} can't be read. The model sees \u{fffd} there.", self.label())
+        })
+    }
+
     /// Lines to ask for instead, if this file alone is more than `room` tokens.
     pub fn suggest_parts(&self, room: u32) -> Option<String> {
         let mut parts = Parts::new(self.lines.map_or(1, |(from, _)| from), room);
         self.text.lines().for_each(|line| parts.add(line));
         (self.tokens > room).then(|| parts.describe())
     }
+}
+
+/// Colours and other commands to a terminal, as in a log that was saved from one. They cost tokens,
+/// and a model that quotes the line leaves them out.
+static TERMINAL_CODES: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[()][0-9A-Za-z]|[=>78DEHMc])")
+        .expect("a fixed pattern")
+});
+
+fn without_terminal_codes(text: &str) -> Cow<'_, str> {
+    TERMINAL_CODES.replace_all(text, "")
+}
+
+/// The text of a file without what no model needs. A log with a few damaged characters is still a
+/// log; with many it is a picture, a program or text in another encoding.
+fn readable(bytes: &[u8], first_line: u32) -> Result<String, String> {
+    if bytes.contains(&0) {
+        return Err("is not a UTF-8 text file".to_string());
+    }
+    let mut broken = bytes.utf8_chunks().filter(|chunk| !chunk.invalid().is_empty());
+    if let Some(first) = broken.next() {
+        let damaged = 1 + broken.count();
+        if damaged > (bytes.len() / 1000).max(3) || damaged * 20 > bytes.len() {
+            let until = first.valid().as_ptr() as usize - bytes.as_ptr() as usize + first.valid().len();
+            let line = first_line as usize + bytes[..until].iter().filter(|b| **b == b'\n').count();
+            return Err(format!("is not a UTF-8 text file: {damaged} of its characters can't be read, the first in line {line}. If it is text, convert it to UTF-8 first"));
+        }
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let text = without_terminal_codes(&text);
+    Ok(text.trim_start_matches('\u{feff}').trim_end().to_string())
 }
 
 fn line_range(about: &Value) -> Option<(u64, u64)> {
@@ -364,7 +408,10 @@ pub fn read_dropped(paths: &[PathBuf]) -> (Vec<AttachedFile>, Vec<String>) {
                 read_text(&whole, &real, u32::MAX).map_err(|problem| problem.replace('`', ""))
             });
         match read {
-            Ok(file) => files.push(file),
+            Ok(file) => {
+                problems.extend(file.damage());
+                files.push(file);
+            }
             Err(problem) => problems.push(problem),
         }
     }
@@ -376,9 +423,7 @@ pub fn read_chosen(name: &str, content: Vec<u8>) -> Result<AttachedFile, String>
     if content.len() > MAX_TEXT_BYTES {
         return Err(format!("{name} is larger than 1 MB, more than a model can take in."));
     }
-    let text = String::from_utf8(content).ok().filter(|t| !t.contains('\0'));
-    let text = text.ok_or_else(|| format!("{name} is not a UTF-8 text file."))?;
-    let text = text.trim_start_matches('\u{feff}').trim_end().to_string();
+    let text = readable(&content, 1).map_err(|why| format!("{name} {why}."))?;
     Ok(AttachedFile {
         path: name.to_string(),
         lines: None,
@@ -512,7 +557,7 @@ fn read_text(want: &FileRequest, real: &Path, room: u32) -> Result<AttachedFile,
         scanned += n as u64;
         last += 1;
         if last >= from {
-            parts.add(&String::from_utf8_lossy(&line));
+            parts.add(&without_terminal_codes(&String::from_utf8_lossy(&line)));
             too_long |= text.len() + line.len() > MAX_TEXT_BYTES;
             // Read on only to say how long it is
             if !too_long {
@@ -528,18 +573,13 @@ fn read_text(want: &FileRequest, real: &Path, room: u32) -> Result<AttachedFile,
     if ranged && last < from {
         return Err(format!("`{path}` has only {last} lines."));
     }
-    let not_text = || format!("`{path}` is not a UTF-8 text file.");
-    if text.contains(&0) {
-        return Err(not_text());
-    }
+    let text = readable(&text, from).map_err(|why| format!("`{path}` {why}."))?;
     if too_long {
         return Err(format!(
             "`{path}`: that is more than 1 MB of text. Use start_line and end_line. {}.",
             parts.describe()
         ));
     }
-    let text = String::from_utf8(text).map_err(|_| not_text())?;
-    let text = text.trim_start_matches('\u{feff}').trim_end().to_string();
     Ok(AttachedFile {
         path: real.display().to_string(),
         lines: ranged.then_some((from, last)),
@@ -767,6 +807,33 @@ mod tests {
     }
 
     #[test]
+    fn logs_are_read_as_they_really_are() {
+        let d = dir();
+        let folders = vec![d.0.join("shared").display().to_string()];
+        let read = |name: &str, content: &[u8]| {
+            let path = d.0.join("shared").join(name);
+            fs::write(&path, content).unwrap();
+            read_shared(&[want(&path)], &folders, 40_000).map(|mut files| files.remove(0))
+        };
+        // Colours, a window title and a cursor command go; brackets in the text stay
+        let log = read("colour.log", b"\x1b[2m12:01\x1b[0m \x1b[1;31mERROR\x1b[0m [db] \x1b]0;title\x07gone\x1b[K\n").unwrap();
+        assert_eq!(log.text, "12:01 ERROR [db] gone");
+        assert_eq!((log.tokens, log.damage()), (estimate_tokens(&log.text), None));
+
+        let mut long = b"all is well here\n".repeat(100);
+        long.extend_from_slice(b"caf\xe9 closed\n");
+        let log = read("damaged.log", &long).unwrap();
+        assert!(log.text.ends_with("caf\u{fffd} closed"));
+        assert!(log.damage().unwrap().starts_with("1 character in "), "{:?}", log.damage());
+
+        // Text in another encoding has too many of them. The way out is in the answer
+        let other = b"stra\xdfe, caf\xe9, \xfcber, m\xfcde\n".repeat(50);
+        let refused = read("latin1.txt", &other).unwrap_err().to_string();
+        assert!(refused.contains("200 of its characters can't be read, the first in line 1"), "{refused}");
+        assert!(read("utf16.txt", b"\xff\xfea\0b\0").is_err());
+    }
+
+    #[test]
     fn whole_disks_and_the_home_folder_cannot_be_shared() {
         let home = dirs::home_dir().unwrap();
         for path in ["/", "/Users", "~", "~/Library", "relative", ""] {
@@ -802,5 +869,7 @@ mod tests {
         assert_eq!((files[0].path.as_str(), files[1].start_line), ("/a", Some(3)));
         assert!(parse(json!({"files": null})).unwrap().is_empty());
         assert!(parse(json!({"files": [7]})).is_err());
+        let misspelled = parse(json!({"files": [{"path": "/a", "lines": "1-5"}]})).unwrap_err();
+        assert!(misspelled.to_string().contains("`start_line`"), "{misspelled}");
     }
 }

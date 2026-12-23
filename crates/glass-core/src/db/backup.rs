@@ -3,7 +3,7 @@
 //! They sit in `backups` beside the database. The app never puts one back by itself.
 use anyhow::{Result, anyhow};
 use chrono::NaiveDate;
-use sqlx::SqlitePool;
+use sqlx::{SqliteExecutor, SqlitePool};
 use std::path::{Path, PathBuf};
 
 const DAILY_KEPT: usize = 7;
@@ -15,9 +15,9 @@ pub fn folder(db_path: &Path) -> PathBuf {
 
 /// The database's own health check. A damaged one must not be used, and must not replace a good
 /// backup.
-pub(super) async fn check_health(pool: &SqlitePool) -> Result<()> {
+pub(super) async fn check_health(db: impl SqliteExecutor<'_>) -> Result<()> {
     let verdict: String = sqlx::query_scalar("PRAGMA quick_check(1)")
-        .fetch_one(pool)
+        .fetch_one(db)
         .await?;
     if verdict != "ok" {
         // Several lines about pages and trees, which only help in the log
@@ -45,6 +45,7 @@ async fn write(pool: &SqlitePool, dir: &Path, name: &str) -> Result<PathBuf> {
     let finished = dir.join(format!("glassroom-{name}.db"));
     // Written under another name first, so a copy that was cut short never looks like a backup
     let partial = dir.join(format!("glassroom-{name}.partial"));
+    remove_unfinished(dir);
     if partial.exists() {
         std::fs::remove_file(&partial)?;
     }
@@ -91,6 +92,19 @@ fn list(dir: &Path) -> Vec<(NaiveDate, bool, PathBuf)> {
     found
 }
 
+/// Copies that were cut short, on any day. Only one GLASSROOM runs at a time, so none is still
+/// being written.
+fn remove_unfinished(dir: &Path) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with("glassroom-") && name.ends_with(".partial") {
+            if let Err(err) = std::fs::remove_file(entry.path()) {
+                tracing::warn!("Could not remove the unfinished backup {name}: {err}");
+            }
+        }
+    }
+}
+
 fn remove_old(dir: &Path) {
     for (upgrade, kept) in [(false, DAILY_KEPT), (true, UPGRADES_KEPT)] {
         let of_kind = list(dir).into_iter().filter(|b| b.1 == upgrade);
@@ -131,7 +145,8 @@ impl std::fmt::Display for ChatsUnreadable {
     }
 }
 
-pub fn explain_failure(db_path: &Path, err: &anyhow::Error) -> ChatsUnreadable {
+/// `open` if the app was already running with them when the damage was found.
+pub fn explain_failure(db_path: &Path, err: &anyhow::Error, open: bool) -> ChatsUnreadable {
     let newest = newest(&folder(db_path));
     let there = std::fs::metadata(db_path).is_ok_and(|m| m.len() > 0);
     let steps = match &newest {
@@ -162,8 +177,13 @@ pub fn explain_failure(db_path: &Path, err: &anyhow::Error) -> ChatsUnreadable {
         tracing::error!("The database is damaged: {reason}");
         reason = "the file is damaged".to_string();
     }
+    let what = if open {
+        format!("Your chats can't be used: {reason}. GLASSROOM closes now, so that nothing more is written to it.")
+    } else {
+        format!("Your chats can't be opened: {reason}. Nothing was changed.")
+    };
     ChatsUnreadable {
-        message: format!("Your chats can't be opened: {reason}. Nothing was changed.\n\n{steps}"),
+        message: format!("{what}\n\n{steps}"),
         newest_backup: newest.map(|(_, path)| path),
     }
 }
@@ -179,8 +199,13 @@ mod tests {
         let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
         // The copy itself works, but its final name is taken by a folder
         std::fs::create_dir_all(dir.join("glassroom-2026-12-01.db/x")).unwrap();
+        // The app was killed in the middle of an earlier one
+        std::fs::write(dir.join("glassroom-2026-11-20.partial"), "half").unwrap();
+        std::fs::write(dir.join("notes.partial"), "not ours").unwrap();
         assert!(write(&pool, &dir, "2026-12-01").await.is_err());
         assert!(!dir.join("glassroom-2026-12-01.partial").exists());
+        assert!(!dir.join("glassroom-2026-11-20.partial").exists());
+        assert!(dir.join("notes.partial").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

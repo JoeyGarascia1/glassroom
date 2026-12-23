@@ -304,7 +304,7 @@ display alert (item 1 of argv) message (item 2 of argv) buttons {\"Show Backup\"
 return button returned of result
 end run";
 
-/// Shows a native alert before any window exists. The text is passed as arguments, not as script.
+/// Shows a native alert that needs no window: before there is one, or in place of it. The text is passed as arguments, not as script.
 /// With a backup it gets a button that shows that file in the Finder: its folder is hidden there.
 pub fn alert(title: &str, message: &str, backup: Option<&std::path::Path>) {
     let script = if backup.is_some() { ALERT_WITH_BACKUP } else { ALERT };

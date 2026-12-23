@@ -121,6 +121,29 @@ async fn a_folder_cannot_run_programs_until_allowed() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// "Chat about it" gives the model the changes themselves.
+#[tokio::test]
+async fn changes_become_text_for_a_model() {
+    let dir = temp("changes");
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    std::fs::write(repo.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "first"]);
+    let none = TrustedRepos::new();
+    assert_eq!(inspect_workspace_diff(&repo, &none).await.unwrap().as_text(), None);
+
+    std::fs::write(repo.join("a.txt"), "one\n2\nthree\n").unwrap();
+    std::fs::write(repo.join("new.txt"), "line\n".repeat(130)).unwrap();
+    let text = inspect_workspace_diff(&repo, &none).await.unwrap().as_text().unwrap();
+    assert!(text.contains("--- a.txt (+1 -1)") && text.contains(" one\n-two\n+2\n three"), "{text}");
+    assert!(text.contains("--- new.txt, new file (+130 -0)"), "{text}");
+    assert_eq!(text.matches("+line").count(), 120);
+    assert!(text.contains("(10 more changed lines of this file are not shown)"), "{text}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A10, A3: only what GLASSROOM started may be stopped, and only when it was clearly not running.
 /// One test, because the path to `lms` is a process-wide setting.
 #[tokio::test]

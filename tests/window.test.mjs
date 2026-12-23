@@ -459,6 +459,84 @@ test("chosen files are attached, and a problem is told", async () => {
   assert.equal(calls.filter(([name]) => name === "addFile").length, 2, "the huge one isn't read");
 });
 
+test("a chat about a project has its changes in the box", async () => {
+  answers.attachChanges = () => ({ id: "new", path: "Changes in site.diff", tokens: 900 });
+  await s().openChat("A");
+  type("for chat A");
+  await s().chatAboutChanges("/work/site", "site");
+  assert.deepEqual(box(), [null, "These are my uncommitted changes in site. "]);
+  assert.deepEqual(s().composerFiles.map((f) => f.id), ["new"]);
+
+  // Text that is there already stays, and the older changes go
+  type("why did this break?");
+  answers.attachChanges = () => ({ id: "newer", path: "Changes in site.diff", tokens: 950 });
+  await s().chatAboutChanges("/work/site", "site");
+  assert.deepEqual(box(), [null, "why did this break?"]);
+  assert.deepEqual(s().composerFiles.map((f) => f.id), ["newer"]);
+  assert.deepEqual(calls.find(([name]) => name === "forgetDropped"), ["forgetDropped", ["new"]]);
+  await s().openChat("A");
+  assert.deepEqual(box(), ["A", "for chat A"]);
+
+  answers.attachChanges = () => Promise.reject("site has no changes to talk about.");
+  await s().chatAboutChanges("/work/site", "site");
+  assert.deepEqual(box(), ["A", "for chat A"], "nothing happens but the message");
+  assert.match(s().toastMessage, /no changes/);
+});
+
+test("one search runs at a time, and the last text counts", async () => {
+  const running = [];
+  answers.searchChats = (query) => new Promise((done) => running.push([query, done]));
+  const asked = () => calls.filter(([name]) => name === "searchChats").map(([, query]) => query);
+  s().setSearchQuery("ha");
+  await settled();
+  s().setSearchQuery("harb");
+  await settled();
+  s().setSearchQuery("harbour");
+  await settled();
+  assert.deepEqual(asked(), ["ha"], "the others wait");
+  running[0][1]([chat("A")]);
+  await settled();
+  assert.equal(s().searchResults, null, "an answer to an older text isn't shown");
+  assert.deepEqual(asked(), ["ha", "harbour"]);
+  running[1][1]([]);
+  await settled();
+  assert.deepEqual(s().searchResults, []);
+
+  // No chat has it, so none has a longer text with it
+  s().setSearchQuery("harbour master");
+  await settled();
+  assert.equal(asked().length, 2);
+  s().setSearchQuery("");
+  s().setSearchQuery("harbour");
+  await settled();
+  assert.equal(asked().length, 3, "a new search looks again");
+  running[2][1]([chat("B")]);
+  await settled();
+  assert.deepEqual(s().searchResults.map((c) => c.id), ["B"]);
+});
+
+test("a loaded model can get another context, and keeps the old one if that is too large", async () => {
+  const loaded = s().models[0];
+  const model = (more) => ({ ...loaded, active_context_length: 65536, ...more });
+  store.setState({ models: [model(), s().models[1]] });
+  let limit = 200_000;
+  answers.unloadModel = () => [model({ state: "unloaded", active_context_length: 0 }), s().models[1]];
+  answers.loadModel = (_, context) =>
+    context > limit
+      ? Promise.reject("one needs about 99 GB")
+      : [model({ active_context_length: context }), s().models[1]];
+  answers.listModels = () => [model({ state: "unloaded", active_context_length: 0 }), s().models[1]];
+  await s().reloadModel("one", 131072);
+  assert.equal(s().models[0].active_context_length, 131072);
+  assert.equal(s().selectedModelId, "one", "the choice in the message box stays");
+
+  limit = 140_000;
+  await s().reloadModel("one", 262144);
+  assert.deepEqual([s().models[0].state, s().models[0].active_context_length], ["loaded", 131072]);
+  assert.match(s().toastMessage, /99 GB/);
+  assert.equal(s().selectedModelId, "one");
+});
+
 test("a failure says what helps", () => {
   // As the engine words them
   for (const [text, said] of [
@@ -472,6 +550,7 @@ test("a failure says what helps", () => {
     ["X can't load: Y is loaded, and your limit is 1. Unload one first", /Too many models/],
     ["This message is about 90000 tokens. The model runs with a context of 65536", /more than the model/],
     ["The prompt filled the model's whole context, leaving no room for an answer", /more than the model/],
+    ["The local engine is not reachable: LM Studio runs on port 1235, but GLASSROOM looks on 1234. In LM Studio, set it back", /another port/],
     ["Something new", /The answer failed/],
   ]) {
     const failed = explainFailure(`\n**Error:** ${text}`);

@@ -1,6 +1,6 @@
 //! Looks up the lines a model quotes in the files it was given, so an agent needn't open them to
-//! check. Only the form may differ: shortened, bold, a line number in front. A quote that is merely
-//! similar is never called found. Nothing here says whether the quote supports the answer.
+//! check. Only the form may differ: shortened, bold, the place in front of it or behind it. A quote
+//! that is merely similar is never called found. Nothing here says whether the quote supports the answer.
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
@@ -52,7 +52,16 @@ fn re(pattern: &str) -> Regex {
 static LINE_NUMBER: LazyLock<Regex> =
     LazyLock::new(|| re(r"^(?:[Ll]ines?\s*)?\d{1,7}\s*(?:[:|)\t]|\.\s|-\s)\s*"));
 static PATH_AND_LINE: LazyLock<Regex> =
-    LazyLock::new(|| re(r"^\S*[\w)]\.[A-Za-z]{1,5}:\d+(?::\d+)?:?\s*"));
+    LazyLock::new(|| re(r"^\S*[\w)]\.[A-Za-z]{1,5}:\d+(?::\d+)?:?\s*(?:\|\s*)?"));
+/// A place in brackets or as `L10:`, or the start of a table row. A plain number is `LINE_NUMBER`.
+static PLACE_BEFORE: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"^(?:\|\s*)?(?:[\[(]\s*(?:[Ll]ines?\s*|L)?\d{1,7}\s*[\])]\s*[:|]?|L\d{1,7}\s*[:|)-]|\|)\s*")
+});
+/// "(line 10)", "- line 10", "[build.log:10]" or the last column of a table. A number counts only
+/// with a word or a file name, or in a column of its own: any other belongs to the quote.
+static PLACE_BEHIND: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"\s*(?:[-,|(\[]\s*(?:[Ll]ines?\s*|L|[^\s(\[]*\w\.[A-Za-z]{1,5}:)\d[\d\s,:-]*[)\]]?\s*\|?|\|\s*\d{1,7}\s*\||\|)$")
+});
 static BULLET: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*(?:[-*•+]|\d{1,3}[.)])\s+"));
 static AROUND: LazyLock<Regex> = LazyLock::new(|| re(r#"^["'*]+|["'*]+$"#));
 static LAST_SIGN: LazyLock<Regex> = LazyLock::new(|| re(r"[.,;:]$"));
@@ -89,6 +98,32 @@ impl FlatFile {
         let n = self.starts.partition_point(|(start, _)| *start <= at);
         format!("{}:{}", self.name, self.starts[n.saturating_sub(1)].1)
     }
+
+    /// True if the line itself has a place where one was taken off the quote found at `at`.
+    fn has_own_place(&self, form: &Form, at: usize) -> bool {
+        let end = at + form.text.len();
+        let line = self.starts.partition_point(|(start, _)| *start <= at).saturating_sub(1);
+        let before = &self.text[self.starts[line].0..at];
+        let next = self.starts.partition_point(|(start, _)| *start < end);
+        let line_end = self.starts.get(next).map_or(self.text.len(), |(start, _)| *start);
+        let behind = &self.text[end..line_end.max(end)];
+        // A lone table line is no place
+        let has_number = |text: &str| text.contains(|c: char| c.is_ascii_digit());
+        (form.cut_before && has_number(before) && PLACE_BEFORE.replace(before, "").is_empty())
+            || (form.cut_behind
+                && has_number(behind)
+                && PLACE_BEHIND.find(behind.trim_end()).is_some_and(|m| m.start() == 0))
+    }
+}
+
+/// A quote in one of the forms it may have been meant in.
+#[derive(Clone, PartialEq)]
+struct Form {
+    text: String,
+    /// A place was taken off in front or behind. Where the file has such a thing itself, it is
+    /// part of the text, and the quote gave a different one
+    cut_before: bool,
+    cut_behind: bool,
 }
 
 struct Line {
@@ -133,7 +168,8 @@ impl Library {
         all
     }
 
-    fn find(&self, quote: &str) -> Option<String> {
+    fn find(&self, form: &Form) -> Option<String> {
+        let quote = form.text.as_str();
         let digit = |c: Option<char>| c.is_some_and(|c| c.is_numeric());
         let (first, last) = (quote.chars().next(), quote.chars().next_back());
         self.files.iter().find_map(|file| {
@@ -143,7 +179,8 @@ impl Library {
                 let after = file.text[at + quote.len()..].chars().next();
                 // "5 ms" is not a quote of "15 ms"
                 let cut = (digit(first) && before.is_some_and(char::is_alphanumeric))
-                    || (digit(last) && digit(after));
+                    || (digit(last) && digit(after))
+                    || file.has_own_place(form, at);
                 if !cut {
                     return Some(file.place(at));
                 }
@@ -237,17 +274,32 @@ fn common(a: &[char], b: &[char]) -> Vec<usize> {
 }
 
 /// What a quote looks like without what models put around it.
-fn forms(quote: &str) -> Vec<String> {
-    let mut forms = vec![plain(quote)];
-    for around in [&*BULLET, &*AROUND, &*PATH_AND_LINE, &*LINE_NUMBER, &*LAST_SIGN, &*AROUND] {
+fn forms(quote: &str) -> Vec<Form> {
+    let mut forms = vec![Form { text: plain(quote), cut_before: false, cut_behind: false }];
+    let steps: [&Regex; 9] = [
+        &BULLET,
+        &AROUND,
+        &PLACE_BEHIND,
+        &AROUND,
+        &PLACE_BEFORE,
+        &PATH_AND_LINE,
+        &LINE_NUMBER,
+        &LAST_SIGN,
+        &AROUND,
+    ];
+    for around in steps {
         for form in forms.clone() {
-            let form = around.replace_all(&form, "").trim().to_string();
-            if !forms.contains(&form) {
-                forms.push(form);
+            let text = around.replace_all(&form.text, "").trim().to_string();
+            if !forms.iter().any(|known| known.text == text) {
+                forms.push(Form {
+                    text,
+                    cut_before: form.cut_before || std::ptr::eq(around, &*PLACE_BEFORE),
+                    cut_behind: form.cut_behind || std::ptr::eq(around, &*PLACE_BEHIND),
+                });
             }
         }
     }
-    forms.retain(|form| form.chars().count() >= 8);
+    forms.retain(|form| form.text.chars().count() >= 8);
     forms
 }
 
@@ -291,7 +343,7 @@ pub fn check(answer: &str, files: &[Material], asked: &str) -> Option<Quotes> {
     let mut seen = HashSet::new();
     for (quote, is_marked, fenced) in marked.into_iter().chain(others) {
         let forms = forms(&quote);
-        let Some(shortest) = forms.iter().min_by_key(|form| form.chars().count()) else {
+        let Some(shortest) = forms.iter().map(|f| &f.text).min_by_key(|t| t.chars().count()) else {
             continue;
         };
         if !seen.insert(shortest.clone()) {
@@ -299,15 +351,15 @@ pub fn check(answer: &str, files: &[Material], asked: &str) -> Option<Quotes> {
         }
         let whole = || forms.iter().find_map(|form| library.find(form));
         let in_parts = || {
-            forms.iter().filter(|form| LEFT_OUT.is_match(form)).find_map(|form| {
+            forms.iter().filter(|form| LEFT_OUT.is_match(&form.text)).find_map(|form| {
                 let parts: Vec<&str> =
-                    LEFT_OUT.split(form).filter(|part| part.chars().count() >= 6).collect();
+                    LEFT_OUT.split(&form.text).filter(|part| part.chars().count() >= 6).collect();
                 library.find_parts(&parts)
             })
         };
         let looked = if let Some(place) = whole().or_else(in_parts) {
             Looked::Found(place)
-        } else if forms.iter().any(|form| asked.contains(form.as_str())) {
+        } else if forms.iter().any(|form| asked.contains(form.text.as_str())) {
             continue;
         } else if searches == MAX_SEARCHES {
             more += usize::from(is_marked);
@@ -393,6 +445,63 @@ mod tests {
         assert_eq!(checked("> shared state is poisoned - giving up").in_file, ["build.log:104"]);
         // Over two lines, as a model wraps it
         assert_eq!(checked("> after 60s shared state is poisoned").in_file, ["build.log:103"]);
+    }
+
+    #[test]
+    fn a_quote_is_found_wherever_its_place_stands() {
+        let line = "Error: request timed out after 60s";
+        for quote in [
+            format!("> {line} (line 103)"),
+            format!("> {line} [line 103]"),
+            format!("> {line} - line 103"),
+            format!("> {line} — line 103"),
+            format!("> {line}, line 103"),
+            format!("> {line} (lines 103-104)"),
+            format!("> {line} (L103)"),
+            format!("> {line} (build.log:103)"),
+            format!("> \"{line}\" (line 103)"),
+            format!("> - `{line}` (line 103)"),
+            format!("> request timed out after 60s (line 103)"),
+            format!("> L103: {line}"),
+            format!("> [103] {line}"),
+            format!("> (line 103) {line}"),
+            format!("> Line 103: {line}"),
+            format!("| 103 | {line} |"),
+            format!("| {line} | 103 |"),
+            format!("| build.log:103 | {line} |"),
+            format!("{line} (line 103)"),
+        ] {
+            let found = checked(&quote);
+            assert_eq!(found.in_file, ["build.log:103"], "{quote}");
+            assert!(found.differs.is_empty() && found.not_in_file.is_empty(), "{quote}");
+        }
+    }
+
+    #[test]
+    fn a_place_hides_no_change() {
+        for quote in [
+            "> Error: request timed out after 30s (line 103)",
+            "> Error: request timed out after 60s FAILED",
+            "> [103] Error: request timed out after 30s",
+        ] {
+            assert_eq!(checked(quote).in_file, Vec::<String>::new(), "{quote}");
+        }
+        // Places that the file itself has: with another number it is another text
+        let text = "syntax error near end (line 12)\n[44] worker stopped early\n| latency p95 | 326 |";
+        let files = [Material { path: "/a/out.txt".into(), first_line: 1, text: text.into() }];
+        let found = |quote: &str| check(quote, &files, "").unwrap_or_default().in_file;
+        assert_eq!(found("> syntax error near end (line 12)"), ["out.txt:1"]);
+        assert_eq!(found("> [44] worker stopped early"), ["out.txt:2"]);
+        assert_eq!(found("> | latency p95 | 326 |"), ["out.txt:3"]);
+        for changed in [
+            "> syntax error near end (line 21)",
+            "> [45] worker stopped early",
+            "> | latency p95 | 362 |",
+        ] {
+            assert_eq!(found(changed), Vec::<String>::new(), "{changed}");
+        }
+        // The real place may still stand behind the file's own
+        assert_eq!(found("> syntax error near end (line 12) (line 1)"), ["out.txt:1"]);
     }
 
     #[test]

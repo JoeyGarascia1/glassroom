@@ -64,6 +64,7 @@ export const ModelInspector: React.FC = () => {
   const config = useCockpitStore((s) => s.config);
   const openInspector = useCockpitStore((s) => s.openInspector);
   const toggleModelLoaded = useCockpitStore((s) => s.toggleModelLoaded);
+  const reloadModel = useCockpitStore((s) => s.reloadModel);
   const startNewChat = useCockpitStore((s) => s.startNewChat);
   const showToast = useCockpitStore((s) => s.showToast);
 
@@ -208,6 +209,21 @@ export const ModelInspector: React.FC = () => {
             value={ctxDraft}
             onChange={(e) => setCtxDraft(Number(e.target.value))}
           />
+          {isLoaded && ctxDraft !== model.active_context_length && (
+            <div className="ctx-reload">
+              <span>
+                Needs about {neededGb(model, ctxDraft)} GB. Loading it again stops answers that run
+                on it.
+              </span>
+              <button
+                type="button"
+                className="pane-action-btn tactile-press"
+                onClick={() => void reloadModel(model.id, ctxDraft)}
+              >
+                Reload with {ctxDraft.toLocaleString()}
+              </button>
+            </div>
+          )}
           <div style={{ display: "flex", gap: 6 }}>
             {model.supports_reasoning && <span className="kbd-chip">Reasoning</span>}
             {model.supports_tools && <span className="kbd-chip">Tool Calling</span>}

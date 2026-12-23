@@ -113,6 +113,10 @@ button {
   opacity: 0.92;
 }
 
+:root[data-away] .stage-backdrop .blob {
+  animation-play-state: paused;
+}
+
 .stage-backdrop.preset-mesh .blob-1 {
   width: 560px;
   height: 560px;
@@ -3158,6 +3162,8 @@ select:focus-visible {
 
 .fe-thread-item {
   display: flex;
+  /* In a narrow window the controls go below the title */
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
@@ -3180,7 +3186,7 @@ select:focus-visible {
 }
 
 .fe-thread-main {
-  flex: 1;
+  flex: 1 1 220px;
   min-width: 0;
 }
 .fe-thread-meta {
@@ -3789,6 +3795,18 @@ select:focus-visible {
 .caller-tag.agent {
   color: var(--ink-secondary);
 }
+.ctx-reload {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+.ctx-reload .pane-action-btn {
+  flex: none;
+}
+
 .load-older-btn {
   width: 100%;
   margin-top: 6px;

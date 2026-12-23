@@ -64,6 +64,22 @@ fn refuse_to_start(title: &str, reason: &str) {
     glass_core::lifecycle::alert(title, reason, None);
 }
 
+/// A large file with chats is checked while the window is open already. If it is damaged, the app
+/// closes with the message a small one gets before the window opens.
+async fn close_if_damaged(app: tauri::AppHandle, core: Arc<GlassCore>) {
+    let Err(err) = core.db.is_sound().await else { return };
+    tracing::error!("GLASSROOM closes: {err}");
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.hide();
+    }
+    core.runner.cancel_all().await;
+    let show = move || {
+        glass_core::lifecycle::alert("GLASSROOM can't go on", &err.to_string(), err.newest_backup.as_deref());
+    };
+    let _ = tauri::async_runtime::spawn_blocking(show).await;
+    app.exit(1);
+}
+
 /// The window shows GLASSROOM and nothing else. macOS offers "Open Link" in its own right-click
 /// menu, past every click handler of the page: the web page would take the window over, and all
 /// unsent text with it.
@@ -181,6 +197,8 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 core_boot.startup().await;
             });
+            let core_check = Arc::clone(&core_for_startup);
+            tauri::async_runtime::spawn(close_if_damaged(app.handle().clone(), core_check));
 
             Ok(())
         })
@@ -234,12 +252,15 @@ pub fn run() {
             commands::reduces_transparency,
             commands::add_file,
             commands::forget_dropped,
+            commands::attach_changes,
             commands::update_config,
             commands::send_chat_message,
             commands::check_shared_folder,
             commands::cancel_run,
             commands::list_chats,
             commands::search_chats,
+            commands::folder_counts,
+            commands::list_folder_chats,
             commands::get_chat_detail,
             commands::delete_chat,
             commands::update_chat_folder,

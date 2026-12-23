@@ -1,6 +1,13 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
-import { isBusyStatus, statusLabel, useCockpitStore } from "../../store/useCockpitStore";
+import { api } from "../../api";
+import {
+  CHAT_PAGE,
+  isBusyStatus,
+  mergeChats,
+  statusLabel,
+  useCockpitStore,
+} from "../../store/useCockpitStore";
 import { shortModelName } from "../../lib/names";
 import { IconFolders, IconPlus, IconRefresh, IconSplit } from "../Icons";
 import { BlockedSettings } from "../DiffViewer/BlockedSettings";
@@ -30,7 +37,10 @@ export const FoldersView: React.FC = () => {
     refreshWorkspaces,
     openWorkspaceDiff,
     openInVscode,
-    setComposerDraft,
+    chatAboutChanges,
+    hasOlderChats,
+    loadOlderChats,
+    showToast,
   } = useCockpitStore(
     useShallow((s) => ({
       chats: s.chats,
@@ -46,7 +56,10 @@ export const FoldersView: React.FC = () => {
       refreshWorkspaces: s.refreshWorkspaces,
       openWorkspaceDiff: s.openWorkspaceDiff,
       openInVscode: s.openInVscode,
-      setComposerDraft: s.setComposerDraft,
+      chatAboutChanges: s.chatAboutChanges,
+      hasOlderChats: s.hasOlderChats,
+      loadOlderChats: s.loadOlderChats,
+      showToast: s.showToast,
     }))
   );
 
@@ -64,20 +77,70 @@ export const FoldersView: React.FC = () => {
     return (c: ChatRecord) => (c.folder_id && known.has(c.folder_id) ? c.folder_id : NO_FOLDER);
   }, [customFolders]);
 
+  // The window only holds the latest chats, so the engine counts them and lists each folder
+  const [counted, setCounted] = useState<[string | null, number][]>([]);
+  const [fetched, setFetched] = useState<{ folder: string; chats: ChatRecord[] }>({
+    folder: "all",
+    chats: [],
+  });
+  const folder = selection.kind === "folder" ? selection.id : null;
+  const known = useMemo(() => customFolders.map((f) => f.id), [customFolders]);
+  // Changes when a chat comes, goes or moves, not with every word of an answer
+  const places = useMemo(() => chats.map((c) => `${c.id}:${c.folder_id}`).join(), [chats]);
+  const latest = useRef(0);
+
+  /** `more` also gets the next page. Without it as much as is shown now, so nobody loses the place */
+  const refresh = async (more = false) => {
+    if (more && folder === "all") return loadOlderChats();
+    const asked = ++latest.current;
+    const wanted = (fetched.folder === folder ? fetched.chats.length : 0) + (more ? 1 : 0);
+    try {
+      const counts = await api.folderCounts();
+      const found: ChatRecord[] = [];
+      let hasNext = folder !== null && folder !== "all";
+      while (hasNext) {
+        const page = await api.listFolderChats(folder || null, known, found.length);
+        found.push(...page);
+        hasNext = page.length === CHAT_PAGE && found.length < wanted;
+      }
+      if (asked !== latest.current) return;
+      setCounted(counts);
+      setFetched({ folder: folder ?? "all", chats: found });
+    } catch (err) {
+      showToast(String(err));
+    }
+  };
+  useEffect(() => {
+    void refresh();
+  }, [places, folder, known]);
+
   const folderCounts = useMemo(() => {
     const counts: Record<string, number> = {};
-    for (const c of chats) counts[folderOf(c)] = (counts[folderOf(c)] ?? 0) + 1;
+    for (const [id, count] of counted) {
+      const at = id && known.includes(id) ? id : NO_FOLDER;
+      counts[at] = (counts[at] ?? 0) + count;
+    }
     return counts;
-  }, [chats, folderOf]);
+  }, [counted, known]);
 
   const visibleChats = useMemo(() => {
-    if (selection.kind !== "folder") return [];
-    if (selection.id === "all") return chats;
-    return chats.filter((c) => folderOf(c) === selection.id);
-  }, [chats, folderOf, selection]);
+    if (folder === null) return [];
+    if (folder === "all") return chats;
+    // What the window holds is newer than what was fetched, also where a chat has moved to
+    const held = new Set(chats.map((c) => c.id));
+    const older = fetched.folder === folder ? fetched.chats.filter((c) => !held.has(c.id)) : [];
+    return mergeChats(
+      chats.filter((c) => folderOf(c) === folder),
+      older
+    );
+  }, [chats, folderOf, folder, fetched]);
 
+  const total = Math.max(
+    counted.reduce((sum, [, count]) => sum + count, 0),
+    chats.length
+  );
   const folderRows = [
-    { id: "all", name: "All chats", count: chats.length },
+    { id: "all", name: "All chats", count: total },
     ...customFolders.map((f) => ({ ...f, count: folderCounts[f.id] ?? 0 })),
     { id: NO_FOLDER, name: "No folder", count: folderCounts[NO_FOLDER] ?? 0 },
   ];
@@ -87,10 +150,10 @@ export const FoldersView: React.FC = () => {
       ? vscodeWorkspaces.find((w) => w.path === selection.path) ?? null
       : null;
 
-  const selectedFolderName =
-    selection.kind === "folder"
-      ? (folderRows.find((f) => f.id === selection.id)?.name ?? selection.id)
-      : "";
+  const selectedFolder = folderRows.find((f) => f.id === folder);
+  const selectedFolderName = selectedFolder?.name ?? folder ?? "";
+  const folderSize = Math.max(selectedFolder?.count ?? 0, visibleChats.length);
+  const hasMore = folder === "all" ? hasOlderChats : folderSize > visibleChats.length;
 
   return (
     <div className="folders-explorer">
@@ -243,7 +306,7 @@ export const FoldersView: React.FC = () => {
               <div>
                 <h1 className="fe-content-title">{selectedFolderName}</h1>
                 <div className="fe-content-sub">
-                  {visibleChats.length} {visibleChats.length === 1 ? "chat" : "chats"}
+                  {folderSize.toLocaleString()} {folderSize === 1 ? "chat" : "chats"}
                 </div>
               </div>
               <button
@@ -259,7 +322,7 @@ export const FoldersView: React.FC = () => {
               </button>
             </header>
 
-            {visibleChats.length === 0 ? (
+            {visibleChats.length === 0 && !hasMore ? (
               <div className="fe-empty-card">
                 {selection.id === "all"
                   ? "No chats yet."
@@ -309,7 +372,7 @@ export const FoldersView: React.FC = () => {
                           value={folderOf(c)}
                           aria-label={`Folder of "${c.title}"`}
                           onChange={(e) =>
-                            void moveChatToFolder(c.id, e.target.value || null)
+                            void moveChatToFolder(c.id, e.target.value || null).then(() => refresh())
                           }
                         >
                           <option value={NO_FOLDER}>No folder</option>
@@ -333,6 +396,11 @@ export const FoldersView: React.FC = () => {
                     </div>
                   );
                 })}
+                {hasMore && (
+                  <button type="button" className="load-older-btn" onClick={() => void refresh(true)}>
+                    Load older chats
+                  </button>
+                )}
               </div>
             )}
           </>
@@ -359,19 +427,19 @@ export const FoldersView: React.FC = () => {
                 >
                   Open in VS Code
                 </button>
-                <button
-                  type="button"
-                  className="primary-cta-btn"
-                  style={{ width: "auto", padding: "0 14px", height: 32 }}
-                  onClick={() => {
-                    startNewChat("coding");
-                    setComposerDraft(
-                      `Inspect changes in ${selectedWorkspace.name} (${selectedWorkspace.path}): `
-                    );
-                  }}
-                >
-                  Chat about it
-                </button>
+                {selectedWorkspace.files_changed > 0 && !selectedWorkspace.blocked && (
+                  <button
+                    type="button"
+                    className="primary-cta-btn"
+                    style={{ width: "auto", padding: "0 14px", height: 32 }}
+                    title="Starts a chat with these changes attached"
+                    onClick={() =>
+                      void chatAboutChanges(selectedWorkspace.path, selectedWorkspace.name)
+                    }
+                  >
+                    Chat about it
+                  </button>
+                )}
               </div>
             </header>
 

@@ -1,6 +1,7 @@
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::process::Command;
@@ -134,6 +135,40 @@ pub struct LinkedWorkspaceInfo {
 }
 
 /// Inspects a real local VS Code / Git folder and returns structured file diffs (`+add -del` + hunks).
+/// Of a new file only the start is read, see below.
+const NEW_FILE_LINES: usize = 120;
+
+impl WorkspaceDiffSummary {
+    /// The changes as text for a model, in the form every model knows. `None` if there are none.
+    pub fn as_text(&self) -> Option<String> {
+        let mut text = String::new();
+        for file in &self.files {
+            let what = match file.status.as_str() {
+                "A" => ", new file",
+                "D" => ", deleted",
+                _ => "",
+            };
+            let _ = writeln!(text, "--- {}{what} (+{} -{})", file.path, file.additions, file.deletions);
+            for line in &file.lines {
+                let sign = match line.kind.as_str() {
+                    "add" => "+",
+                    "del" => "-",
+                    "context" => " ",
+                    _ => "",
+                };
+                let _ = writeln!(text, "{sign}{}", line.text);
+            }
+            let changed = (file.additions + file.deletions) as usize;
+            let shown = file.lines.iter().filter(|l| matches!(l.kind.as_str(), "add" | "del")).count();
+            if shown < changed {
+                let _ = writeln!(text, "({} more changed lines of this file are not shown)", changed - shown);
+            }
+            text.push('\n');
+        }
+        (!text.is_empty()).then(|| text.trim_end().to_string())
+    }
+}
+
 pub async fn inspect_workspace_diff(
     repo_path: &Path,
     trusted: &TrustedRepos,
@@ -263,7 +298,7 @@ pub async fn inspect_workspace_diff(
                                     new_line: Some(1),
                                     text: format!("@@ -0,0 +1,{} @@ new file", additions),
                                 }];
-                                for (idx, l) in all_lines.into_iter().take(120).enumerate() {
+                                for (idx, l) in all_lines.into_iter().take(NEW_FILE_LINES).enumerate() {
                                     lines.push(DiffLine {
                                         kind: "add".to_string(),
                                         old_line: None,

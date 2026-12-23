@@ -12,6 +12,11 @@ const KINDS: [RegExp, string, string][] = [
     "A new chat's page has the download. Open LM Studio once, then retry.",
   ],
   [
+    /runs on port \d+, but/i,
+    "LM Studio uses another port than GLASSROOM expects.",
+    "Set it back in LM Studio under Developer > Server Settings, then retry. Details names the port.",
+  ],
+  [
     /unreachable|(is not|isn't) reachable|isn't running/i,
     "LM Studio isn't running.",
     "Retry starts it. If that doesn't help, open LM Studio yourself.",

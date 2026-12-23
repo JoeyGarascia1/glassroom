@@ -8,11 +8,13 @@ use serde::{Deserialize, Serialize};
 use sqlx::sqlite::{
     SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow, SqliteSynchronous,
 };
-use sqlx::{Row, SqlitePool};
+use sqlx::{Connection, Row, SqliteConnection, SqlitePool};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::sync::watch;
+use tokio::task::AbortHandle;
 
 const SCHEMA_SQL: &str = include_str!("schema.sql");
 
@@ -105,6 +107,8 @@ pub struct ModelTelemetrySummary {
 
 pub struct Database {
     pool: SqlitePool,
+    path: PathBuf,
+    check: Check,
     backups: PathBuf,
     stats_version: AtomicU64,
 }
@@ -185,12 +189,51 @@ async fn add_column(pool: &SqlitePool, table: &str, column: &str) -> Result<()> 
     Ok(())
 }
 
+/// Up to this size the whole file is checked before anything uses it, which takes about a tenth of
+/// a second. A larger one is checked while the window opens: a year of chats would take many
+/// seconds.
+const CHECKED_FIRST_BYTES: u64 = 20_000_000;
+
+/// The check of a large file, on a connection of its own so that nothing waits for it.
+struct Check {
+    /// `None` until it is known whether the file is sound; an error holds the reason
+    verdict: watch::Receiver<Option<Result<(), String>>>,
+    task: Option<AbortHandle>,
+}
+
+impl Check {
+    fn passed() -> Self {
+        Self { verdict: watch::channel(Some(Ok(()))).1, task: None }
+    }
+
+    fn start(opts: SqliteConnectOptions) -> Self {
+        let (tell, verdict) = watch::channel(None);
+        let task = tokio::spawn(async move {
+            let checked = async {
+                let mut db = SqliteConnection::connect_with(&opts).await?;
+                backup::check_health(&mut db).await?;
+                anyhow::Ok(())
+            };
+            let checked = checked.await.map_err(|err| format!("{err:#}"));
+            tell.send_replace(Some(checked));
+        });
+        Self { verdict, task: Some(task.abort_handle()) }
+    }
+}
+
 impl Database {
     pub async fn connect(path: &Path) -> Result<Self> {
+        Self::open(path, CHECKED_FIRST_BYTES).await
+    }
+
+    /// Checks the file first if it has at most `check_first` bytes, otherwise meanwhile. See
+    /// `is_sound`.
+    pub async fn open(path: &Path, check_first: u64) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let has_data = std::fs::metadata(path).is_ok_and(|m| m.len() > 0);
+        let size = std::fs::metadata(path).map_or(0, |m| m.len());
+        let has_data = size > 0;
         let backups = backup::folder(path);
         if !has_data {
             backup::refuse_missing(path)?;
@@ -204,14 +247,20 @@ impl Database {
 
         let pool = SqlitePoolOptions::new()
             .max_connections(8)
-            .connect_with(opts)
+            .connect_with(opts.clone())
             .await?;
 
+        let mut check = Check::passed();
         if has_data {
-            backup::check_health(&pool).await?;
             let version: i64 = sqlx::query_scalar("PRAGMA user_version")
                 .fetch_one(&pool)
                 .await?;
+            // An upgrade changes the whole file, so it never starts on one that wasn't checked
+            if version < SCHEMA_VERSION || size <= check_first {
+                backup::check_health(&pool).await?;
+            } else {
+                check = Check::start(opts);
+            }
             if version < SCHEMA_VERSION {
                 backup::before_upgrade(&pool, &backups, SCHEMA_VERSION)
                     .await
@@ -302,6 +351,8 @@ impl Database {
 
         Ok(Self {
             pool,
+            path: path.to_path_buf(),
+            check,
             backups,
             stats_version: AtomicU64::new(0),
         })
@@ -311,8 +362,26 @@ impl Database {
         &self.backups
     }
 
-    /// Makes `today`'s backup and returns its path, or `None` if there is one already.
+    /// Waits until the file is checked. An error says that it is damaged: the app must close.
+    pub async fn is_sound(&self) -> Result<(), backup::ChatsUnreadable> {
+        let mut verdict = self.check.verdict.clone();
+        let checked = match verdict.wait_for(Option::is_some).await {
+            Ok(known) => known.clone(),
+            // The check was given up because the app is closing
+            Err(_) => None,
+        };
+        match checked {
+            Some(Err(reason)) => {
+                Err(backup::explain_failure(&self.path, &anyhow::anyhow!(reason), true))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Makes `today`'s backup and returns its path, or `None` if there is one already. Never from
+    /// a damaged file, whose copy would push out a good one.
     pub async fn back_up(&self, today: NaiveDate) -> Result<Option<PathBuf>> {
+        self.is_sound().await?;
         backup::daily(&self.pool, &self.backups, today).await
     }
 
@@ -370,6 +439,9 @@ impl Database {
     }
 
     pub async fn shutdown(&self) {
+        if let Some(task) = &self.check.task {
+            task.abort();
+        }
         if let Err(err) = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE);")
             .execute(&self.pool)
             .await
@@ -517,6 +589,50 @@ impl Database {
         )
         .bind(CHAT_PAGE_SIZE)
         .bind(offset)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(row_to_chat).collect())
+    }
+
+    /// How many chats each folder has. `None` stands for chats without one.
+    pub async fn folder_counts(&self) -> Result<Vec<(Option<String>, u32)>> {
+        Ok(sqlx::query_as("SELECT folder_id, COUNT(*) FROM chats GROUP BY folder_id")
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
+    /// One page of the chats in a folder, newest first. Without a folder: those that are in none
+    /// of the `known` ones.
+    pub async fn list_folder_page(
+        &self,
+        folder: Option<&str>,
+        known: &[String],
+        offset: u32,
+    ) -> Result<Vec<ChatRecord>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, title, origin, sender_label, folder_id, model_id, lm_response_id, status, created_at, updated_at
+            FROM chats
+            WHERE CASE WHEN ?1 IS NOT NULL THEN folder_id = ?1
+                  ELSE folder_id IS NULL OR folder_id NOT IN (SELECT value FROM json_each(?2)) END
+            ORDER BY updated_at DESC, id LIMIT ?3 OFFSET ?4
+            "#,
+        )
+        .bind(folder)
+        .bind(serde_json::to_string(known)?)
+        .bind(CHAT_PAGE_SIZE)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(row_to_chat).collect())
+    }
+
+    /// The chats agents started in which nothing runs any more, latest first.
+    pub async fn finished_delegated_chats(&self, limit: u32) -> Result<Vec<ChatRecord>> {
+        let rows = sqlx::query(
+            "SELECT id, title, origin, sender_label, folder_id, model_id, lm_response_id, status, created_at, updated_at FROM chats WHERE origin NOT IN ('me', 'voice') AND status IN ('idle', 'completed', 'failed', 'cancelled') ORDER BY updated_at DESC, id LIMIT ?",
+        )
+        .bind(limit)
         .fetch_all(&self.pool)
         .await?;
         Ok(rows.iter().map(row_to_chat).collect())

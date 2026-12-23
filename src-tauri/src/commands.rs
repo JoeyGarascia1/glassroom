@@ -311,6 +311,11 @@ pub fn add_file(
         }
     };
     let file = files::read_chosen(&name, content)?;
+    Ok(keep_for_message(&state, file))
+}
+
+/// Keeps a file here until its message is sent, and says what the window shows of it.
+fn keep_for_message(state: &TauriAppState, file: files::AttachedFile) -> DroppedFile {
     let shown = DroppedFile {
         id: uuid::Uuid::new_v4().to_string(),
         path: file.path.clone(),
@@ -318,7 +323,24 @@ pub fn add_file(
     };
     let mut dropped = state.dropped.lock().unwrap_or_else(|e| e.into_inner());
     dropped.insert(shown.id.clone(), file);
-    Ok(shown)
+    shown
+}
+
+/// The uncommitted changes of a project as a file for the next message.
+#[tauri::command]
+pub async fn attach_changes(
+    state: State<'_, TauriAppState>,
+    repo_path: String,
+) -> Result<DroppedFile, String> {
+    let trusted = state.core.trusted_repos().await;
+    let changes = inspect_workspace_diff(std::path::Path::new(&repo_path), &trusted)
+        .await
+        .map_err(|e| e.to_string())?;
+    let name = format!("Changes in {}.diff", changes.repo_name);
+    let text = changes
+        .as_text()
+        .ok_or_else(|| format!("{} has no changes to talk about.", changes.repo_name))?;
+    Ok(keep_for_message(&state, files::read_chosen(&name, text.into_bytes())?))
 }
 
 #[tauri::command]
@@ -435,6 +457,29 @@ pub async fn list_chats(
     state
         .core
         .list_chats_page(offset.unwrap_or(0))
+        .await
+        .map_err(|e| format!("Failed to list chats: {e}"))
+}
+
+/// How many chats each folder has; `null` stands for those without one.
+#[tauri::command]
+pub async fn folder_counts(
+    state: State<'_, TauriAppState>,
+) -> Result<Vec<(Option<String>, u32)>, String> {
+    state.core.folder_counts().await.map_err(|e| format!("Failed to count chats: {e}"))
+}
+
+/// One page of a folder's chats, newest first. Without a folder: those in none of the `known`.
+#[tauri::command]
+pub async fn list_folder_chats(
+    state: State<'_, TauriAppState>,
+    folder: Option<String>,
+    known: Vec<String>,
+    offset: u32,
+) -> Result<Vec<ChatRecord>, String> {
+    state
+        .core
+        .list_folder_page(folder.as_deref(), &known, offset)
         .await
         .map_err(|e| format!("Failed to list chats: {e}"))
 }

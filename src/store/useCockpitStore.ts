@@ -84,7 +84,7 @@ const MAX_FILES = 20;
 const MAX_FILE_BYTES = 1_000_000;
 
 /** Chats per page; matches `CHAT_PAGE_SIZE` in the backend. */
-const CHAT_PAGE = 200;
+export const CHAT_PAGE = 200;
 
 /** Keeps the preferred model if it is installed, else a loaded one, else the first one.
  *  With no list (engine offline) the preference stands, and the backend validates it on send. */
@@ -496,6 +496,8 @@ interface CockpitState {
   openInVscode: (path: string) => Promise<void>;
   /** False when it was refused or failed; the reason has been shown */
   toggleModelLoaded: (modelId: string, contextLength?: number) => Promise<boolean>;
+  /** Unloads a model and loads it again with another context */
+  reloadModel: (modelId: string, contextLength: number) => Promise<void>;
   setProviderMode: (mode: ProviderMode) => Promise<void>;
   /** Pass a function when the change depends on the current settings: saves run one at a time */
   updateConfig: (
@@ -546,6 +548,8 @@ interface CockpitState {
   /** Opens the message box if a setup page hides it, and puts the cursor in it */
   focusComposer: () => void;
   attachFiles: (files: File[]) => Promise<void>;
+  /** Starts a chat with a project's uncommitted changes in the message box */
+  chatAboutChanges: (repoPath: string, name: string) => Promise<void>;
   removeComposerFile: (id: string) => void;
   /** Keeps what is in the box until the open chat has answered */
   queueMessage: () => void;
@@ -629,6 +633,9 @@ const plainTurn = (s: CockpitState, model: string): Omit<StartTurnRequest, "prom
 
 let shopSearchReqId = 0;
 let chatSearchReqId = 0;
+let searching = false;
+/** A text no chat has. Then none has a longer one with it either */
+let foundNowhere = "";
 let bootstrapStarted = false;
 let configSaves: Promise<unknown> = Promise.resolve();
 let dismissedAutoSplitKey: string | null = null;
@@ -975,6 +982,20 @@ export const useCockpitStore = create<CockpitState>((set, get) => ({
     }
   },
 
+  reloadModel: async (modelId, contextLength) => {
+    const before = get().models.find((m) => m.id === modelId);
+    if (before?.state !== "loaded") return;
+    const chosen = get().selectedModelId;
+    if (!(await get().toggleModelLoaded(modelId))) return;
+    const meanwhile = get().selectedModelId;
+    // Refused, and the reason is on screen: back to how it was
+    if (!(await get().toggleModelLoaded(modelId, contextLength))) {
+      await get().toggleModelLoaded(modelId, before.active_context_length);
+    }
+    // Loading takes a while. A model the user chose since then stays chosen
+    if ([meanwhile, modelId].includes(get().selectedModelId)) set({ selectedModelId: chosen });
+  },
+
   setProviderMode: async (mode) => {
     try {
       const state = await api.setProviderMode(mode);
@@ -1079,19 +1100,32 @@ export const useCockpitStore = create<CockpitState>((set, get) => ({
   setSearchQuery: (searchQuery) => {
     set({ searchQuery });
     const reqId = ++chatSearchReqId;
-    const query = searchQuery.trim();
-    if (!query) {
+    if (!searchQuery.trim()) {
+      foundNowhere = "";
       set({ searchResults: null });
       return;
     }
+    // One search at a time: with many chats each takes a while, and every pause in typing would
+    // start another. The one that runs goes on with the latest text
+    const search = async () => {
+      if (searching) return;
+      searching = true;
+      try {
+        for (let query = get().searchQuery.trim(); query; query = get().searchQuery.trim()) {
+          const asked = chatSearchReqId;
+          const hopeless = foundNowhere !== "" && query.includes(foundNowhere);
+          const found = hopeless ? [] : await api.searchChats(query).catch(() => null);
+          if (found && !found.length && !hopeless) foundNowhere = query;
+          if (asked !== chatSearchReqId) continue;
+          if (found) set({ searchResults: found });
+          return;
+        }
+      } finally {
+        searching = false;
+      }
+    };
     window.setTimeout(() => {
-      if (reqId !== chatSearchReqId) return;
-      api
-        .searchChats(query)
-        .then((searchResults) => {
-          if (reqId === chatSearchReqId) set({ searchResults });
-        })
-        .catch(() => {});
+      if (reqId === chatSearchReqId) void search();
     }, 180);
   },
   // The list marks failed chats itself, so opening it counts as having seen them
@@ -1293,6 +1327,23 @@ export const useCockpitStore = create<CockpitState>((set, get) => ({
     get().handleBackendEventBatch([
       { type: "files_dropped", payload: { files, problems, at: null } },
     ]);
+  },
+
+  chatAboutChanges: async (repoPath, name) => {
+    try {
+      const file = await api.attachChanges(repoPath);
+      get().startNewChat("coding");
+      // Text that waits there for a new chat stays. Changes attached before are out of date
+      const old = get().composerFiles.filter((f) => f.path === file.path);
+      old.forEach((f) => get().removeComposerFile(f.id));
+      set((s) => ({ composerFiles: [...s.composerFiles, file] }));
+      if (!get().composerDraft.trim()) {
+        get().setComposerDraft(`These are my uncommitted changes in ${name}. `);
+      }
+      get().focusComposer();
+    } catch (err) {
+      get().showToast(String(err));
+    }
   },
 
   removeComposerFile: (id) => {
