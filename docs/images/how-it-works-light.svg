@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 240" width="900" height="240" role="img" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+<title>How GLASSROOM connects agents, you, LM Studio and shared folders</title>
+<rect x="2" y="12" width="216" height="86" rx="12" fill="#f6f8fa" stroke="#d1d9e0" stroke-width="1.5"/>
+<text x="110.0" y="40.0" text-anchor="middle" font-size="15" font-weight="600" fill="#1f2328">Your agents</text>
+<text x="110.0" y="60.0" text-anchor="middle" font-size="13" fill="#59636e">Claude Code, Codex,</text>
+<text x="110.0" y="80.0" text-anchor="middle" font-size="13" fill="#59636e">Cursor, Claude Desktop</text>
+<rect x="2" y="162" width="216" height="66" rx="12" fill="#f6f8fa" stroke="#d1d9e0" stroke-width="1.5"/>
+<text x="110.0" y="190.0" text-anchor="middle" font-size="15" font-weight="600" fill="#1f2328">You</text>
+<text x="110.0" y="210.0" text-anchor="middle" font-size="13" fill="#59636e">at the window</text>
+<rect x="352" y="12" width="196" height="216" rx="12" fill="#ddf4ff" stroke="#54aeff" stroke-width="1.5"/>
+<text x="450.0" y="81.0" text-anchor="middle" font-size="17" font-weight="600" fill="#1f2328">GLASSROOM</text>
+<text x="450.0" y="103.0" text-anchor="middle" font-size="13" fill="#59636e">queues the jobs</text>
+<text x="450.0" y="125.0" text-anchor="middle" font-size="13" fill="#59636e">checks the memory</text>
+<text x="450.0" y="147.0" text-anchor="middle" font-size="13" fill="#59636e">checks the quotes</text>
+<text x="450.0" y="169.0" text-anchor="middle" font-size="13" fill="#59636e">keeps the history</text>
+<rect x="682" y="12" width="216" height="86" rx="12" fill="#f6f8fa" stroke="#d1d9e0" stroke-width="1.5"/>
+<text x="790.0" y="50.0" text-anchor="middle" font-size="15" font-weight="600" fill="#1f2328">LM Studio</text>
+<text x="790.0" y="70.0" text-anchor="middle" font-size="13" fill="#59636e">runs your local models</text>
+<rect x="682" y="162" width="216" height="66" rx="12" fill="#f6f8fa" stroke="#d1d9e0" stroke-width="1.5"/>
+<text x="790.0" y="190.0" text-anchor="middle" font-size="15" font-weight="600" fill="#1f2328">Folders you share</text>
+<text x="790.0" y="210.0" text-anchor="middle" font-size="13" fill="#59636e">logs, diffs, documents</text>
+<path d="M224 42H337" stroke="#8c959f" stroke-width="1.6" fill="none"/>
+<path d="M346 42l-10 -5v10z" fill="#8c959f"/>
+<text x="285.0" y="33" text-anchor="middle" font-size="12.5" fill="#59636e">task, file paths</text>
+<path d="M346 68H233" stroke="#8c959f" stroke-width="1.6" fill="none"/>
+<path d="M224 68l10 -5v10z" fill="#8c959f"/>
+<text x="285.0" y="87" text-anchor="middle" font-size="12.5" fill="#59636e">answer only</text>
+<path d="M233 195H337" stroke="#8c959f" stroke-width="1.6" fill="none"/>
+<path d="M346 195l-10 -5v10z" fill="#8c959f"/>
+<path d="M224 195l10 -5v10z" fill="#8c959f"/>
+<text x="285.0" y="186" text-anchor="middle" font-size="12.5" fill="#59636e">chat or voice</text>
+<path d="M563 55H667" stroke="#8c959f" stroke-width="1.6" fill="none"/>
+<path d="M676 55l-10 -5v10z" fill="#8c959f"/>
+<path d="M554 55l10 -5v10z" fill="#8c959f"/>
+<text x="615.0" y="46" text-anchor="middle" font-size="12.5" fill="#59636e">prompt, answer</text>
+<path d="M676 195H563" stroke="#8c959f" stroke-width="1.6" fill="none"/>
+<path d="M554 195l10 -5v10z" fill="#8c959f"/>
+<text x="615.0" y="186" text-anchor="middle" font-size="12.5" fill="#59636e">file text</text>
+</svg>

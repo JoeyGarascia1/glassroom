@@ -29,14 +29,10 @@ Claude Code, Codex and others hand them work over MCP, and you see everything th
 
 A frontier model reads a 40,000-token log at every step that follows. A local model can read it once, on your own Mac, and send back five lines. GLASSROOM is the place where that happens: it queues the jobs, checks that the models fit into memory, and shows you each question and answer.
 
-```mermaid
-flowchart LR
-    A["Claude Code, Codex,<br>Cursor, Claude Desktop"] -- "task and file paths" --> G
-    Y["You"] -- "chat or voice" --> G
-    G["<b>GLASSROOM</b><br>queue, memory check, history"] <--> L["LM Studio<br>your local models"]
-    F["Folders you share"] -- "file text" --> G
-    G -- "answer only" --> A
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/how-it-works-dark.svg">
+  <img src="docs/images/how-it-works-light.svg" alt="Agents send a task and file paths to GLASSROOM and get only the answer back. You chat with it directly. GLASSROOM reads files from the folders you share and passes the work to LM Studio, which runs your local models.">
+</picture>
 
 ## What it does
 
