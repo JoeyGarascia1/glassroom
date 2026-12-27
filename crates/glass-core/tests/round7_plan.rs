@@ -455,7 +455,7 @@ fn the_old_default_model_becomes_the_main_model() {
     assert_eq!(AppConfig::load_or_create_at(&path).unwrap().main_model, ModelRole::of("gamma"));
     let mut four = cfg.clone();
     four.profiles.get_mut("prod_m5max_128gb").unwrap().max_concurrent_streams = 4;
-    four.main_model.now = Some(RoleModel { model: " ".into(), reasoning: None });
+    four.main_model.now = Some(RoleModel { model: " ".into(), reasoning: None, context_length: None });
     four.sanitize();
     four.save_to(&path).unwrap();
     let again = AppConfig::load_or_create_at(&path).unwrap();

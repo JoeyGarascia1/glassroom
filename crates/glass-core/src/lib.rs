@@ -125,6 +125,10 @@ pub struct GlassCore {
     config_path: PathBuf,
     /// Signals the Tauri shell to bring the window to the front (e.g., second instance launch).
     focus_tx: tokio::sync::broadcast::Sender<()>,
+    /// Tracks window visibility/focus so background polling slows down while working in other apps.
+    window_on_screen: AtomicBool,
+    window_in_front: AtomicBool,
+    sampler_wake: Arc<tokio::sync::Notify>,
 }
 
 const TRUSTED_REPOS_KEY: &str = "trustedRepos";
@@ -212,6 +216,9 @@ impl GlassCore {
             warmed: Mutex::new(None),
             config_path: db_path.with_file_name("config.json"),
             focus_tx: tokio::sync::broadcast::channel(8).0,
+            window_on_screen: AtomicBool::new(true),
+            window_in_front: AtomicBool::new(true),
+            sampler_wake: Arc::new(tokio::sync::Notify::new()),
         });
 
         // The mute button is saved as UI state; apply it before anything can speak
@@ -232,6 +239,20 @@ impl GlassCore {
 
     pub fn subscribe_focus(&self) -> tokio::sync::broadcast::Receiver<()> {
         self.focus_tx.subscribe()
+    }
+
+    pub fn set_window_on_screen(&self, visible: bool) {
+        let prev = self.window_on_screen.swap(visible, Ordering::Relaxed);
+        if visible && !prev {
+            self.sampler_wake.notify_one();
+        }
+    }
+
+    pub fn set_window_in_front(&self, focused: bool) {
+        let prev = self.window_in_front.swap(focused, Ordering::Relaxed);
+        if focused && !prev {
+            self.sampler_wake.notify_one();
+        }
     }
 
     pub async fn active_provider(&self) -> Arc<dyn InferenceProvider> {
@@ -302,15 +323,32 @@ impl GlassCore {
             self.events.publish(AppEvent::MemoryUpdated(snap));
         }
 
-        // Start the rolling sampler strictly once.
+        // Start the adaptive rolling sampler strictly once:
+        // 5s when focused or running jobs, 15s when unfocused side-by-side & idle, 25s when hidden & idle.
         if !self.sampler_started.swap(true, Ordering::SeqCst) {
             let core_weak = Arc::downgrade(self);
+            let wake = Arc::clone(&self.sampler_wake);
             tokio::spawn(async move {
-                let mut ticker = tokio::time::interval(SAMPLE_INTERVAL);
-                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 let mut sampler = Sampler::default();
                 loop {
-                    ticker.tick().await;
+                    let Some(core) = core_weak.upgrade() else {
+                        break;
+                    };
+                    let busy = !core.get_active_runs().await.is_empty();
+                    let in_front = core.window_in_front.load(Ordering::Relaxed);
+                    let on_screen = core.window_on_screen.load(Ordering::Relaxed);
+                    let wait = if busy || in_front {
+                        SAMPLE_INTERVAL
+                    } else if on_screen {
+                        std::time::Duration::from_secs(15)
+                    } else {
+                        std::time::Duration::from_secs(25)
+                    };
+                    drop(core);
+                    tokio::select! {
+                        _ = tokio::time::sleep(wait) => {}
+                        _ = wake.notified() => {}
+                    }
                     let Some(core) = core_weak.upgrade() else {
                         break;
                     };
@@ -559,17 +597,16 @@ impl GlassCore {
     }
 
     /// The context length `model` runs with, or would get if it were loaded now.
+    /// Honors any per-role context override (`main_model` / `bulk_model`) before falling back to
+    /// the active hardware profile's default.
     pub async fn context_for(&self, model: &ModelInfo) -> u32 {
         if model.state == provider::ModelState::Loaded && model.active_context_length > 0 {
             return model.active_context_length;
         }
-        let default = self
-            .config
-            .read()
-            .await
-            .current_profile()
-            .default_context_length;
-        default.min(model.max_context_length).max(1024)
+        let cfg = self.config.read().await;
+        let wanted = roles::context_length_for(&cfg, &model.id)
+            .unwrap_or_else(|| cfg.current_profile().default_context_length);
+        wanted.min(model.max_context_length).max(1024)
     }
 
     /// Makes sure `model_id` is loaded and returns the context length it is running with.

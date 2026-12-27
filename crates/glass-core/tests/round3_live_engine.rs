@@ -322,6 +322,8 @@ async fn downloads_report_progress_and_completion() {
         quantization: "4bit".into(),
         format: "mlx".into(),
         estimated_size_gb: 1.0,
+        size_is_exact: false,
+        created_at: None,
         max_context_length: 4096,
         downloads: 0,
         likes: 0,

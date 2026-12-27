@@ -231,7 +231,9 @@ pub fn run() {
         .on_window_event(move |window, event| match event {
             WindowEvent::Moved(_) | WindowEvent::Resized(_) => window::moved(window),
             WindowEvent::Focused(in_front) => {
-                window.state::<TauriAppState>().in_front.send_replace(*in_front);
+                let state = window.state::<TauriAppState>();
+                state.in_front.send_replace(*in_front);
+                state.core.set_window_in_front(*in_front);
                 if !in_front {
                     window::save_frame(window.app_handle());
                 }

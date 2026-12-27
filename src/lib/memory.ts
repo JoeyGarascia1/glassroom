@@ -3,10 +3,15 @@ import type { AppConfig, ModelInfo } from "../types";
 const GIB = 1024 ** 3;
 const round1 = (n: number) => Math.round(n * 10) / 10;
 
-/** Context length a model gets when nobody picks one: the profile default, capped by the model. */
+/** Context length a model gets when nobody picks one: its per-role override if assigned to
+ *  main/bulk, otherwise the profile default, capped by the model's maximum. */
 export function defaultContext(model: ModelInfo, config: AppConfig | null): number {
+  const roleCtx = [config?.main_model?.now, config?.bulk_model?.now]
+    .filter((r): r is NonNullable<typeof r> => Boolean(r && r.model === model.id && r.context_length && r.context_length >= 1024))
+    .reduce<number>((max, r) => Math.max(max, r.context_length ?? 0), 0);
   const profile = config?.profiles[config.active_profile];
-  return Math.min(profile?.default_context_length ?? 8192, model.max_context_length);
+  const wanted = roleCtx > 0 ? roleCtx : (profile?.default_context_length ?? 8192);
+  return Math.min(wanted, model.max_context_length);
 }
 
 /** Weights plus the memory of every chat that can run at once. The same formula as the backend

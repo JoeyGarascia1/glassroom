@@ -13,6 +13,9 @@ pub struct RoleModel {
     /// How much agents' jobs think when they don't say so. Empty means `usual_level`
     #[serde(default)]
     pub reasoning: Option<Reasoning>,
+    /// Optional per-role context length override (tokens). When unset, uses the profile default.
+    #[serde(default)]
+    pub context_length: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,7 +28,11 @@ pub struct ModelRole {
 
 impl ModelRole {
     pub fn of(model: impl Into<String>) -> Self {
-        let now = RoleModel { model: model.into(), reasoning: None };
+        let now = RoleModel {
+            model: model.into(),
+            reasoning: None,
+            context_length: None,
+        };
         Self { now: Some(now), before: None }
     }
 
@@ -60,6 +67,17 @@ fn find<'a>(models: &'a [ModelInfo], id: &str) -> Option<&'a ModelInfo> {
 
 fn is_loaded(m: &&ModelInfo) -> bool {
     m.state == ModelState::Loaded
+}
+
+/// Returns the configured per-role context length override for `model_id`, if any.
+pub fn context_length_for(cfg: &AppConfig, model_id: &str) -> Option<u32> {
+    [cfg.main_model.now.as_ref(), cfg.bulk_model.now.as_ref()]
+        .into_iter()
+        .flatten()
+        .filter(|r| r.model == model_id)
+        .filter_map(|r| r.context_length)
+        .filter(|&c| c >= 1024)
+        .max()
 }
 
 /// What is installed, so the calling agent can correct itself in one step.

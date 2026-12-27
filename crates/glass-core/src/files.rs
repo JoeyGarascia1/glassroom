@@ -347,7 +347,19 @@ pub fn read_shared(
     room: u32,
 ) -> Result<Vec<AttachedFile>> {
     if wanted.len() > MAX_FILES {
-        bail!("Pass at most {MAX_FILES} files; this call has {}.", wanted.len());
+        let groups: Vec<String> = wanted
+            .chunks(MAX_FILES)
+            .enumerate()
+            .map(|(idx, chunk)| {
+                let names: Vec<&str> = chunk.iter().map(|f| f.path.as_str()).collect();
+                format!("Group {} ({} files): {}", idx + 1, chunk.len(), names.join(", "))
+            })
+            .collect();
+        bail!(
+            "Pass at most {MAX_FILES} files per job; this call has {}. Suggested groups: {}.",
+            wanted.len(),
+            groups.join("; ")
+        );
     }
     // Checked again on every call. A folder that was replaced by a link since the user added it
     // now leads somewhere they never agreed to, so it no longer counts.

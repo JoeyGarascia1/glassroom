@@ -14,6 +14,10 @@ pub struct ShopModelItem {
     pub quantization: String,
     pub format: String,
     pub estimated_size_gb: f64,
+    #[serde(default)]
+    pub size_is_exact: bool,
+    #[serde(default)]
+    pub created_at: Option<String>,
     pub max_context_length: u32,
     pub downloads: u64,
     pub likes: u64,
@@ -33,6 +37,9 @@ pub async fn search_model_shop(source: &str, query: Option<&str>) -> Result<Vec<
         ("sort", "downloads".to_string()),
         ("direction", "-1".to_string()),
         ("limit", "24".to_string()),
+        ("expand[]", "usedStorage".to_string()),
+        ("expand[]", "createdAt".to_string()),
+        ("expand[]", "lastModified".to_string()),
     ];
 
     match source {
@@ -95,7 +102,22 @@ fn parse_hf_model(v: &Value, source: &str) -> Option<ShopModelItem> {
         "mlx".to_string()
     };
     let quantization = infer_quantization(&lower);
-    let estimated_size_gb = estimate_size_gb(&lower, &quantization);
+    let exact_bytes = v
+        .get("usedStorage")
+        .and_then(Value::as_u64)
+        .filter(|&b| b >= 100_000_000);
+    let (estimated_size_gb, size_is_exact) = match exact_bytes {
+        Some(bytes) => {
+            let gb = (bytes as f64) / (1024.0 * 1024.0 * 1024.0);
+            (((gb * 10.0).round() / 10.0).max(0.1), true)
+        }
+        None => (estimate_size_gb(&lower, &quantization), false),
+    };
+    let created_at = v
+        .get("createdAt")
+        .or_else(|| v.get("lastModified"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
     let family = infer_family(&lower);
     let display_name = clean_title(&repo_name);
     let max_context_length = if lower.contains("qwen") || lower.contains("llama-3") || lower.contains("mistral") {
@@ -127,6 +149,8 @@ fn parse_hf_model(v: &Value, source: &str) -> Option<ShopModelItem> {
         quantization,
         format,
         estimated_size_gb,
+        size_is_exact,
+        created_at,
         max_context_length,
         downloads,
         likes,
@@ -255,6 +279,8 @@ fn curated_fallback_catalog(source: &str, query: Option<&str>) -> Vec<ShopModelI
             quantization: "MLX 4-bit".to_string(),
             format: "mlx".to_string(),
             estimated_size_gb: 2.5,
+            size_is_exact: false,
+            created_at: None,
             max_context_length: 32768,
             downloads: 418_200,
             likes: 1290,
@@ -270,6 +296,8 @@ fn curated_fallback_catalog(source: &str, query: Option<&str>) -> Vec<ShopModelI
             quantization: "MLX 4-bit".to_string(),
             format: "mlx".to_string(),
             estimated_size_gb: 2.4,
+            size_is_exact: false,
+            created_at: None,
             max_context_length: 32768,
             downloads: 382_400,
             likes: 980,
@@ -285,6 +313,8 @@ fn curated_fallback_catalog(source: &str, query: Option<&str>) -> Vec<ShopModelI
             quantization: "MLX 4-bit".to_string(),
             format: "mlx".to_string(),
             estimated_size_gb: 4.4,
+            size_is_exact: false,
+            created_at: None,
             max_context_length: 65536,
             downloads: 612_000,
             likes: 1840,
@@ -300,6 +330,8 @@ fn curated_fallback_catalog(source: &str, query: Option<&str>) -> Vec<ShopModelI
             quantization: "MLX 4-bit".to_string(),
             format: "mlx".to_string(),
             estimated_size_gb: 18.6,
+            size_is_exact: false,
+            created_at: None,
             max_context_length: 65536,
             downloads: 524_900,
             likes: 2410,
@@ -315,6 +347,8 @@ fn curated_fallback_catalog(source: &str, query: Option<&str>) -> Vec<ShopModelI
             quantization: "MLX 4-bit".to_string(),
             format: "mlx".to_string(),
             estimated_size_gb: 39.8,
+            size_is_exact: false,
+            created_at: None,
             max_context_length: 131072,
             downloads: 490_100,
             likes: 2150,
@@ -330,6 +364,8 @@ fn curated_fallback_catalog(source: &str, query: Option<&str>) -> Vec<ShopModelI
             quantization: "MLX 4-bit".to_string(),
             format: "mlx".to_string(),
             estimated_size_gb: 71.4,
+            size_is_exact: false,
+            created_at: None,
             max_context_length: 131072,
             downloads: 215_300,
             likes: 1120,

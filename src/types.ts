@@ -33,6 +33,8 @@ export interface RoleModel {
   model: string;
   /** How much agents' jobs think when they don't say so; null is the model's own default */
   reasoning: Reasoning | null;
+  /** Optional per-role context length override in tokens; null/undefined uses profile default */
+  context_length?: number | null;
 }
 
 /** What agents' jobs run on, and what they ran on before the last change */
@@ -174,6 +176,8 @@ export interface ShopModelItem {
   quantization: string;
   format: string;
   estimated_size_gb: number;
+  size_is_exact?: boolean;
+  created_at?: string | null;
   max_context_length: number;
   downloads: number;
   likes: number;

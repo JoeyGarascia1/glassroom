@@ -211,6 +211,8 @@ pub struct JobStatusSnapshot {
     pub queue_position: Option<usize>,
     /// Set while the job waits and the Mac is short of memory
     pub short_of_memory: Option<MemoryState>,
+    /// Live prompt-reading percentage (0..=100) while LM Studio prefills a long prompt
+    pub reading_pct: Option<u8>,
     pub created_at: Option<String>,
     pub user_followup: Option<UserFollowup>,
 }
@@ -268,6 +270,7 @@ struct JobRecord {
     not_saved: bool,
     cancelled_by: Option<CancelledBy>,
     ticket: Option<u64>,
+    reading_pct: Option<u8>,
     created_at: String,
 }
 
@@ -301,6 +304,7 @@ impl JobRecord {
             short_of_memory: queue_position
                 .map(|_| admission.memory())
                 .filter(|m| *m != MemoryState::Enough),
+            reading_pct: self.reading_pct,
             created_at: Some(self.created_at.clone()),
             user_followup: None,
         }
@@ -780,6 +784,7 @@ impl StreamRunner {
                     not_saved: false,
                     cancelled_by: None,
                     ticket,
+                    reading_pct: None,
                     created_at: chrono::Utc::now().to_rfc3339(),
                 },
             );
@@ -990,11 +995,18 @@ impl StreamRunner {
                                             StreamBlock::LoadProgress { .. } => {
                                                 update_phase(&db, &events, &active_runs, &jobs, &job_id_bg, &chat_id, "loading", None).await;
                                             }
-                                            StreamBlock::PromptEval { .. } => {
+                                            StreamBlock::PromptEval { pct, .. } => {
+                                                let p = pct.clamp(0.0, 100.0).round() as u8;
+                                                if let Some(job) = jobs.write().await.get_mut(&job_id_bg) {
+                                                    job.reading_pct = Some(p);
+                                                }
                                                 update_phase(&db, &events, &active_runs, &jobs, &job_id_bg, &chat_id, "thinking", None).await;
                                             }
                                             StreamBlock::ThoughtDelta(delta) => {
                                                 if thought_block.is_none() {
+                                                    if let Some(job) = jobs.write().await.get_mut(&job_id_bg) {
+                                                        job.reading_pct = None;
+                                                    }
                                                     thought_started = Some(Instant::now());
                                                     thought_block = Some(MessageBlockRecord {
                                                         id: Uuid::new_v4().to_string(),
@@ -1292,6 +1304,30 @@ impl StreamRunner {
                     "The answer in “{}” could not be saved: {why}. Copy it before you close GLASSROOM.",
                     chat_bg.title
                 )));
+            }
+
+            // Log per-job engine memory footprint (zero prompt/answer content, per ADR-031) so
+            // Day-1 logs on 128 GB Macs show exact multi-job scaling headroom.
+            if !provider.is_mock() {
+                let active_count = active_runs.read().await.len();
+                let engine_gb = tokio::task::spawn_blocking(crate::telemetry::engine_memory_gb)
+                    .await
+                    .unwrap_or(0.0);
+                let (pt, ot) = final_stats
+                    .as_ref()
+                    .map(|s| (s.prompt_tokens, s.output_tokens))
+                    .unwrap_or((0, 0));
+                tracing::info!(
+                    "Job memory: job_id={} model={} status={} concurrent_runs={} prompt_tokens={} output_tokens={} engine_gb={:.2} elapsed_ms={}",
+                    job_id_bg,
+                    model_id,
+                    final_status,
+                    active_count,
+                    pt,
+                    ot,
+                    engine_gb,
+                    elapsed_ms
+                );
             }
 
             // Free the chat and the slot before anyone can learn that the job ended, so an
@@ -1653,6 +1689,7 @@ fn stored_job(detail: &ChatDetail, at: usize) -> JobStatusSnapshot {
         cancelled_by: about["cancelled_by"].as_str().map(ToString::to_string),
         queue_position: None,
         short_of_memory: None,
+        reading_pct: None,
         created_at: Some(prompt.created_at.clone()),
         user_followup: None,
     }

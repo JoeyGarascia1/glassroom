@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { onActivate } from "../../lib/keys";
 import { defaultContext, neededGb } from "../../lib/memory";
@@ -70,19 +70,29 @@ export const ModelsView: React.FC = () => {
     return () => window.clearTimeout(timer);
   }, [subTab, shopSource, shopQuery, fetchModelShop]);
 
-  // Instant multi-word client-side narrowing while the debounced live HF query is in flight
+  const [shopSort, setShopSort] = useState<"popular" | "newest">("popular");
+
+  // Instant multi-word client-side narrowing + Popular/Newest sort while live HF query is in flight
   const visibleShopModels = useMemo(() => {
     const tokens = shopQuery
       .trim()
       .toLowerCase()
       .split(/\s+/)
       .filter(Boolean);
-    if (tokens.length === 0) return shopModels;
-    return shopModels.filter((m) => {
-      const hay = `${m.display_name} ${m.id} ${m.summary} ${m.quantization}`.toLowerCase();
-      return tokens.every((tok) => hay.includes(tok));
-    });
-  }, [shopModels, shopQuery]);
+    const filtered =
+      tokens.length === 0
+        ? shopModels
+        : shopModels.filter((m) => {
+            const hay = `${m.display_name} ${m.id} ${m.summary} ${m.quantization}`.toLowerCase();
+            return tokens.every((tok) => hay.includes(tok));
+          });
+    if (shopSort === "newest") {
+      return [...filtered].sort((a, b) =>
+        (b.created_at ?? "").localeCompare(a.created_at ?? "")
+      );
+    }
+    return filtered;
+  }, [shopModels, shopQuery, shopSort]);
 
   const pins = pinnedModels({ models, pinnedModelIds, config });
   const freeForModels = memory?.free_for_models_gb ?? 0;
@@ -278,6 +288,14 @@ export const ModelsView: React.FC = () => {
                   </button>
                 )}
                 <button
+                  type="button"
+                  className={`pane-action-btn ${shopSort === "newest" ? "active" : ""}`}
+                  title="Toggle sort between most downloaded and newest"
+                  onClick={() => setShopSort(shopSort === "popular" ? "newest" : "popular")}
+                >
+                  {shopSort === "newest" ? "Newest" : "Popular"}
+                </button>
+                <button
                   type="submit"
                   className="pane-action-btn"
                   title="Refresh live Hugging Face results"
@@ -318,12 +336,16 @@ export const ModelsView: React.FC = () => {
                         </span>
                         <span
                           className={`fit-badge ${fitsFree ? "fits" : fitsTotal ? "warn" : "blocked"}`}
+                          title={item.size_is_exact ? "Exact size from Hugging Face storage" : "Estimated from model name"}
                         >
-                          {fitsFree
-                            ? `Fits · ${item.estimated_size_gb.toFixed(1)} GB`
-                            : fitsTotal
-                              ? `Unload to fit · ${item.estimated_size_gb.toFixed(1)} GB`
-                              : `Too large · ${item.estimated_size_gb.toFixed(1)} GB`}
+                          {(() => {
+                            const sz = `${item.size_is_exact === false ? "~" : ""}${item.estimated_size_gb.toFixed(1)} GB`;
+                            return fitsFree
+                              ? `Fits · ${sz}`
+                              : fitsTotal
+                                ? `Unload to fit · ${sz}`
+                                : `Too large · ${sz}`;
+                          })()}
                         </span>
                       </div>
 

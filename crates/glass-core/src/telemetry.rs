@@ -322,7 +322,7 @@ fn unfilled_gb(may_fill_gb: f64, engine_gb: f64, known_gb: f64) -> f64 {
 /// What LM Studio holds in all (covers LM Studio.app, default/moved `~/.lmstudio`, `~/.cache/lm-studio`, and standalone `llmster`).
 /// Caches matched PIDs for 30s to avoid scanning all ~800 macOS PIDs every 5 seconds.
 #[cfg(target_os = "macos")]
-fn engine_memory_gb() -> f64 {
+pub fn engine_memory_gb() -> f64 {
     static PID_CACHE: OnceLock<Mutex<(Instant, Vec<libc::pid_t>)>> = OnceLock::new();
     let cache = PID_CACHE.get_or_init(|| {
         Mutex::new((Instant::now() - Duration::from_secs(60), Vec::new()))
@@ -404,7 +404,7 @@ fn engine_memory_gb() -> f64 {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn engine_memory_gb() -> f64 {
+pub fn engine_memory_gb() -> f64 {
     0.0
 }
 

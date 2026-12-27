@@ -270,6 +270,7 @@ fn job_blocks(job: &JobStatusSnapshot, offset: usize) -> Vec<ContentBlock> {
         "model": job.model_id,
         "status": status,
         "phase": (status == "running").then_some(&job.phase),
+        "reading_pct": (status == "running").then_some(job.reading_pct).flatten(),
         "queue_position": job.queue_position,
         "elapsed_ms": job.elapsed_ms,
         "prompt_tokens": job.stats.as_ref().map(|s| s.prompt_tokens),
@@ -318,7 +319,10 @@ fn progress_line(job: &JobStatusSnapshot) -> String {
             None => "Waiting in line".to_string(),
         },
         "loading" => format!("Loading {}", job.model_id),
-        "thinking" => format!("{} is reading and thinking", job.model_id),
+        "thinking" => match job.reading_pct {
+            Some(pct) if pct > 0 && pct < 100 => format!("{} is reading ({pct}%)", job.model_id),
+            _ => format!("{} is reading and thinking", job.model_id),
+        },
         "streaming" => format!("{} is writing", job.model_id),
         other => other.to_string(),
     };
@@ -359,9 +363,39 @@ fn check_size(text: &str, files: &[AttachedFile], context_tokens: u32) -> Result
             None => format!("{}: {}.", f.label(), f.tokens),
         })
         .collect();
+    // Greedily pack files that fit individually into ready-made groups for multi-job delegation.
+    let mut groups: Vec<Vec<String>> = Vec::new();
+    let mut cur_group: Vec<String> = Vec::new();
+    let mut cur_tokens: u32 = 0;
+    for f in files {
+        let cost = f.tokens + f.wrapping();
+        if cost > room {
+            continue;
+        }
+        if !cur_group.is_empty() && cur_tokens + cost > room {
+            groups.push(std::mem::take(&mut cur_group));
+            cur_tokens = 0;
+        }
+        cur_group.push(f.label());
+        cur_tokens += cost;
+    }
+    if !cur_group.is_empty() {
+        groups.push(cur_group);
+    }
+    let groups_hint = if groups.len() > 1 {
+        let formatted: Vec<String> = groups
+            .iter()
+            .enumerate()
+            .map(|(i, g)| format!("Group {} ({} files): {}", i + 1, g.len(), g.join(", ")))
+            .collect();
+        format!(" Suggested groups: {}.", formatted.join("; "))
+    } else {
+        String::new()
+    };
     anyhow::bail!(
-        "Not sent: this is about {total} tokens. The model's context of {context_tokens} has room for {limit} and the answer. Task and context: {own}. {} Pass line ranges with start_line and end_line, spread the files over several jobs, or use a model with a longer context.",
-        list.join(" ")
+        "Not sent: this is about {total} tokens. The model's context of {context_tokens} has room for {limit} and the answer. Task and context: {own}. {}{} Pass line ranges with start_line and end_line, spread the files over several jobs, or use a model with a longer context.",
+        list.join(" "),
+        groups_hint
     )
 }
 

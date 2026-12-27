@@ -11,13 +11,14 @@ const LEVELS: Reasoning[] = ["off", "low", "high"];
 
 /** The user's own jobs, to see what a new model makes of them. */
 export const TestSetView: React.FC = () => {
-  const { models, version, showToast, selectedModelId, isMock } = useCockpitStore(
+  const { models, version, showToast, selectedModelId, isMock, config } = useCockpitStore(
     useShallow((s) => ({
       models: s.models,
       version: s.testSetVersion,
       showToast: s.showToast,
       selectedModelId: s.selectedModelId,
       isMock: s.config?.provider_mode === "mock",
+      config: s.config,
     }))
   );
   const [tests, setTests] = useState<TestSet | null>(null);
@@ -104,6 +105,55 @@ export const TestSetView: React.FC = () => {
   const nameOf = (id: string | null) =>
     models.find((m) => m.id === id)?.display_name ?? id ?? "Unknown model";
 
+  // Head-to-head verdict comparing the selected candidate model against the active baseline model
+  // (main_model if different, otherwise bulk_model or the other model with the most judged runs).
+  const verdict = (() => {
+    if (!model) return null;
+    const baselineCandidates = [
+      config?.main_model.now?.model,
+      config?.bulk_model.now?.model,
+    ].filter((id): id is string => Boolean(id && id !== model.id));
+    let baselineId = baselineCandidates[0] ?? null;
+    if (!baselineId) {
+      const counts = new Map<string, number>();
+      for (const c of comparing) {
+        for (const r of c.runs) {
+          if (r.model_id && r.model_id !== model.id && r.mark) {
+            counts.set(r.model_id, (counts.get(r.model_id) ?? 0) + 1);
+          }
+        }
+      }
+      baselineId = [...counts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? null;
+    }
+    if (!baselineId) return null;
+
+    let shared = 0;
+    let candRight = 0;
+    let baseRight = 0;
+    let candWins = 0;
+    let baseWins = 0;
+    for (const c of comparing) {
+      const cand = c.runs.find((r) => r.model_id === model.id && r.mark);
+      const base = c.runs.find((r) => r.model_id === baselineId && r.mark);
+      if (!cand || !base) continue;
+      shared += 1;
+      if (cand.mark === "right") candRight += 1;
+      if (base.mark === "right") baseRight += 1;
+      if (cand.mark === "right" && base.mark !== "right") candWins += 1;
+      if (base.mark === "right" && cand.mark !== "right") baseWins += 1;
+    }
+    if (shared < 2) return null;
+    const candName = nameOf(model.id);
+    const baseName = nameOf(baselineId);
+    if (candRight > baseRight && candWins >= baseWins) {
+      return `${candName} is better: ${candRight} of ${shared} right vs ${baseRight} for ${baseName}${candRight - baseRight >= 2 || shared >= 5 ? " — switch" : ""}`;
+    }
+    if (baseRight > candRight && baseWins >= candWins) {
+      return `Keep ${baseName}: ${baseRight} of ${shared} right vs ${candRight} for ${candName}`;
+    }
+    return `Tied on ${shared} judged tests (${candRight}–${baseRight} right) between ${candName} and ${baseName}`;
+  })();
+
   return (
     <div className="test-set">
       <div className="stage-glass-card">
@@ -163,6 +213,11 @@ export const TestSetView: React.FC = () => {
           </button>
         </div>
         <span className="setting-hint" role="status">
+          {verdict && (
+            <strong style={{ display: "block", marginBottom: 4, color: "var(--ink-primary)" }}>
+              Verdict: {verdict}
+            </strong>
+          )}
           {!running && cantThink
             ? `${model.display_name} doesn't offer this amount of thinking. Choose one that both models have.`
             : !running

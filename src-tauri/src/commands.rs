@@ -254,6 +254,7 @@ pub fn shortcut_errors(state: State<'_, TauriAppState>) -> ShortcutErrors {
 #[tauri::command]
 pub fn set_on_screen(state: State<'_, TauriAppState>, visible: bool) {
     state.on_screen.send_replace(visible);
+    state.core.set_window_on_screen(visible);
 }
 
 #[tauri::command]

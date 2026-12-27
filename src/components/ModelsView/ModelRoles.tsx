@@ -4,6 +4,12 @@ import { reasoningChoices } from "../../lib/reasoning";
 import { useCockpitStore } from "../../store/useCockpitStore";
 import type { ModelInfo, ModelRole, Reasoning, RoleModel } from "../../types";
 
+const CONTEXT_STEPS = [8192, 16384, 32768, 65536, 131072, 196608, 262144] as const;
+
+function formatCtx(tokens: number): string {
+  return `${Math.round(tokens / 1024)}K`;
+}
+
 const ROLES = [
   {
     key: "main_model",
@@ -75,7 +81,11 @@ export const ModelRoles: React.FC = () => {
                 aria-label={label}
                 value={now?.model ?? ""}
                 onChange={(e) =>
-                  use(e.target.value ? { model: e.target.value, reasoning: null } : null)
+                  use(
+                    e.target.value
+                      ? { model: e.target.value, reasoning: null, context_length: null }
+                      : null
+                  )
                 }
               >
                 <option value="">{none}</option>
@@ -109,6 +119,40 @@ export const ModelRoles: React.FC = () => {
               )}
               {now && levels.length > 0 && !now.reasoning && (
                 <span className="setting-hint">{automaticHint(key, model)}</span>
+              )}
+              {now && model && levels.length === 0 && (
+                <span className="setting-hint">
+                  Thinking setting isn&apos;t reported for this model — check its LM Studio template if it thinks aloud.
+                </span>
+              )}
+              {now && model && (
+                <select
+                  className="setting-input"
+                  aria-label={`Context size for ${label.toLowerCase()}`}
+                  value={now.context_length ?? ""}
+                  onChange={(e) => {
+                    const context_length = e.target.value ? Number(e.target.value) : null;
+                    use((current) =>
+                      current?.model === now.model ? { ...current, context_length } : current
+                    );
+                  }}
+                >
+                  <option value="">
+                    Context: profile default (
+                    {formatCtx(
+                      Math.min(
+                        config.profiles[config.active_profile]?.default_context_length ?? 8192,
+                        model.max_context_length
+                      )
+                    )}
+                    )
+                  </option>
+                  {CONTEXT_STEPS.filter((n) => n <= model.max_context_length).map((n) => (
+                    <option key={n} value={n}>
+                      Context: {formatCtx(n)} tokens
+                    </option>
+                  ))}
+                </select>
               )}
               {before && previous && (
                 <div className="setting-actions">
