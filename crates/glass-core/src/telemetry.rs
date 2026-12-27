@@ -524,47 +524,14 @@ fn sample_memory_inner(
 
     let profile = config.current_profile();
 
-    // Aggregate loaded KV cache across models without double-counting the global stream cap:
-    // if two MLX models are loaded on a 3-stream profile, at most 3 streams run concurrently in total.
-    let aggregate_loaded_kv = |subset: &[&ModelInfo]| -> f64 {
-        let mut mlx: Vec<&ModelInfo> = Vec::new();
-        let mut gguf_kv = 0.0;
-        for m in subset {
-            if m.format.eq_ignore_ascii_case("gguf") {
-                gguf_kv += m.loaded_kv_gb();
-            } else {
-                mlx.push(*m);
-            }
-        }
-        if mlx.len() <= 1 {
-            return gguf_kv + mlx.iter().map(|m| m.loaded_kv_gb()).sum::<f64>();
-        }
-        // Worst-case assignment of `profile.max_concurrent_streams` slots across loaded MLX models:
-        // sort by per-slot KV descending so the largest-context model gets slots first.
-        mlx.sort_by(|a, b| {
-            let per_a = a.kv_bytes_per_token as f64 * a.active_context_length.max(1024) as f64;
-            let per_b = b.kv_bytes_per_token as f64 * b.active_context_length.max(1024) as f64;
-            per_b.partial_cmp(&per_a).unwrap_or(std::cmp::Ordering::Equal)
-        });
-        let mut remaining_slots = profile.max_concurrent_streams.max(1) as u32;
-        let mut total = gguf_kv;
-        for m in mlx {
-            let slots = m.parallel_jobs.max(1).min(remaining_slots.max(1));
-            remaining_slots = remaining_slots.saturating_sub(slots);
-            let mut copy = (*m).clone();
-            copy.parallel_jobs = slots;
-            total += copy.loaded_kv_gb();
-        }
-        total
-    };
-
-    let loaded_kv_gb = aggregate_loaded_kv(&loaded_models);
-    let mlx_models: Vec<&ModelInfo> = loaded_models
+    // Context the loaded models may still fill. MLX grows its KV cache while generating, so only
+    // the part in use is in the host's "used" figure; llama.cpp (GGUF) allocates it at load.
+    let loaded_kv_gb: f64 = loaded_models.iter().map(|m| m.loaded_kv_gb()).sum();
+    let mlx_kv_gb: f64 = loaded_models
         .iter()
-        .copied()
         .filter(|m| !m.format.eq_ignore_ascii_case("gguf"))
-        .collect();
-    let mlx_kv_gb = aggregate_loaded_kv(&mlx_models);
+        .map(|m| m.loaded_kv_gb())
+        .sum();
     let pending_kv_gb = if mlx_kv_gb > 0.0 && config.provider_mode == ProviderMode::Live {
         // A model on its way in or out counts in full: its weights must not look like a chat
         let present = models.iter().filter(|m| m.state != ModelState::Unloaded);

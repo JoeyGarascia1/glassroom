@@ -2311,6 +2311,19 @@ const turnedOff = new Set<string>();
 /** The message box and model that loading ahead was last asked for */
 let warmedFor: string | null = null;
 
+/** Marks a model as explicitly unloaded (e.g. from the macOS menu bar) so typing never
+ *  auto-reloads it, and switches `selectedModelId` to any remaining loaded model. */
+export function markModelTurnedOff(modelId: string) {
+  turnedOff.add(modelId);
+  useCockpitStore.setState((s) => {
+    const left = s.models.find((m) => m.state === "loaded" && m.id !== modelId);
+    if (left && s.selectedModelId === modelId) {
+      return { selectedModelId: left.id };
+    }
+    return {};
+  });
+}
+
 /** Asks for the chosen model while the user still types, so the answer starts sooner. Once per
  *  message: whoever unloads the model while writing doesn't want it back before sending. */
 function warmUp() {

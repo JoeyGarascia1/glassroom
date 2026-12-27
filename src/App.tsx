@@ -9,7 +9,13 @@ import { Notices } from "./components/Notices";
 import { Sidebar } from "./components/Sidebar/Sidebar";
 import { Stage } from "./components/Stage/Stage";
 import { api } from "./api";
-import { composerTarget, isBusyStatus, isSplitView, useCockpitStore } from "./store/useCockpitStore";
+import {
+  composerTarget,
+  isBusyStatus,
+  isSplitView,
+  markModelTurnedOff,
+  useCockpitStore,
+} from "./store/useCockpitStore";
 
 export const App: React.FC = () => {
   const bootstrap = useCockpitStore((s) => s.bootstrap);
@@ -116,6 +122,7 @@ export const App: React.FC = () => {
       if (!store().activeDiffReview) store().focusComposer();
     };
     const onOpenChat = (e: Event) => void store().openChat((e as CustomEvent<string>).detail);
+    const onModelUnloaded = (e: Event) => markModelTurnedOff((e as CustomEvent<string>).detail);
     onVisible();
     onFocus();
     away(!document.hasFocus());
@@ -124,12 +131,14 @@ export const App: React.FC = () => {
     window.addEventListener("blur", onBlur);
     window.addEventListener("glassroom:summon", onSummon);
     window.addEventListener("glassroom:open-chat", onOpenChat);
+    window.addEventListener("glassroom:model-unloaded", onModelUnloaded);
     return () => {
       document.removeEventListener("visibilitychange", onVisible);
       window.removeEventListener("focus", onFocus);
       window.removeEventListener("blur", onBlur);
       window.removeEventListener("glassroom:summon", onSummon);
       window.removeEventListener("glassroom:open-chat", onOpenChat);
+      window.removeEventListener("glassroom:model-unloaded", onModelUnloaded);
     };
   }, []);
 

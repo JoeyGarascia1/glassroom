@@ -713,14 +713,15 @@ impl InferenceProvider for LmStudioProvider {
         let mut effort = req.reasoning.and_then(|wanted| support.effort(wanted));
         let v1_reasoning = req.reasoning.and_then(|wanted| support.v1_option(wanted));
         let raw_instructions = req.instructions.clone();
-        let prev_resp_id = req.previous_response_id.clone();
         let latest_user_input = req
             .messages
             .last()
             .filter(|m| m.role == "user")
             .map(|m| m.content.clone());
-        let can_try_v1_chat = latest_user_input.is_some()
-            && (req.messages.len() == 1 || prev_resp_id.is_some());
+        // Use `/api/v1/chat` strictly for single-turn requests (Turn 1 & delegated MCP tasks) with
+        // `store: false`: gives real `prompt_processing.progress` while keeping GLASSROOM's
+        // trimmed/edited `messages` history as the single source of truth on multi-turn chats.
+        let can_try_v1_chat = latest_user_input.is_some() && req.messages.len() == 1;
 
         let mut messages = req.messages;
         if let (Some(text), Some(first)) = (&req.instructions, messages.first_mut()) {
@@ -748,9 +749,9 @@ impl InferenceProvider for LmStudioProvider {
             // Set once LM Studio has said its last word, so nothing is broken off any more
             let over = AtomicBool::new(false);
             let work = async {
-            // Prefer LM Studio's native `/api/v1/chat` SSE for Turn 1 and `previous_response_id` chains:
-            // gives real `prompt_processing.progress`, native `reasoning.delta`, and KV-cache reuse.
-            // Transparently falls back to `/v1/chat/completions` on 404/405 or expired `previous_response_id`.
+            // Prefer LM Studio's native `/api/v1/chat` SSE for single-turn requests (Turn 1 &
+            // delegated MCP tasks): gives real `prompt_processing.progress` and native `reasoning.delta`.
+            // Transparently falls back to `/v1/chat/completions` on 404/405.
             if can_try_v1_chat {
                 if let Some(input_text) = latest_user_input.as_deref() {
                     let v1_url = format!("{base_url}/api/v1/chat");
@@ -758,11 +759,10 @@ impl InferenceProvider for LmStudioProvider {
                         "model": req.model_id,
                         "input": input_text,
                         "stream": true,
+                        "store": false,
                         "repeat_penalty": 1.0,
                     });
-                    if let Some(prev_id) = prev_resp_id.as_deref() {
-                        v1_payload["previous_response_id"] = json!(prev_id);
-                    } else if let Some(sys) = raw_instructions.as_deref() {
+                    if let Some(sys) = raw_instructions.as_deref() {
                         v1_payload["system_prompt"] = json!(sys);
                     }
                     if let Some(opt) = v1_reasoning {
@@ -1000,18 +1000,21 @@ impl InferenceProvider for LmStudioProvider {
                                 }
                             }
 
-                            if delta_chunks == 0 && !saw_end {
-                                let _ = tx
-                                    .send(StreamBlock::Error(
-                                        "LM Studio closed the stream unexpectedly before completion"
-                                            .to_string(),
-                                    ))
-                                    .await;
+                            let ran_out = end_stats.as_ref().is_some_and(|s| s.truncated);
+                            let problem = if !saw_end {
+                                Some("LM Studio closed the stream unexpectedly before completion")
+                            } else if delta_chunks == 0 && ran_out {
+                                Some("The prompt filled the model's whole context, leaving no room for an answer")
+                            } else if delta_chunks == 0 {
+                                Some("LM Studio returned an empty reply")
+                            } else {
+                                None
+                            };
+                            if let Some(msg) = problem {
+                                let _ = tx.send(StreamBlock::Error(msg.to_string())).await;
                                 return;
                             }
-                            if think_parser.unconfirmed()
-                                && !end_stats.as_ref().is_some_and(|s| s.truncated)
-                            {
+                            if think_parser.unconfirmed() && !ran_out {
                                 let _ = tx.send(StreamBlock::ReasoningWasAnswer).await;
                             }
                             let stats = end_stats.unwrap_or_else(|| {
@@ -1033,7 +1036,6 @@ impl InferenceProvider for LmStudioProvider {
                             return;
                         } else if resp.status() == reqwest::StatusCode::NOT_FOUND
                             || resp.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED
-                            || (prev_resp_id.is_some() && resp.status().is_client_error())
                         {
                             tracing::debug!(
                                 "LM Studio /api/v1/chat returned {} — falling back to /v1/chat/completions",

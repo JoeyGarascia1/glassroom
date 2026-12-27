@@ -161,12 +161,6 @@ impl LifecycleManager {
                 EngineHealth::Offline,
                 format!("LM Studio runs on port {other}, but GLASSROOM looks on {port}. In LM Studio, set it back to {port} under Developer > Server Settings."),
             );
-        } else if self.managed_server_started.load(Ordering::SeqCst) {
-            // Server claims running on our port, yet HTTP ping was silent — bounce our managed server.
-            tracing::warn!("Managed LM Studio server on port {port} appears wedged; restarting");
-            let _ = lms_run(&lms, &["server", "stop"]).await;
-            let port_str = port.to_string();
-            let _ = lms_run(&lms, &["server", "start", "--port", &port_str]).await;
         }
 
         let give_up = Instant::now() + self.start_wait;

@@ -4336,21 +4336,6 @@ button:focus-visible,
   -webkit-backdrop-filter: none;
 }
 
-/* Skip off-screen layout & paint work for long chats and 200+ item sidebars */
-.pane-feed {
-  overflow-anchor: none;
-}
-
-.stream-msg:not(:last-child) {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 180px;
-}
-
-.chat-row {
-  content-visibility: auto;
-  contain-intrinsic-size: 46px;
-}
-
 .split-pane-slot {
   contain: layout style;
 }
@@ -4434,15 +4419,4 @@ button:focus-visible,
 code {
   user-select: text;
   -webkit-user-select: text;
-}
-
-/* Slimmer 44px icon-only rail when sharing the screen at <= 560px width */
-@media (max-width: 560px) {
-  .icon-rail {
-    width: 44px;
-    padding: 46px 4px 10px;
-  }
-  .icon-rail .rail-label {
-    display: none;
-  }
 }

@@ -90,9 +90,14 @@ fn chosen(app: &AppHandle, id: &str) {
         _ => {
             if let Some(model_id) = id.strip_prefix(UNLOAD) {
                 let model_id = model_id.to_string();
+                let app_handle = app.clone();
                 let core = Arc::clone(&app.state::<TauriAppState>().core);
                 tauri::async_runtime::spawn(async move {
-                    let _ = core.unload_model(&model_id).await;
+                    if core.unload_model(&model_id).await.is_ok() {
+                        if let Some(main) = app_handle.get_webview_window("main") {
+                            window::tell(&main, "model-unloaded", &model_id);
+                        }
+                    }
                 });
             } else if let (Some(chat_id), Some(main)) =
                 (id.strip_prefix(CHAT), app.get_webview_window("main"))

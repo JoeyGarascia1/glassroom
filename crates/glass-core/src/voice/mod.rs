@@ -890,11 +890,12 @@ fn is_spawn_command(lower: &str) -> bool {
         || lower.contains("thread")
         || lower.contains("session")
         || lower.contains("split")
-        || lower.contains("with qwen")
-        || lower.contains("with gemma")
-        || lower.contains("with mistral")
-        || lower.contains("with llama")
-        || lower.contains("with deepseek");
+        || lower.contains("qwen")
+        || lower.contains("gemma")
+        || lower.contains("mistral")
+        || lower.contains("llama")
+        || lower.contains("deepseek")
+        || lower.contains("muse");
     let explicit_verb = lower.starts_with("start ")
         || lower.starts_with("open ")
         || lower.starts_with("launch ")
