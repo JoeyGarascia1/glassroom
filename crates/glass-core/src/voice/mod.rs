@@ -336,9 +336,17 @@ impl VoiceDirector {
 
     pub async fn set_muted(&self, core: &GlassCore, muted: bool) -> VoiceDirectorSnapshot {
         self.tts.set_muted(muted);
+        let _ = core
+            .db
+            .set_ui_state("voiceMuted", &serde_json::json!(muted))
+            .await;
         let snap = self.snapshot(core).await;
         self.events.publish(AppEvent::VoiceStateUpdated(snap.clone()));
         snap
+    }
+
+    pub fn evict_stt_cache(&self) {
+        self.stt.evict_cache();
     }
 
     /// Stops listening, speech and any Quick Q&A answer still being generated.
@@ -689,6 +697,21 @@ impl VoiceDirector {
         let context = core.ensure_model_ready_for_inference(fast_model).await?;
 
         let provider = core.active_provider().await;
+        // Prefer Reasoning::Off (or Low) for snappy spoken Q&A instead of 20s chains of thought.
+        let quick_reasoning = core
+            .list_models()
+            .await
+            .ok()
+            .and_then(|models| models.into_iter().find(|m| m.id == fast_model))
+            .and_then(|m| {
+                if m.offers(crate::provider::Reasoning::Off) {
+                    Some(crate::provider::Reasoning::Off)
+                } else if m.offers(crate::provider::Reasoning::Low) {
+                    Some(crate::provider::Reasoning::Low)
+                } else {
+                    None
+                }
+            });
         let mut rx = provider
             .stream_chat(ChatStreamRequest {
                 chat_id: QUICK_QA_KEY.to_string(),
@@ -698,6 +721,7 @@ impl VoiceDirector {
                     content: transcript.to_string(),
                 }],
                 max_tokens: Some(answer_limit(estimate_tokens(transcript), context)),
+                reasoning: quick_reasoning,
                 origin: "voice".to_string(),
                 ..Default::default()
             })
@@ -836,12 +860,19 @@ impl VoiceDirector {
 }
 
 fn is_status_query(lower: &str) -> bool {
+    let status_of_cockpit = lower.contains("status of ")
+        && [
+            "run", "runs", "job", "jobs", "model", "models", "cockpit", "neon", "claude",
+            "codex", "cursor", "agent", "agents", "chat", "task", "refactor", "glassroom",
+        ]
+        .iter()
+        .any(|kw| lower.contains(kw));
     lower.contains("what's running")
         || lower.contains("whats running")
         || lower.contains("what is running")
         || lower.contains("active runs")
         || lower.contains("which models are loaded")
-        || lower.contains("status of ")
+        || status_of_cockpit
         || lower.contains("cockpit status")
         || lower.contains("run status")
         || lower.contains("my progress")
@@ -855,11 +886,21 @@ fn is_status_query(lower: &str) -> bool {
 }
 
 fn is_spawn_command(lower: &str) -> bool {
-    lower.starts_with("start ")
+    let mentions_chat_target = lower.contains("chat")
+        || lower.contains("thread")
+        || lower.contains("session")
+        || lower.contains("split")
+        || lower.contains("with qwen")
+        || lower.contains("with gemma")
+        || lower.contains("with mistral")
+        || lower.contains("with llama")
+        || lower.contains("with deepseek");
+    let explicit_verb = lower.starts_with("start ")
         || lower.starts_with("open ")
         || lower.starts_with("launch ")
         || lower.starts_with("spin up")
-        || lower.starts_with("create a ")
+        || lower.starts_with("create a ");
+    (explicit_verb && mentions_chat_target)
         || lower.contains("new chat")
         || lower.contains("coding chat")
         || lower.contains("research chat")

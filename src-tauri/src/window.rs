@@ -87,6 +87,36 @@ pub fn save_frame(app: &AppHandle) {
     }
 }
 
+/// Configures macOS Spaces collection behavior:
+/// - Floating (`always_on_top`): follows across all Spaces and full-screen apps (`CanJoinAllSpaces | FullScreenAuxiliary`)
+/// - Normal: moves to the active Space when summoned (`MoveToActiveSpace`)
+pub fn apply_spaces_behavior(window: &WebviewWindow, always_on_top: bool) {
+    #[cfg(target_os = "macos")]
+    {
+        let win = window.clone();
+        let _ = window.run_on_main_thread(move || unsafe {
+            use cocoa::base::{id, nil};
+            use objc::{msg_send, sel, sel_impl};
+            let Ok(ns_ptr) = win.ns_window() else {
+                return;
+            };
+            let ns_win = ns_ptr as id;
+            if ns_win == nil {
+                return;
+            }
+            // NSWindowCollectionBehaviorCanJoinAllSpaces = 1 << 0 (1)
+            // NSWindowCollectionBehaviorMoveToActiveSpace = 1 << 1 (2)
+            // NSWindowCollectionBehaviorFullScreenAuxiliary = 1 << 8 (256)
+            let behavior: usize = if always_on_top { 1 | 256 } else { 2 };
+            let _: () = msg_send![ns_win, setCollectionBehavior: behavior];
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (window, always_on_top);
+    }
+}
+
 /// Brings the window to the front, whether it was closed, minimized, hidden or behind others.
 pub fn show(app: &AppHandle) {
     #[cfg(target_os = "macos")]

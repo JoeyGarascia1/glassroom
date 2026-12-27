@@ -17,6 +17,7 @@ const ICON_ALERT: Image<'_> = tauri::include_image!("./icons/menubar-alert.png")
 /// Several things change when a job starts or ends. One new menu is enough for all of them.
 const SETTLE: Duration = Duration::from_millis(150);
 const CHAT: &str = "chat:";
+const UNLOAD: &str = "unload:";
 
 fn menu(app: &AppHandle, view: &MenuBarView) -> tauri::Result<Menu<Wry>> {
     let line = |text: &str| -> tauri::Result<MenuItem<Wry>> {
@@ -40,7 +41,17 @@ fn menu(app: &AppHandle, view: &MenuBarView) -> tauri::Result<Menu<Wry>> {
     } else {
         menu = menu.text("stop", "Stop All");
     }
+    if view.memory_summary.is_some() || !view.unloadable_models.is_empty() {
+        menu = menu.separator();
+        if let Some(summary) = &view.memory_summary {
+            menu = menu.item(&line(summary)?);
+        }
+        for (model_id, label) in &view.unloadable_models {
+            menu = menu.text(format!("{UNLOAD}{model_id}"), plain(label));
+        }
+    }
     menu.separator()
+        .text("float", "Toggle Float on Top")
         .text("open", "Open GLASSROOM")
         .text("quit", "Quit GLASSROOM")
         .build()
@@ -54,6 +65,17 @@ fn plain(text: &str) -> String {
 fn chosen(app: &AppHandle, id: &str) {
     match id {
         "open" => window::show(app),
+        "float" => {
+            let app_handle = app.clone();
+            let core = Arc::clone(&app.state::<TauriAppState>().core);
+            tauri::async_runtime::spawn(async move {
+                let mut cfg = core.config.read().await.clone();
+                cfg.always_on_top = !cfg.always_on_top;
+                if let Ok(saved) = core.update_config(cfg).await {
+                    crate::commands::apply_shell_settings(&app_handle, &saved);
+                }
+            });
+        }
         // Through the same door as Cmd-Q, so running chats are saved first
         "quit" => app.exit(0),
         "stop" => {
@@ -66,7 +88,13 @@ fn chosen(app: &AppHandle, id: &str) {
             });
         }
         _ => {
-            if let (Some(chat_id), Some(main)) =
+            if let Some(model_id) = id.strip_prefix(UNLOAD) {
+                let model_id = model_id.to_string();
+                let core = Arc::clone(&app.state::<TauriAppState>().core);
+                tauri::async_runtime::spawn(async move {
+                    let _ = core.unload_model(&model_id).await;
+                });
+            } else if let (Some(chat_id), Some(main)) =
                 (id.strip_prefix(CHAT), app.get_webview_window("main"))
             {
                 window::show(app);

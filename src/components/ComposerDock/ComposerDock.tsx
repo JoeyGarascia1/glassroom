@@ -1,6 +1,6 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
-import { defaultContext } from "../../lib/memory";
+import { defaultContext, neededGb } from "../../lib/memory";
 import { reasoningChoices, reasoningLabel } from "../../lib/reasoning";
 import { composerTarget, isAgents, isBusyStatus, isSplitView, useCockpitStore } from "../../store/useCockpitStore";
 import {
@@ -107,6 +107,7 @@ export const ComposerDock: React.FC<{ inPage?: boolean }> = ({ inPage }) => {
           ? "Looking for models..."
           : "Select model";
   const inMemory = models.filter((m) => m.state === "loaded");
+  const onDisk = models.filter((m) => m.state === "unloaded");
   const comingUp = models.find((m) => m.state === "loading");
   const target = targetId ? chats.find((c) => c.id === targetId) : undefined;
   const targetIsLive = Boolean(target && isBusyStatus(target.status));
@@ -265,10 +266,41 @@ export const ComposerDock: React.FC<{ inPage?: boolean }> = ({ inPage }) => {
               </button>
             );
           })}
-          {activeModel?.state === "unloaded" && (
-            <div className="composer-model-hint">
-              {activeModel.display_name} is chosen but not loaded. It loads when you send.
-            </div>
+          {onDisk.length > 0 && (
+            <>
+              <div className="section-label" style={{ padding: "8px 6px 4px" }}>
+                On disk
+              </div>
+              {onDisk.map((m) => {
+                const selected = m.id === selectedModelId;
+                const reqGb = neededGb(m, defaultContext(m, config));
+                const freeGb = memory?.free_for_models_gb ?? 0;
+                const fits = !memory || reqGb <= freeGb;
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    role="menuitem"
+                    className={`composer-model-option ${selected ? "selected" : ""}`}
+                    onClick={() => {
+                      setSelectedModelId(m.id);
+                      setModelPickerOpen(false);
+                    }}
+                  >
+                    <div className="composer-model-opt-main">
+                      <span className="composer-model-opt-name">{m.display_name}</span>
+                      <span className="composer-model-opt-meta">
+                        {m.size_gb.toFixed(1)} GB · {m.quantization}
+                      </span>
+                    </div>
+                    <span className={`composer-model-fit ${fits ? "fits" : "tight"}`}>
+                      {fits ? `Fits · ${reqGb.toFixed(0)} GB` : `Needs ${reqGb.toFixed(0)} GB`}
+                    </span>
+                    {selected && <IconCheck size={13} />}
+                  </button>
+                );
+              })}
+            </>
           )}
           <button
             type="button"

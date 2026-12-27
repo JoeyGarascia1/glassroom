@@ -186,12 +186,20 @@ const ToolExecutionCard: React.FC<{
 const CONTEXT_MARK = "\n\n---\nContext:\n";
 const LONG_PROMPT_CHARS = 1200;
 
-const PromptText: React.FC<{ text: string }> = React.memo(({ text }) => {
+const PromptText: React.FC<{ text: string; contextAt?: number }> = React.memo(({ text, contextAt }) => {
   const [showContext, setShowContext] = useState(false);
   const [showAll, setShowAll] = useState(false);
-  const at = text.indexOf(CONTEXT_MARK);
+  const at =
+    typeof contextAt === "number" && contextAt >= 0 && contextAt <= text.length
+      ? contextAt
+      : text.indexOf(CONTEXT_MARK);
   const prompt = at >= 0 ? text.slice(0, at) : text;
-  const context = at >= 0 ? text.slice(at + CONTEXT_MARK.length) : "";
+  const context =
+    at >= 0
+      ? text.slice(at).startsWith(CONTEXT_MARK)
+        ? text.slice(at + CONTEXT_MARK.length)
+        : text.slice(at).replace(/^\s*---\s*Context:\s*/i, "")
+      : "";
   const isLong = prompt.length > LONG_PROMPT_CHARS || prompt.split("\n").length > 16;
 
   return (
@@ -523,7 +531,9 @@ const AnsweredBy: React.FC<{ modelId: string | null; stopped: boolean; speed?: s
 export const StreamPane: React.FC<StreamPaneProps> = React.memo(({ chatId, isSplit, paneRole }) => {
   const detail = useCockpitStore((s) => s.chatDetails[chatId]);
   const chatSummary = useCockpitStore((s) => s.chats.find((c) => c.id === chatId));
-  const models = useCockpitStore((s) => s.models);
+  const modelId = chatSummary?.model_id ?? detail?.chat.model_id;
+  // Narrow selector: never re-render active StreamPanes on unrelated background model_load_progress ticks
+  const model = useCockpitStore((s) => (modelId ? s.models.find((m) => m.id === modelId) : undefined));
   const telemetry = useCockpitStore((s) => s.liveTelemetry[chatId]);
   const ensureChatLoaded = useCockpitStore((s) => s.ensureChatLoaded);
   const pinToSplit = useCockpitStore((s) => s.pinToSplit);
@@ -544,6 +554,7 @@ export const StreamPane: React.FC<StreamPaneProps> = React.memo(({ chatId, isSpl
 
   const feedRef = useRef<HTMLDivElement | null>(null);
   const pinnedToBottomRef = useRef(true);
+  const [scrolledUp, setScrolledUp] = useState(false);
   const feedSizeRef = useRef("");
 
   useEffect(() => {
@@ -559,6 +570,7 @@ export const StreamPane: React.FC<StreamPaneProps> = React.memo(({ chatId, isSpl
   useLayoutEffect(() => {
     const place = readingPlaces.get(chatId);
     pinnedToBottomRef.current = !place;
+    setScrolledUp(Boolean(place));
     if (place && feedRef.current) scrollToPlace(feedRef.current, place);
   }, [chatId, loaded]);
 
@@ -601,9 +613,20 @@ export const StreamPane: React.FC<StreamPaneProps> = React.memo(({ chatId, isSpl
     // A new size also scrolls. That wasn't the user, and the observer above deals with it
     if (!el || !detail || feedSizeRef.current !== `${el.clientWidth}x${el.clientHeight}`) return;
     const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    pinnedToBottomRef.current = distFromBottom < 48;
-    if (pinnedToBottomRef.current) readingPlaces.delete(chatId);
+    const pinned = distFromBottom < 48;
+    pinnedToBottomRef.current = pinned;
+    setScrolledUp((prev) => (prev === !pinned ? prev : !pinned));
+    if (pinned) readingPlaces.delete(chatId);
     else readingPlaces.set(chatId, readingPlace(el));
+  };
+
+  const jumpToLatest = () => {
+    const el = feedRef.current;
+    if (!el) return;
+    pinnedToBottomRef.current = true;
+    setScrolledUp(false);
+    readingPlaces.delete(chatId);
+    el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
   };
 
   // Agents' tasks wait while the Mac is short of memory. Mock mode invents its pressure
@@ -621,7 +644,6 @@ export const StreamPane: React.FC<StreamPaneProps> = React.memo(({ chatId, isSpl
   }
 
   const sender = formatSenderBadge(chat.origin, chat.sender_label);
-  const model = models.find((m) => m.id === chat.model_id);
   const live = isLiveStatus(chat.status);
   const queued = chat.status === "queued";
   const busy = isBusyStatus(chat.status);
@@ -758,6 +780,8 @@ export const StreamPane: React.FC<StreamPaneProps> = React.memo(({ chatId, isSpl
           {(detail?.messages ?? []).map((msg, idx, arr) => {
             if (msg.role === "user" || msg.role === "orchestrator") {
               const files = msg.blocks.filter((b) => parseMeta(b.metadata_json).file);
+              const textBlock = msg.blocks.find((b) => !parseMeta(b.metadata_json).file);
+              const contextAt = textBlock ? parseMeta(textBlock.metadata_json).context_at : undefined;
               const text = promptText(msg);
               const toneCls = msg.role === "orchestrator" ? sender.cls : "me";
               return (
@@ -789,7 +813,7 @@ export const StreamPane: React.FC<StreamPaneProps> = React.memo(({ chatId, isSpl
                       )}
                     </span>
                   </div>
-                  <PromptText text={text} />
+                  <PromptText text={text} contextAt={typeof contextAt === "number" ? contextAt : undefined} />
                   {files.map((b) => (
                     <AttachedFile key={b.id} block={b} />
                   ))}
@@ -846,6 +870,18 @@ export const StreamPane: React.FC<StreamPaneProps> = React.memo(({ chatId, isSpl
           )}
         </div>
       </div>
+
+      {scrolledUp && (
+        <button
+          type="button"
+          className="jump-latest-pill tactile-press"
+          onClick={jumpToLatest}
+          title="Jump to latest message"
+        >
+          {busy && <span className="phase-pulse" />}
+          <span>↓ Latest</span>
+        </button>
+      )}
     </section>
   );
 });

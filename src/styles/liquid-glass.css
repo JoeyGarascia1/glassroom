@@ -4321,3 +4321,128 @@ button:focus-visible,
     max-height: 30vh;
   }
 }
+
+/* ── ProMotion 120Hz GPU & Cockpit UX Polish ─────────────────────────────── */
+
+/* Opaque --bg-drawer surfaces gain zero visual benefit from offscreen backdrop-filter blur passes */
+.glass-toast,
+.voice-popover,
+.memory-popover,
+.inspector-drawer,
+.diff-drawer,
+.dev-simulator,
+.composer-model-picker {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+/* Skip off-screen layout & paint work for long chats and 200+ item sidebars */
+.pane-feed {
+  overflow-anchor: none;
+}
+
+.stream-msg:not(:last-child) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 180px;
+}
+
+.chat-row {
+  content-visibility: auto;
+  contain-intrinsic-size: 46px;
+}
+
+.split-pane-slot {
+  contain: layout style;
+}
+
+.split-stage-container.dragging .pane-feed {
+  pointer-events: none;
+}
+
+/* Floating "Jump to latest" pill when scrolled up during a chat */
+.jump-latest-pill {
+  position: absolute;
+  left: 50%;
+  bottom: 124px;
+  transform: translateX(-50%);
+  z-index: 12;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-drawer);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 500;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.22);
+  cursor: pointer;
+}
+
+.jump-latest-pill:hover {
+  border-color: var(--border-strong);
+}
+
+/* On-disk RAM-fit badge in ComposerDock model picker */
+.composer-model-fit {
+  font-size: 11px;
+  font-weight: 500;
+  padding: 2px 6px;
+  border-radius: 6px;
+  white-space: nowrap;
+  margin-left: auto;
+}
+
+.composer-model-fit.fits {
+  color: var(--accent-sage);
+  background: color-mix(in srgb, var(--accent-sage) 14%, transparent);
+}
+
+.composer-model-fit.tight {
+  color: var(--accent-amber);
+  background: color-mix(in srgb, var(--accent-amber) 14%, transparent);
+}
+
+/* ── P1 Battery, Narrow 3-Window & Accessibility Polish ──────────────────── */
+
+/* Let ProMotion VRR step down to 10-24Hz while monitoring passively beside another app */
+:root[data-away] .phase-pulse,
+:root[data-away] .inference-dot.live,
+:root[data-away] .thought-inline.live .thought-dot {
+  animation-play-state: paused;
+}
+
+:root[data-away] .radial-ring.spinning {
+  animation-timing-function: steps(12);
+}
+
+/* Remove GPU filter pass on memory sparkline stroke */
+.mp-stroke {
+  filter: none;
+}
+
+/* No alpha-mask compositing needed when Reduce Transparency uses solid surfaces */
+[data-reduce-transparency] .pane-feed {
+  mask-image: none;
+  -webkit-mask-image: none;
+}
+
+/* Allow selecting/copying model IDs, error details, and inline code */
+.inspector-drawer,
+.glass-toast,
+code {
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+/* Slimmer 44px icon-only rail when sharing the screen at <= 560px width */
+@media (max-width: 560px) {
+  .icon-rail {
+    width: 44px;
+    padding: 46px 4px 10px;
+  }
+  .icon-rail .rail-label {
+    display: none;
+  }
+}

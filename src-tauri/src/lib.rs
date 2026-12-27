@@ -118,9 +118,23 @@ pub fn run() {
     start_logging();
     tracing::info!("GLASSROOM {} is starting", env!("CARGO_PKG_VERSION"));
 
-    // The dev and release builds share one database and one MCP port, so only one may run
-    let _instance_lock = match glass_core::lifecycle::acquire_instance_lock() {
-        Ok(lock) => lock,
+    // The dev and release builds share one database and one MCP port, so only one may run.
+    // If another copy is already running (e.g. hidden in the menu bar), focus it in <50ms instead
+    // of stalling 6 seconds and showing an error alert.
+    let _instance_lock = match glass_core::lifecycle::try_acquire_instance_lock_now() {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            if glass_core::lifecycle::try_focus_running_instance() {
+                tracing::info!("Focused already-running GLASSROOM instance; exiting duplicate launch");
+                return;
+            }
+            match glass_core::lifecycle::acquire_instance_lock() {
+                Ok(lock) => lock,
+                Err(err) => {
+                    return refuse_to_start("GLASSROOM is already running", &err.to_string());
+                }
+            }
+        }
         Err(err) => {
             return refuse_to_start("GLASSROOM is already running", &err.to_string());
         }
@@ -189,8 +203,20 @@ pub fn run() {
             }
             commands::apply_shell_settings(app.handle(), &config);
             tray::follow(app.handle().clone(), Arc::clone(&core_for_startup));
-            if let Some(window) = app.get_webview_window("main") {
-                window::open(&window);
+
+            let focus_handle = app.handle().clone();
+            let mut focus_rx = core_for_startup.subscribe_focus();
+            tauri::async_runtime::spawn(async move {
+                while focus_rx.recv().await.is_ok() {
+                    window::show(&focus_handle);
+                }
+            });
+
+            let start_hidden = std::env::args().any(|a| a == "--background");
+            if !start_hidden {
+                if let Some(window) = app.get_webview_window("main") {
+                    window::open(&window);
+                }
             }
 
             let core_boot = Arc::clone(&core_for_startup);

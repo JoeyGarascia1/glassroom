@@ -28,6 +28,12 @@ pub struct MemorySnapshot {
     pub pressure_level: String, // "nominal" | "warn" | "critical"
     pub pressure_pct: f32,
     pub pressure_history: Vec<f32>,
+    /// Effective GPU wired limit (`iogpu.wired_limit_mb` if custom, else 75% of RAM).
+    #[serde(default)]
+    pub gpu_wired_limit_gb: f64,
+    /// True when the user raised/set `iogpu.wired_limit_mb` explicitly via sysctl.
+    #[serde(default)]
+    pub gpu_wired_limit_custom: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -134,106 +140,130 @@ impl PressureWatch {
     }
 }
 
-/// Reads macOS Activity Monitor's exact Mach VM statistics (`vm_stat` + one `sysctl` call)
-/// so `Memory Used`, `App Memory`, `Wired`, `Compressed`, `Cached Files`, and `Memory Pressure` match Activity Monitor.
+#[cfg(target_os = "macos")]
+fn sysctl_u64(name: &str) -> Option<u64> {
+    let cname = std::ffi::CString::new(name).ok()?;
+    let mut val: u64 = 0;
+    let mut size = std::mem::size_of::<u64>();
+    // SAFETY: `cname` is NUL-terminated; `val` is writable for `size` bytes.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            cname.as_ptr(),
+            (&raw mut val).cast(),
+            &raw mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc == 0 {
+        if size == 4 {
+            Some((val as u32) as u64)
+        } else {
+            Some(val)
+        }
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn sysctl_i32(name: &str) -> Option<i32> {
+    let cname = std::ffi::CString::new(name).ok()?;
+    let mut val: i32 = 0;
+    let mut size = std::mem::size_of::<i32>();
+    // SAFETY: `cname` is NUL-terminated; `val` is writable for `size` bytes.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            cname.as_ptr(),
+            (&raw mut val).cast(),
+            &raw mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (rc == 0).then_some(val)
+}
+
+#[cfg(target_os = "macos")]
+fn sysctl_swap_used_gb() -> f64 {
+    let Ok(cname) = std::ffi::CString::new("vm.swapusage") else {
+        return 0.0;
+    };
+    let mut usage: libc::xsw_usage = unsafe { std::mem::zeroed() };
+    let mut size = std::mem::size_of::<libc::xsw_usage>();
+    // SAFETY: `cname` is NUL-terminated; `usage` is writable for `size` bytes.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            cname.as_ptr(),
+            (&raw mut usage).cast(),
+            &raw mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc == 0 {
+        usage.xsu_used as f64 / (1024.0 * 1024.0 * 1024.0)
+    } else {
+        0.0
+    }
+}
+
+/// Reads macOS Activity Monitor's exact Mach VM statistics directly via `host_statistics64` +
+/// `sysctlbyname` (zero subprocess forks — eliminates ~1,440 fork+exec/hr).
 #[cfg(target_os = "macos")]
 fn read_macos_activity_monitor_metrics() -> Option<MacVmMetrics> {
-    // One `sysctl` call for everything. `kern.memorystatus_level` is the free percentage that
-    // `memory_pressure -Q` prints. A key this macOS lacks is skipped without failing the others.
-    let sysctl_out = std::process::Command::new("sysctl")
-        .args([
-            "hw.memsize",
-            "vm.swapusage",
-            "kern.memorystatus_level",
-            "kern.memorystatus_vm_pressure_level",
-            "iogpu.wired_limit_mb",
-        ])
-        .output()
-        .ok()?;
-    let sysctl_text = String::from_utf8_lossy(&sysctl_out.stdout).to_string();
-    let sysctl = |key: &str| -> Option<String> {
-        sysctl_text
-            .lines()
-            .find_map(|l| l.strip_prefix(key)?.strip_prefix(':'))
-            .map(|v| v.trim().to_string())
-    };
-    let total_bytes: f64 = sysctl("hw.memsize")?.parse().ok()?;
+    let total_bytes = sysctl_u64("hw.memsize")? as f64;
     let total_gb = total_bytes / (1024.0 * 1024.0 * 1024.0);
 
-    let vm_out = std::process::Command::new("vm_stat").output().ok()?;
-    if !vm_out.status.success() {
+    let mut vm: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
+    let mut count = (std::mem::size_of::<libc::vm_statistics64>()
+        / std::mem::size_of::<libc::integer_t>()) as libc::mach_msg_type_number_t;
+    // SAFETY: `mach_host_self()` returns the host port; `vm` has exact `HOST_VM_INFO64_COUNT` size.
+    let kr = unsafe {
+        libc::host_statistics64(
+            libc::mach_host_self(),
+            libc::HOST_VM_INFO64,
+            (&raw mut vm).cast::<libc::integer_t>(),
+            &raw mut count,
+        )
+    };
+    if kr != libc::KERN_SUCCESS {
         return None;
     }
-    let vm_text = String::from_utf8_lossy(&vm_out.stdout);
-    let mut page_size: f64 = 16384.0;
-    let mut map: HashMap<String, f64> = HashMap::new();
 
-    for line in vm_text.lines() {
-        if let Some(idx) = line.find("page size of ") {
-            let tail = &line[idx + 13..];
-            if let Some(num) = tail.split_whitespace().next().and_then(|s| s.parse::<f64>().ok()) {
-                page_size = num;
-            }
-            continue;
-        }
-        if let Some((k, v)) = line.split_once(':') {
-            let cleaned = v.trim().trim_end_matches('.');
-            if let Ok(pages) = cleaned.parse::<f64>() {
-                map.insert(k.trim().to_string(), pages);
-            }
-        }
-    }
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as f64;
+    let pages_to_gb = |pages: u64| -> f64 { (pages as f64) * page_size / (1024.0 * 1024.0 * 1024.0) };
 
-    let pages_to_gb = |key: &str| -> f64 {
-        map.get(key).copied().unwrap_or(0.0) * page_size / (1024.0 * 1024.0 * 1024.0)
-    };
-
-    let anonymous = pages_to_gb("Anonymous pages");
-    let purgeable = pages_to_gb("Pages purgeable");
-    let wired = pages_to_gb("Pages wired down");
-    let compressed = pages_to_gb("Pages occupied by compressor");
-    let file_backed = pages_to_gb("File-backed pages");
-    let free = pages_to_gb("Pages free");
-    let speculative = pages_to_gb("Pages speculative");
+    let anonymous = pages_to_gb(vm.internal_page_count as u64);
+    let purgeable = pages_to_gb(vm.purgeable_count as u64);
+    let wired = pages_to_gb(vm.wire_count as u64);
+    let compressed = pages_to_gb(vm.compressor_page_count as u64);
+    let file_backed = pages_to_gb(vm.external_page_count as u64);
+    let free = pages_to_gb(vm.free_count as u64);
+    let speculative = pages_to_gb(vm.speculative_count as u64);
 
     // Activity Monitor definitions:
-    // App Memory = Anonymous - Purgeable (approx internal - purgeable)
+    // App Memory = Anonymous - Purgeable
     // Cached Files = File-backed + Purgeable
-    // Memory Used ≈ Total - (Free + Speculative + File-backed) or App + Wired + Compressed + kernel/GPU overhead
+    // Memory Used ≈ Total - (Free + Speculative + File-backed) or App + Wired + Compressed
     let app_gb = (anonymous - purgeable).max(0.0);
     let cached_gb = file_backed + purgeable;
     let used_gb = (total_gb - free - speculative - file_backed)
         .max(app_gb + wired + compressed)
         .min(total_gb);
 
-    // "total = 4096.00M  used = 3024.56M  free = ..."
-    let mut swap_used_gb = 0.0;
-    if let Some(txt) = sysctl("vm.swapusage") {
-        if let Some(tok) = txt
-            .split("used = ")
-            .nth(1)
-            .and_then(|r| r.split_whitespace().next())
-        {
-            if let Some(m) = tok.strip_suffix('M').and_then(|s| s.parse::<f64>().ok()) {
-                swap_used_gb = m / 1024.0;
-            } else if let Some(g) = tok.strip_suffix('G').and_then(|s| s.parse::<f64>().ok()) {
-                swap_used_gb = g;
-            }
-        }
-    }
+    let swap_used_gb = sysctl_swap_used_gb();
 
-    let pressure_pct = sysctl("kern.memorystatus_level")
-        .and_then(|v| v.parse::<f32>().ok())
-        .map(|free_pct| (100.0 - free_pct).clamp(4.0, 99.0))
+    let pressure_pct = sysctl_i32("kern.memorystatus_level")
+        .map(|free_pct| (100.0 - free_pct as f32).clamp(4.0, 99.0))
         .unwrap_or(((used_gb / total_gb.max(1.0)) * 100.0) as f32);
 
-    let kernel_level = sysctl("kern.memorystatus_vm_pressure_level").and_then(|v| v.parse().ok());
+    let kernel_level = sysctl_i32("kern.memorystatus_vm_pressure_level").and_then(|v| u8::try_from(v).ok());
     let pressure_level = pressure_level(kernel_level, pressure_pct).to_string();
 
-    let gpu_wired_limit_gb = sysctl("iogpu.wired_limit_mb")
-        .and_then(|v| v.parse::<f64>().ok())
-        .filter(|&mb| mb > 0.0)
-        .map(|mb| mb / 1024.0);
+    let gpu_wired_limit_gb = sysctl_u64("iogpu.wired_limit_mb")
+        .filter(|&mb| mb > 0)
+        .map(|mb| mb as f64 / 1024.0);
 
     Some(MacVmMetrics {
         total_gb,
@@ -289,9 +319,93 @@ fn unfilled_gb(may_fill_gb: f64, engine_gb: f64, known_gb: f64) -> f64 {
     (may_fill_gb - filled).max(0.0)
 }
 
-/// What LM Studio holds in all.
+/// What LM Studio holds in all (covers LM Studio.app, default/moved `~/.lmstudio`, `~/.cache/lm-studio`, and standalone `llmster`).
+/// Caches matched PIDs for 30s to avoid scanning all ~800 macOS PIDs every 5 seconds.
+#[cfg(target_os = "macos")]
 fn engine_memory_gb() -> f64 {
-    processes_gb(|path| path.contains("/LM Studio.app/") || path.contains("/.lmstudio/"))
+    static PID_CACHE: OnceLock<Mutex<(Instant, Vec<libc::pid_t>)>> = OnceLock::new();
+    let cache = PID_CACHE.get_or_init(|| {
+        Mutex::new((Instant::now() - Duration::from_secs(60), Vec::new()))
+    });
+
+    let matches_engine = |path: &str, custom_home: Option<&str>| -> bool {
+        if path.contains("/LM Studio.app/")
+            || path.contains("/.lmstudio/")
+            || path.contains("/.cache/lm-studio/")
+        {
+            return true;
+        }
+        if let Some(home) = custom_home {
+            if !home.is_empty() && path.starts_with(home) {
+                return true;
+            }
+        }
+        let base = path.rsplit('/').next().unwrap_or("");
+        base == "llmster" || base == "lms"
+    };
+
+    let read_rusage = |pids: &[libc::pid_t]| -> Option<u64> {
+        let mut sum: u64 = 0;
+        for &pid in pids {
+            let mut usage: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+            let rc = unsafe {
+                libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V2, (&raw mut usage).cast())
+            };
+            if rc != 0 {
+                return None;
+            }
+            sum = sum.saturating_add(usage.ri_phys_footprint);
+        }
+        Some(sum)
+    };
+
+    if let Ok(guard) = cache.lock() {
+        if !guard.1.is_empty() && guard.0.elapsed() < Duration::from_secs(30) {
+            if let Some(bytes) = read_rusage(&guard.1) {
+                return bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+            }
+        }
+    }
+
+    let custom_home = crate::provider::layout::lm_home()
+        .map(|p| p.to_string_lossy().into_owned());
+    let mut matched = Vec::new();
+    // SAFETY: each call gets a buffer of its own and that buffer's size
+    let bytes: u64 = unsafe {
+        let count = libc::proc_listallpids(std::ptr::null_mut(), 0).max(0) as usize;
+        let mut pids = vec![0 as libc::pid_t; count + 64];
+        let room = (pids.len() * size_of::<libc::pid_t>()) as libc::c_int;
+        let count = libc::proc_listallpids(pids.as_mut_ptr().cast(), room).max(0) as usize;
+        pids.truncate(count);
+        let mut sum = 0u64;
+        for pid in pids {
+            let mut path = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+            let length = libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32);
+            if length > 0
+                && matches_engine(
+                    &String::from_utf8_lossy(&path[..length as usize]),
+                    custom_home.as_deref(),
+                )
+            {
+                matched.push(pid);
+                let mut usage: libc::rusage_info_v2 = std::mem::zeroed();
+                if libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V2, (&raw mut usage).cast()) == 0 {
+                    sum = sum.saturating_add(usage.ri_phys_footprint);
+                }
+            }
+        }
+        sum
+    };
+
+    if let Ok(mut guard) = cache.lock() {
+        *guard = (Instant::now(), matched);
+    }
+    bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn engine_memory_gb() -> f64 {
+    0.0
 }
 
 /// Memory (GB) of the processes whose program `belongs`, as Activity Monitor counts it: with what
@@ -408,14 +522,49 @@ fn sample_memory_inner(
         })
         .sum();
 
-    // Context the loaded models may still fill. MLX grows its KV cache while generating, so only
-    // the part in use is in the host's "used" figure; llama.cpp (GGUF) allocates it at load.
-    let loaded_kv_gb: f64 = loaded_models.iter().map(|m| m.loaded_kv_gb()).sum();
-    let mlx_kv_gb: f64 = loaded_models
+    let profile = config.current_profile();
+
+    // Aggregate loaded KV cache across models without double-counting the global stream cap:
+    // if two MLX models are loaded on a 3-stream profile, at most 3 streams run concurrently in total.
+    let aggregate_loaded_kv = |subset: &[&ModelInfo]| -> f64 {
+        let mut mlx: Vec<&ModelInfo> = Vec::new();
+        let mut gguf_kv = 0.0;
+        for m in subset {
+            if m.format.eq_ignore_ascii_case("gguf") {
+                gguf_kv += m.loaded_kv_gb();
+            } else {
+                mlx.push(*m);
+            }
+        }
+        if mlx.len() <= 1 {
+            return gguf_kv + mlx.iter().map(|m| m.loaded_kv_gb()).sum::<f64>();
+        }
+        // Worst-case assignment of `profile.max_concurrent_streams` slots across loaded MLX models:
+        // sort by per-slot KV descending so the largest-context model gets slots first.
+        mlx.sort_by(|a, b| {
+            let per_a = a.kv_bytes_per_token as f64 * a.active_context_length.max(1024) as f64;
+            let per_b = b.kv_bytes_per_token as f64 * b.active_context_length.max(1024) as f64;
+            per_b.partial_cmp(&per_a).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let mut remaining_slots = profile.max_concurrent_streams.max(1) as u32;
+        let mut total = gguf_kv;
+        for m in mlx {
+            let slots = m.parallel_jobs.max(1).min(remaining_slots.max(1));
+            remaining_slots = remaining_slots.saturating_sub(slots);
+            let mut copy = (*m).clone();
+            copy.parallel_jobs = slots;
+            total += copy.loaded_kv_gb();
+        }
+        total
+    };
+
+    let loaded_kv_gb = aggregate_loaded_kv(&loaded_models);
+    let mlx_models: Vec<&ModelInfo> = loaded_models
         .iter()
+        .copied()
         .filter(|m| !m.format.eq_ignore_ascii_case("gguf"))
-        .map(|m| m.loaded_kv_gb())
-        .sum();
+        .collect();
+    let mlx_kv_gb = aggregate_loaded_kv(&mlx_models);
     let pending_kv_gb = if mlx_kv_gb > 0.0 && config.provider_mode == ProviderMode::Live {
         // A model on its way in or out counts in full: its weights must not look like a chat
         let present = models.iter().filter(|m| m.state != ModelState::Unloaded);
@@ -426,7 +575,7 @@ fn sample_memory_inner(
         mlx_kv_gb
     };
 
-    let profile = config.current_profile();
+    let whisper_metal_gb = crate::voice::stt::cached_whisper_metal_gb();
 
     let (
         used_gb,
@@ -436,6 +585,8 @@ fn sample_memory_inner(
         is_mock_budget,
         raw_pressure_pct,
         pressure_level,
+        effective_wired_limit_gb,
+        wired_limit_custom,
     ) = match config.provider_mode {
         ProviderMode::Mock => {
             // Scale simulated unified memory ceiling cleanly from active hardware profile
@@ -465,16 +616,34 @@ fn sample_memory_inner(
                 "nominal"
             }
             .to_string();
-            (total_used, total_ram, free_for_models, p, true, pressure, lvl)
+            (
+                total_used,
+                total_ram,
+                free_for_models,
+                p,
+                true,
+                pressure,
+                lvl,
+                metal_usable_ceiling,
+                false,
+            )
         }
         ProviderMode::Live => {
-            // Exact Activity Monitor host RAM readout bounded by profile metal_budget_gb and iogpu.wired_limit_mb
+            // Exact Activity Monitor host RAM readout bounded by profile metal_budget_gb and iogpu.wired_limit_mb.
+            // If the user explicitly raised `iogpu.wired_limit_mb` (e.g. 112 GB on 128 GB M5 Max) and left the
+            // profile at/above the default 72% tier, automatically unlock up to `wired_cap.min(total_ram - os_reserve)`.
             let total_ram = host_total_gb.max(1.0);
             let os_reserve = os_reserve_gb(total_ram);
             let free_phys = (total_ram - host_used_gb - os_reserve - pending_kv_gb).max(0.0);
+            let wired_custom = gpu_wired_limit_gb.is_some();
             let wired_cap = gpu_wired_limit_gb.unwrap_or(total_ram * 0.75);
-            let metal_cap = profile.metal_budget_gb.min(wired_cap);
-            let budget_remaining = (metal_cap - model_weights_gb - loaded_kv_gb).max(0.0);
+            let metal_cap = if wired_custom && profile.metal_budget_gb >= total_ram * 0.72 {
+                wired_cap.min((total_ram - os_reserve).max(1.0))
+            } else {
+                profile.metal_budget_gb.min(wired_cap)
+            };
+            let budget_remaining =
+                (metal_cap - model_weights_gb - loaded_kv_gb - whisper_metal_gb).max(0.0);
             let free_for_models = free_phys.min(budget_remaining).max(0.0);
             let p = ((host_used_gb / total_ram) * 100.0).clamp(0.0, 100.0);
             (
@@ -485,6 +654,8 @@ fn sample_memory_inner(
                 false,
                 host_pressure_pct,
                 host_pressure_level,
+                wired_cap,
+                wired_custom,
             )
         }
     };
@@ -526,6 +697,8 @@ fn sample_memory_inner(
         pressure_level,
         pressure_pct,
         pressure_history,
+        gpu_wired_limit_gb: round1(effective_wired_limit_gb),
+        gpu_wired_limit_custom: wired_limit_custom,
     }
 }
 
@@ -567,7 +740,11 @@ pub fn sample_memory_breakdown(config: &AppConfig, models: &[ModelInfo]) -> Memo
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    let mut sys = System::new();
+    static BREAKDOWN_SYS: OnceLock<Mutex<System>> = OnceLock::new();
+    let mut sys = BREAKDOWN_SYS
+        .get_or_init(|| Mutex::new(System::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
     sys.refresh_memory();
     let host_total = ((sys.total_memory() as f64) / (1024.0 * 1024.0 * 1024.0)).max(1.0);

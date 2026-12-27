@@ -16,7 +16,7 @@ use axum::extract::Request;
 use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::Response;
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::Parameters;
@@ -581,18 +581,31 @@ impl GlassMcpHandler {
         };
         let memory = sample_memory_async(cfg.clone(), models.clone(), false).await;
         let default_ctx = cfg.current_profile().default_context_length;
+        let active_models: std::collections::HashSet<String> = self
+            .core
+            .get_active_runs()
+            .await
+            .into_iter()
+            .map(|r| r.model_id)
+            .collect();
         let rows: Vec<Value> = models
             .iter()
             .map(|m| {
                 let loaded = m.state == ModelState::Loaded;
                 let ctx = default_ctx.min(m.max_context_length);
+                let kv_gb = m.kv_cache_gb(if loaded { m.active_context_length } else { ctx });
                 json!({
                     "id": m.id,
                     "name": m.display_name,
                     "state": m.state,
+                    "format": m.format,
                     "size_gb": m.size_gb,
+                    "loaded_total_gb": loaded.then(|| (m.loaded_total_gb() * 10.0).round() / 10.0),
+                    "kv_cache_gb": (kv_gb * 10.0).round() / 10.0,
+                    "busy": active_models.contains(&m.id),
                     "context_length": if loaded { m.active_context_length } else { ctx },
                     "max_context_length": m.max_context_length,
+                    "supports_tools": m.supports_tools,
                     "reasoning": m.supports_reasoning,
                     "reasoning_options": (!m.reasoning_options.is_empty())
                         .then_some(&m.reasoning_options),
@@ -973,6 +986,7 @@ pub async fn spawn_mcp_server(core: Arc<GlassCore>, port: u16) -> Result<McpServ
     );
 
     let health_core = Arc::clone(&core);
+    let focus_core = Arc::clone(&core);
     let router = Router::new()
         .route(
             "/health",
@@ -987,6 +1001,16 @@ pub async fn spawn_mcp_server(core: Arc<GlassCore>, port: u16) -> Result<McpServ
                         "provider_mode": mode,
                         "active_runs": active,
                     }))
+                }
+            }),
+        )
+        .route(
+            "/app/focus",
+            post(move || {
+                let c = Arc::clone(&focus_core);
+                async move {
+                    c.request_focus();
+                    StatusCode::OK
                 }
             }),
         )

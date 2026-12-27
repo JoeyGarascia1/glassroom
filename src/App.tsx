@@ -52,6 +52,12 @@ export const App: React.FC = () => {
     };
 
     const onMove = (e: PointerEvent) => {
+      if (
+        document.documentElement.hasAttribute("data-away") ||
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches
+      ) {
+        return;
+      }
       latestX = e.clientX;
       latestY = e.clientY;
       active = true;
@@ -194,6 +200,15 @@ export const App: React.FC = () => {
             void cancelRun(id);
           }
         }
+      }
+      if ((e.metaKey || e.ctrlKey) && e.key === ",") {
+        e.preventDefault();
+        useCockpitStore.getState().setActiveTab("settings");
+      }
+      if ((e.metaKey || e.ctrlKey) && e.key === "\\") {
+        e.preventDefault();
+        const cur = useCockpitStore.getState();
+        setSidebarOpen(!cur.sidebarOpen);
       }
       if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "d") {
         e.preventDefault();

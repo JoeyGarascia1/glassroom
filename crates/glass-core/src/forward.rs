@@ -9,8 +9,8 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-/// 25 times a second: running text looks no smoother with more.
-pub const SHOWN_PACE: Duration = Duration::from_millis(40);
+/// 30 times a second (exact 4-frame ProMotion multiple at 120Hz): smooth streaming with zero judder.
+pub const SHOWN_PACE: Duration = Duration::from_millis(33);
 /// Nobody watches, but the window has to be right when the user comes back.
 pub const HIDDEN_PACE: Duration = Duration::from_millis(500);
 /// Events that belong together arrive within this time.

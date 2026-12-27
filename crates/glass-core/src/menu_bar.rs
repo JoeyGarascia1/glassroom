@@ -57,6 +57,10 @@ pub struct MenuBar {
     problems: BTreeSet<Problem>,
     engine_offline: bool,
     bridge_down: bool,
+    /// Loaded models: (model_id, display_name, rounded GB)
+    loaded_models: Vec<(String, String, u32)>,
+    /// Whole GB free for local models (rounded so 0.1 GB jitter never rebuilds the menu)
+    free_gb: Option<u32>,
 }
 
 /// Compared with the last one, so the menu is only rebuilt when it reads differently.
@@ -70,6 +74,10 @@ pub struct MenuBarView {
     /// The same for the user's own chats that ended
     pub ended: Vec<(String, String)>,
     pub news: Vec<String>,
+    /// Calm 1-line summary of loaded models & RAM headroom (e.g. "2 models · 61 GB free")
+    pub memory_summary: Option<String>,
+    /// Loaded model IDs and labels for 1-click unload from the menu bar
+    pub unloadable_models: Vec<(String, String)>,
 }
 
 fn is_busy(status: &str) -> bool {
@@ -97,6 +105,22 @@ impl MenuBar {
             }
             AppEvent::DownloadProgress { status: DownloadStatus::Failed, .. } if !looking => {
                 self.problems.insert(Problem::Download);
+            }
+            AppEvent::ModelsUpdated(models) => {
+                self.loaded_models = models
+                    .iter()
+                    .filter(|m| m.state == crate::provider::ModelState::Loaded)
+                    .map(|m| {
+                        (
+                            m.id.clone(),
+                            m.display_name.clone(),
+                            m.loaded_vram_gb.max(m.size_gb).round() as u32,
+                        )
+                    })
+                    .collect();
+            }
+            AppEvent::MemoryUpdated(snap) => {
+                self.free_gb = Some(snap.free_for_models_gb.round().max(0.0) as u32);
             }
             _ => {}
         }
@@ -194,12 +218,27 @@ impl MenuBar {
         if !ended.is_empty() {
             news.push(format!("Agents' jobs since you last looked: {}", ended.join(", ")));
         }
+        let memory_summary = match (self.loaded_models.len(), self.free_gb) {
+            (0, Some(free)) => Some(format!("No models loaded · {free} GB free")),
+            (1, Some(free)) => Some(format!("1 model loaded · {free} GB free")),
+            (n, Some(free)) => Some(format!("{n} models loaded · {free} GB free")),
+            (1, None) => Some("1 model loaded".to_string()),
+            (n, None) if n > 1 => Some(format!("{n} models loaded")),
+            _ => None,
+        };
+        let unloadable_models = self
+            .loaded_models
+            .iter()
+            .map(|(id, name, gb)| (id.clone(), format!("Unload {name} ({gb} GB)")))
+            .collect();
         MenuBarView {
             count: (running > 0).then(|| running.to_string()),
             needs_you: !self.problems.is_empty(),
             runs: self.runs.iter().map(|r| (r.chat_id.clone(), r.line())).collect(),
             ended: self.ended.iter().map(|e| (e.chat_id.clone(), e.line())).collect(),
             news,
+            memory_summary,
+            unloadable_models,
         }
     }
 }

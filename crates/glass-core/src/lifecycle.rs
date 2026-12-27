@@ -161,6 +161,12 @@ impl LifecycleManager {
                 EngineHealth::Offline,
                 format!("LM Studio runs on port {other}, but GLASSROOM looks on {port}. In LM Studio, set it back to {port} under Developer > Server Settings."),
             );
+        } else if self.managed_server_started.load(Ordering::SeqCst) {
+            // Server claims running on our port, yet HTTP ping was silent — bounce our managed server.
+            tracing::warn!("Managed LM Studio server on port {port} appears wedged; restarting");
+            let _ = lms_run(&lms, &["server", "stop"]).await;
+            let port_str = port.to_string();
+            let _ = lms_run(&lms, &["server", "start", "--port", &port_str]).await;
         }
 
         let give_up = Instant::now() + self.start_wait;
@@ -235,7 +241,7 @@ fn is_running(status: &Option<serde_json::Value>) -> bool {
 }
 
 async fn lms_run(lms: &Path, args: &[&str]) -> bool {
-    let run = Command::new(lms).args(args).status();
+    let run = Command::new(lms).args(args).kill_on_drop(true).status();
     matches!(
         tokio::time::timeout(Duration::from_secs(8), run).await,
         Ok(Ok(status)) if status.success()
@@ -263,6 +269,33 @@ fn parse_url_port(base_url: &str) -> Option<u16> {
     port_str.parse::<u16>().ok()
 }
 
+/// Asks an already-running GLASSROOM instance to show and focus its window via the localhost
+/// control endpoint. Returns `true` if the running instance acknowledged (<250ms).
+pub fn try_focus_running_instance() -> bool {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+
+    let port = crate::config::AppConfig::saved_mcp_port();
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(200)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+    let req = format!(
+        "POST /app/focus HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 64];
+    let Ok(n) = stream.read(&mut buf) else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&buf[..n]);
+    head.contains("200 OK")
+}
+
 /// Takes the one-instance lock beside the database. The lock belongs to the open file, so macOS
 /// releases it even after a crash. Waits a few seconds in case a previous copy is still quitting.
 pub fn acquire_instance_lock() -> anyhow::Result<std::fs::File> {
@@ -270,6 +303,24 @@ pub fn acquire_instance_lock() -> anyhow::Result<std::fs::File> {
         &crate::config::AppConfig::app_support_dir().join("instance.lock"),
         std::time::Duration::from_secs(6),
     )
+}
+
+/// Non-blocking single-instance lock check (used before deciding whether to focus an existing copy).
+pub fn try_acquire_instance_lock_now() -> anyhow::Result<Option<std::fs::File>> {
+    let path = crate::config::AppConfig::app_support_dir().join("instance.lock");
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(err)) => Err(err.into()),
+    }
 }
 
 fn lock_file(path: &std::path::Path, wait: std::time::Duration) -> anyhow::Result<std::fs::File> {

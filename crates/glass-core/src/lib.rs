@@ -123,6 +123,8 @@ pub struct GlassCore {
     warmed: Mutex<Option<String>>,
     /// Kept beside the database, so a test or second instance never writes the user's real settings.
     config_path: PathBuf,
+    /// Signals the Tauri shell to bring the window to the front (e.g., second instance launch).
+    focus_tx: tokio::sync::broadcast::Sender<()>,
 }
 
 const TRUSTED_REPOS_KEY: &str = "trustedRepos";
@@ -209,6 +211,7 @@ impl GlassCore {
             downloads: Mutex::new(HashSet::new()),
             warmed: Mutex::new(None),
             config_path: db_path.with_file_name("config.json"),
+            focus_tx: tokio::sync::broadcast::channel(8).0,
         });
 
         // The mute button is saved as UI state; apply it before anything can speak
@@ -221,6 +224,14 @@ impl GlassCore {
         // Weak ref avoids an Arc cycle between GlassCore and VoiceDirector observer
         core.voice.spawn_cockpit_observer(Arc::downgrade(&core));
         Ok(core)
+    }
+
+    pub fn request_focus(&self) {
+        let _ = self.focus_tx.send(());
+    }
+
+    pub fn subscribe_focus(&self) -> tokio::sync::broadcast::Receiver<()> {
+        self.focus_tx.subscribe()
     }
 
     pub async fn active_provider(&self) -> Arc<dyn InferenceProvider> {
@@ -1439,6 +1450,8 @@ impl GlassCore {
         idle.sort_by(|a, b| b.loaded_total_gb().total_cmp(&a.loaded_total_gb()));
 
         if step == PressureStep::Unload {
+            // Drop cached Whisper Metal context first (reloads in <300ms from APFS page cache)
+            self.voice.evict_stt_cache();
             // A load in progress frees what it needs itself
             let Ok(_no_load) = self.model_load_lock.try_lock() else {
                 return;

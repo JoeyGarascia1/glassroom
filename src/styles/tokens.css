@@ -237,6 +237,7 @@
 /* macOS Accessibility: Increase Contrast */
 @media (prefers-contrast: more) {
   :root {
+    --veil: 100%;
     --bg-canvas: #ffffff;
     --bg-sidebar: #ffffff;
     --bg-drawer: #ffffff;

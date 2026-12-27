@@ -187,7 +187,7 @@ If the file already lists other servers, add only the `glassroom` entry inside t
 
 ## 5. Antigravity
 
-Add to `~/.gemini/config/mcp_config.json`:
+Add to `~/.gemini/antigravity/mcp_config.json`:
 
 ```json
 {

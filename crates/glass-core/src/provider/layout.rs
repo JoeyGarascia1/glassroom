@@ -57,7 +57,7 @@ fn moved_models(lm_home: &Path) -> Option<PathBuf> {
     Some(PathBuf::from(settings.get("downloadsFolder")?.as_str()?))
 }
 
-fn lm_home() -> Option<PathBuf> {
+pub(crate) fn lm_home() -> Option<PathBuf> {
     let home = dirs::home_dir()?;
     let pointer = std::fs::read_to_string(home.join(".lmstudio-home-pointer"));
     Some(pointer.map_or_else(|_| home.join(".lmstudio"), |p| PathBuf::from(p.trim())))

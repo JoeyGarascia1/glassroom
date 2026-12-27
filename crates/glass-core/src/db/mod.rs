@@ -19,7 +19,7 @@ use tokio::task::AbortHandle;
 const SCHEMA_SQL: &str = include_str!("schema.sql");
 
 /// Raise this with every migration, so a backup is made first.
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
 
 /// What an answer says that was cut off because the app stopped.
 pub const INTERRUPTED: &str = "GLASSROOM closed before this answer was finished.";
@@ -243,7 +243,10 @@ impl Database {
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
-            .foreign_keys(true);
+            .foreign_keys(true)
+            .busy_timeout(std::time::Duration::from_secs(5))
+            .pragma("cache_size", "-32000")
+            .pragma("temp_store", "MEMORY");
 
         let pool = SqlitePoolOptions::new()
             .max_connections(8)
@@ -347,6 +350,63 @@ impl Database {
                 add_column(&pool, "test_cases", column).await?;
             }
             sqlx::query("PRAGMA user_version = 8").execute(&pool).await?;
+        }
+
+        if user_version < 9 {
+            // Full-text search tables (FTS5) + triggers + expression/composite indexes for fast
+            // history search and job_id lookup at scale on 128 GB Macs.
+            let stmts = [
+                r#"CREATE VIRTUAL TABLE IF NOT EXISTS chats_fts USING fts5(
+                    chat_id UNINDEXED, title, model_id, origin, sender_label,
+                    tokenize='unicode61 remove_diacritics 2'
+                )"#,
+                r#"CREATE VIRTUAL TABLE IF NOT EXISTS blocks_fts USING fts5(
+                    block_id UNINDEXED, chat_id UNINDEXED, content,
+                    tokenize='unicode61 remove_diacritics 2'
+                )"#,
+                r#"CREATE TRIGGER IF NOT EXISTS chats_fts_ai AFTER INSERT ON chats BEGIN
+                    INSERT INTO chats_fts(chat_id, title, model_id, origin, sender_label)
+                    VALUES (new.id, new.title, new.model_id, new.origin, COALESCE(new.sender_label, ''));
+                END"#,
+                r#"CREATE TRIGGER IF NOT EXISTS chats_fts_ad AFTER DELETE ON chats BEGIN
+                    DELETE FROM chats_fts WHERE chat_id = old.id;
+                END"#,
+                r#"CREATE TRIGGER IF NOT EXISTS chats_fts_au AFTER UPDATE OF title, model_id, origin, sender_label ON chats BEGIN
+                    DELETE FROM chats_fts WHERE chat_id = old.id;
+                    INSERT INTO chats_fts(chat_id, title, model_id, origin, sender_label)
+                    VALUES (new.id, new.title, new.model_id, new.origin, COALESCE(new.sender_label, ''));
+                END"#,
+                r#"CREATE TRIGGER IF NOT EXISTS blocks_fts_ai AFTER INSERT ON message_blocks
+                WHEN new.block_type = 'text' BEGIN
+                    INSERT INTO blocks_fts(block_id, chat_id, content)
+                    SELECT new.id, m.chat_id, new.content FROM messages m WHERE m.id = new.message_id;
+                END"#,
+                r#"CREATE TRIGGER IF NOT EXISTS blocks_fts_ad AFTER DELETE ON message_blocks
+                WHEN old.block_type = 'text' BEGIN
+                    DELETE FROM blocks_fts WHERE block_id = old.id;
+                END"#,
+                r#"CREATE TRIGGER IF NOT EXISTS blocks_fts_au AFTER UPDATE OF content ON message_blocks
+                WHEN new.block_type = 'text' BEGIN
+                    DELETE FROM blocks_fts WHERE block_id = old.id;
+                    INSERT INTO blocks_fts(block_id, chat_id, content)
+                    SELECT new.id, m.chat_id, new.content FROM messages m WHERE m.id = new.message_id;
+                END"#,
+                "DELETE FROM chats_fts",
+                r#"INSERT INTO chats_fts(chat_id, title, model_id, origin, sender_label)
+                   SELECT id, title, model_id, origin, COALESCE(sender_label, '') FROM chats"#,
+                "DELETE FROM blocks_fts",
+                r#"INSERT INTO blocks_fts(block_id, chat_id, content)
+                   SELECT b.id, m.chat_id, b.content
+                   FROM message_blocks b JOIN messages m ON m.id = b.message_id
+                   WHERE b.block_type = 'text'"#,
+                r#"CREATE INDEX IF NOT EXISTS idx_blocks_job_id
+                   ON message_blocks (json_extract(metadata_json, '$.job_id'))
+                   WHERE json_extract(metadata_json, '$.job_id') IS NOT NULL"#,
+            ];
+            for stmt in stmts {
+                sqlx::query(stmt).execute(&pool).await?;
+            }
+            sqlx::query("PRAGMA user_version = 9").execute(&pool).await?;
         }
 
         Ok(Self {
@@ -639,11 +699,46 @@ impl Database {
     }
 
     /// Searches every chat (not just the loaded page) by title, model, sender and message text.
+    /// Uses FTS5 prefix indexing for instant search across large histories, falling back to `LIKE`
+    /// for punctuation-only symbol queries.
     pub async fn search_chats(&self, query: &str) -> Result<Vec<ChatRecord>> {
         let q = query.trim();
         if q.is_empty() {
             return self.list_chats().await;
         }
+        let is_plain_words = q
+            .chars()
+            .all(|c| c.is_alphanumeric() || c.is_whitespace() || c == '-');
+        let fts_tokens: Vec<String> = if is_plain_words {
+            q.split(|c: char| !c.is_alphanumeric())
+                .filter(|t| !t.is_empty())
+                .map(|t| format!("\"{}\"*", t.replace('"', "\"\"")))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        if !fts_tokens.is_empty() {
+            let fts_query = fts_tokens.join(" ");
+            if let Ok(rows) = sqlx::query(
+                r#"
+                SELECT c.id, c.title, c.origin, c.sender_label, c.folder_id, c.model_id, c.lm_response_id, c.status, c.created_at, c.updated_at
+                FROM chats c
+                WHERE c.id IN (SELECT chat_id FROM chats_fts WHERE chats_fts MATCH ?1)
+                   OR c.id IN (SELECT chat_id FROM blocks_fts WHERE blocks_fts MATCH ?1)
+                ORDER BY c.updated_at DESC, c.id
+                LIMIT ?2
+                "#,
+            )
+            .bind(&fts_query)
+            .bind(CHAT_PAGE_SIZE)
+            .fetch_all(&self.pool)
+            .await
+            {
+                return Ok(rows.iter().map(row_to_chat).collect());
+            }
+        }
+
         let escaped = q
             .replace('\\', "\\\\")
             .replace('%', "\\%")

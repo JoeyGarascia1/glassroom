@@ -1,6 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
-import { useGlassGlare } from "../../hooks/useGlassGlare";
 import { defaultContext, neededGb } from "../../lib/memory";
 import {
   isBusyStatus,
@@ -212,7 +211,6 @@ export const Sidebar: React.FC = () => {
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const searchRef = useRef<HTMLInputElement | null>(null);
-  const sidebarGlare = useGlassGlare();
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -602,8 +600,6 @@ export const Sidebar: React.FC = () => {
       <aside
         className="mission-sidebar"
         aria-label="Mission control sidebar"
-        onMouseMove={sidebarGlare.onMouseMove}
-        onMouseLeave={sidebarGlare.onMouseLeave}
       >
         {/* Top-Left Voice Director Dock */}
         <div

@@ -357,6 +357,7 @@ pub fn apply_shell_settings(app: &AppHandle, config: &AppConfig) {
         if let Err(err) = window.set_always_on_top(config.always_on_top) {
             tracing::warn!("Could not change float on top: {err}");
         }
+        crate::window::apply_spaces_behavior(&window, config.always_on_top);
     }
     tray::set_visible(app, config.menu_bar_icon);
 

@@ -69,17 +69,27 @@ export const Stage: React.FC = () => {
     // On a narrow window the panes are stacked, so the divider moves up and down
     const stacked = window.getComputedStyle(container).flexDirection === "column";
     let latestRatio = splitRatio;
+    let rafId: number | null = null;
 
     const onMove = (moveEvt: PointerEvent) => {
       const rel = stacked
         ? (moveEvt.clientY - rect.top) / Math.max(1, rect.height)
         : (moveEvt.clientX - rect.left) / Math.max(1, rect.width);
       latestRatio = Math.max(0.14, Math.min(0.86, rel));
-      // Update CSS custom property directly during drag (0 React re-renders per frame!)
-      container.style.setProperty("--split-pct", `${(latestRatio * 100).toFixed(2)}%`);
+      if (rafId === null) {
+        rafId = requestAnimationFrame(() => {
+          rafId = null;
+          // Update CSS custom property once per ProMotion frame (0 React re-renders!)
+          container.style.setProperty("--split-pct", `${(latestRatio * 100).toFixed(2)}%`);
+        });
+      }
     };
 
     const onUp = (upEvt: PointerEvent) => {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
       if (handleEl.hasPointerCapture(upEvt.pointerId)) {
         handleEl.releasePointerCapture(upEvt.pointerId);
       }
@@ -375,11 +385,27 @@ export const Stage: React.FC = () => {
         <div
           className={`split-drag-handle ${draggingSplit ? "active" : ""}`}
           role="separator"
+          tabIndex={0}
           aria-orientation="vertical"
-          aria-label="Drag to resize split panes (double-click for 50/50)"
+          aria-valuemin={14}
+          aria-valuemax={86}
+          aria-valuenow={Math.round(splitRatio * 100)}
+          aria-label="Resize split panes (drag or use arrow keys, double-click or press 0 for 50/50)"
           title="Drag to focus one view · Double-click for 50/50"
           onPointerDown={startSplitDrag}
           onDoubleClick={() => setSplitRatio(0.5, true)}
+          onKeyDown={(e) => {
+            if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
+              e.preventDefault();
+              setSplitRatio(Math.max(0.14, splitRatio - 0.04), true);
+            } else if (e.key === "ArrowRight" || e.key === "ArrowDown") {
+              e.preventDefault();
+              setSplitRatio(Math.min(0.86, splitRatio + 0.04), true);
+            } else if (e.key === "0" || e.key === "Enter") {
+              e.preventDefault();
+              setSplitRatio(0.5, true);
+            }
+          }}
         >
           <span className="split-drag-pill" />
         </div>

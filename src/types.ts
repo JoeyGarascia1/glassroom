@@ -146,6 +146,8 @@ export interface MemorySnapshot {
   pressure_level: "nominal" | "warn" | "critical" | string;
   pressure_pct: number;
   pressure_history: number[];
+  gpu_wired_limit_gb?: number;
+  gpu_wired_limit_custom?: boolean;
 }
 
 export interface MemoryConsumer {
