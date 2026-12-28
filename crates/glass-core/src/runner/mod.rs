@@ -211,6 +211,8 @@ pub struct JobStatusSnapshot {
     pub queue_position: Option<usize>,
     /// Set while the job waits and the Mac is short of memory
     pub short_of_memory: Option<MemoryState>,
+    /// The job waits until its model has written the user's own answer
+    pub waits_for_user: bool,
     /// Live prompt-reading percentage (0..=100) while LM Studio prefills a long prompt
     pub reading_pct: Option<u8>,
     pub created_at: Option<String>,
@@ -304,6 +306,7 @@ impl JobRecord {
             short_of_memory: queue_position
                 .map(|_| admission.memory())
                 .filter(|m| *m != MemoryState::Enough),
+            waits_for_user: self.ticket.is_some_and(|t| admission.waits_for_person(t)),
             reading_pct: self.reading_pct,
             created_at: Some(self.created_at.clone()),
             user_followup: None,
@@ -1702,6 +1705,7 @@ fn stored_job(detail: &ChatDetail, at: usize) -> JobStatusSnapshot {
         cancelled_by: about["cancelled_by"].as_str().map(ToString::to_string),
         queue_position: None,
         short_of_memory: None,
+        waits_for_user: false,
         reading_pct: None,
         created_at: Some(prompt.created_at.clone()),
         user_followup: None,

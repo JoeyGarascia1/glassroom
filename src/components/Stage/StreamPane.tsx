@@ -633,14 +633,16 @@ export const StreamPane: React.FC<StreamPaneProps> = React.memo(({ chatId, isSpl
   const shortOfMemory = useCockpitStore(
     (s) => !!s.memory && !s.memory.is_mock_budget && s.memory.pressure_level !== "nominal"
   );
-  // Some models take one chat at a time, see `ModelInfo.one_job`
+  // Some models take one chat at a time, see `ModelInfo.one_job`. And no agent's task starts on a
+  // model that is writing the user's own answer
   const modelBusy = useCockpitStore((s) => {
     const own = s.chats.find((c) => c.id === chatId);
-    return (
-      own?.status === "queued" &&
-      !!s.models.find((m) => m.id === own.model_id)?.one_job &&
-      s.chats.some((c) => c.id !== chatId && c.model_id === own.model_id && isLiveStatus(c.status))
+    if (own?.status !== "queued") return null;
+    const others = s.chats.filter(
+      (c) => c.id !== chatId && c.model_id === own.model_id && isLiveStatus(c.status)
     );
+    if (own.origin !== "me" && others.some((c) => c.origin === "me")) return "yours";
+    return others.length > 0 && s.models.find((m) => m.id === own.model_id)?.one_job ? "other" : null;
   });
   // The list entry follows every status event; the copy inside `detail` can be older
   const chat = chatSummary ?? detail?.chat;
@@ -668,9 +670,11 @@ export const StreamPane: React.FC<StreamPaneProps> = React.memo(({ chatId, isSpl
     : queued
       ? shortOfMemory
         ? "Waiting until more memory is free"
-        : modelBusy
-          ? `Waiting for the other chat with ${modelName}`
-          : "Waiting for a free slot"
+        : modelBusy === "yours"
+          ? `Waiting until your own answer from ${modelName} is done`
+          : modelBusy
+            ? `Waiting for the other chat with ${modelName}`
+            : "Waiting for a free slot"
       : model?.state === "loading"
         ? `Loading ${modelName} into memory`
         : `Preparing ${modelName}`;

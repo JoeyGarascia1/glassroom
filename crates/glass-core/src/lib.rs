@@ -803,14 +803,21 @@ impl GlassCore {
             ));
         }
         if required_gb > snap.free_for_models_gb {
+            let free = snap.free_for_models_gb;
             let could_free: f64 = others.iter().map(ModelInfo::loaded_total_gb).sum();
-            let hint = if required_gb > snap.free_for_models_gb + could_free {
+            let smaller = |limit_gb| smaller_setting(cfg, target, ctx, limit_gb);
+            let hint = if required_gb <= free + could_free {
+                let or = smaller(free).map(|change| format!(" Beside it, {change}"));
+                format!("Unload {names} first.{}", or.unwrap_or_default())
+            } else if let Some(change) = smaller(free) {
+                format!("Here {change}")
+            } else if let Some(change) = smaller(free + could_free) {
+                format!("Unload {names} first. Then {change}")
+            } else {
                 format!(
                     "Close other apps, pick a smaller model, or lower “How much a chat can hold” or “Chats running at once” in Settings. Models may use {:.0} GB of this Mac's {:.0} GB.",
                     profile.metal_budget_gb, snap.total_system_gb
                 )
-            } else {
-                format!("Unload {names} first.")
             };
             let chats = match target.parallel_jobs {
                 0 | 1 => String::new(),
@@ -1048,6 +1055,23 @@ impl GlassCore {
         let cfg = self.config.read().await.clone();
         let models = self.list_models().await.unwrap_or_default();
         sample_memory_breakdown_async(cfg, models).await
+    }
+
+    /// Searches the Model Shop, and says of each model what it would need here with its chats and
+    /// whether it is installed.
+    pub async fn search_model_shop(
+        &self,
+        source: &str,
+        query: Option<&str>,
+        newest: bool,
+    ) -> Result<Vec<shop::ShopModelItem>> {
+        let mut items = shop::search_model_shop(source, query, newest).await?;
+        shop::read_layouts(&items).await;
+        let cfg = self.config.read().await.clone();
+        for item in &mut items {
+            size_up(item, &cfg);
+        }
+        Ok(items)
     }
 
     /// Starts a model download and returns immediately. Progress and completion arrive as
@@ -1597,6 +1621,44 @@ fn required_gb(model: &ModelInfo, ctx: u32) -> f64 {
     ((model.size_gb + model.kv_cache_gb(ctx)) * 10.0).round() / 10.0
 }
 
+/// The smallest change of one setting that lets `model` fit in `limit_gb`: fewer chats at once, or
+/// shorter ones. The end of a sentence.
+fn smaller_setting(cfg: &AppConfig, model: &ModelInfo, ctx: u32, limit_gb: f64) -> Option<String> {
+    /// A chat that holds less is of little use
+    const LEAST_CONTEXT: u32 = 8192;
+    let fewer = (1..model.parallel_jobs.max(1)).rev().find(|&jobs| {
+        required_gb(&ModelInfo { parallel_jobs: jobs, ..model.clone() }, ctx) <= limit_gb
+    });
+    let shorter = (LEAST_CONTEXT / 1024..ctx.div_ceil(1024))
+        .rev()
+        .map(|k| k * 1024)
+        .find(|&ctx| required_gb(model, ctx) <= limit_gb);
+    let mut ways = Vec::new();
+    ways.extend(fewer.map(|jobs| format!("“Chats running at once” set to {jobs}")));
+    ways.extend(shorter.map(|ctx| match roles::context_length_for(cfg, &model.id) {
+        Some(_) => format!("the context of its role under Models set to {}K or less", ctx / 1024),
+        None => format!("“How much a chat can hold” set to {ctx}"),
+    }));
+    (!ways.is_empty()).then(|| format!("it would fit with {}.", ways.join(", or with ")))
+}
+
+/// Notes on a model of the shop what it would need here, with the settings as they are.
+fn size_up(item: &mut shop::ShopModelItem, cfg: &AppConfig) {
+    let profile = cfg.current_profile();
+    let mut model = shop::as_installed(item);
+    model.settle_jobs(profile.max_concurrent_streams);
+    let ctx = profile.default_context_length.min(model.max_context_length).max(1024);
+    item.max_context_length = model.max_context_length;
+    item.needed_gb = required_gb(&model, ctx);
+    item.fits_with = (item.needed_gb > profile.metal_budget_gb)
+        .then(|| smaller_setting(cfg, &model, ctx, profile.metal_budget_gb))
+        .flatten();
+    // The size is rounded to 0.1 GB, which is a lot for a very small model
+    let bytes = ((item.estimated_size_gb - 0.05).max(0.0) * 1024f64.powi(3)) as u64;
+    item.installed = cfg.provider_mode == ProviderMode::Live
+        && provider::layout::is_installed(&item.id, item.size_is_exact.then_some(bytes));
+}
+
 fn loaded<'a>(models: &'a [ModelInfo], id: &str) -> Option<&'a ModelInfo> {
     models
         .iter()
@@ -1614,6 +1676,72 @@ fn api_error(body: &serde_json::Value, status: reqwest::StatusCode) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Granite 4.2 30B with 4 bits, as published: small files, but 256 KB for every token.
+    fn granite() -> ModelInfo {
+        let item: shop::ShopModelItem = serde_json::from_value(serde_json::json!({
+            "id": "lmstudio-community/granite-4.2-30b-MLX-4bit", "display_name": "Granite",
+            "author": "lmstudio-community", "source": "lmstudio-community", "family": "other",
+            "quantization": "MLX 4-bit", "format": "mlx", "estimated_size_gb": 15.3,
+            "max_context_length": 131_072, "downloads": 0, "likes": 0, "url": "", "summary": "",
+        }))
+        .unwrap();
+        let mut model = shop::as_installed(&item);
+        (model.kv_bytes_per_token, model.kv_fixed_bytes) = (262_144, 0);
+        (model.read_bytes_per_token, model.pile_bytes_per_token, model.one_job) = (0, 0, false);
+        model.settle_jobs(3);
+        model
+    }
+
+    #[test]
+    fn a_refusal_names_the_setting_that_would_do() {
+        let mut cfg = AppConfig::default();
+        let model = granite();
+        assert!((104.0..105.0).contains(&required_gb(&model, 65_536)));
+        let change = smaller_setting(&cfg, &model, 65_536, 96.0).unwrap();
+        assert_eq!(
+            change,
+            "it would fit with “Chats running at once” set to 2, or with “How much a chat can hold” set to 58368."
+        );
+        // What it names does fit, and one step more doesn't
+        assert!(required_gb(&model, 58_368) <= 96.0 && required_gb(&model, 59_392) > 96.0);
+        let fewer = ModelInfo { parallel_jobs: 2, ..model.clone() };
+        assert!(required_gb(&fewer, 65_536) <= 96.0);
+
+        // A role can have a context of its own, and then the setting for all others does nothing
+        let role = roles::RoleModel { model: model.id.clone(), reasoning: None, context_length: Some(65_536) };
+        cfg.main_model.now = Some(role);
+        let change = smaller_setting(&cfg, &model, 65_536, 96.0).unwrap();
+        assert!(change.contains("its role under Models set to 57K or less"), "{change}");
+
+        // Too large whatever is set, and nothing to make smaller
+        assert_eq!(smaller_setting(&cfg, &model, 65_536, 15.0), None);
+        let alone = ModelInfo { parallel_jobs: 1, ..model };
+        assert_eq!(smaller_setting(&cfg, &alone, 8192, 10.0), None);
+    }
+
+    #[test]
+    fn the_shop_counts_the_chats_too() {
+        let mut cfg = AppConfig::default();
+        cfg.apply_host(128.0, true);
+        let mut item: shop::ShopModelItem = serde_json::from_value(serde_json::json!({
+            "id": "someone/Model-30b-MLX-4bit", "display_name": "Model", "author": "someone",
+            "source": "huggingface", "family": "other", "quantization": "MLX 4-bit", "format": "mlx",
+            "estimated_size_gb": 15.3, "max_context_length": 131_072, "downloads": 0, "likes": 0,
+            "url": "", "summary": "",
+        }))
+        .unwrap();
+        size_up(&mut item, &cfg);
+        assert!(item.needed_gb > 20.0 && !item.installed, "{item:?}");
+        let three = item.needed_gb;
+        cfg.profiles.get_mut(&cfg.active_profile).unwrap().max_concurrent_streams = 1;
+        size_up(&mut item, &cfg);
+        assert!(item.needed_gb < three && item.fits_with.is_none());
+        // Larger than its memory however short the chats are
+        item.estimated_size_gb = 200.0;
+        size_up(&mut item, &cfg);
+        assert!(item.needed_gb > 200.0 && item.fits_with.is_none());
+    }
 
     #[tokio::test]
     async fn one_missed_deadline_does_not_empty_the_model_list() {

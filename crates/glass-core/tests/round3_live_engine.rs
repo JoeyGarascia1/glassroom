@@ -330,6 +330,9 @@ async fn downloads_report_progress_and_completion() {
         likes: 0,
         url: "https://huggingface.co/lmstudio-community/New-Model".into(),
         summary: String::new(),
+        needed_gb: 0.0,
+        fits_with: None,
+        installed: false,
     };
     r.core.download_shop_model(item.clone()).await.unwrap();
     assert!(

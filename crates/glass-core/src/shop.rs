@@ -1,11 +1,14 @@
 //! The Model Shop: models on Hugging Face that LM Studio can download.
 
+use crate::provider::layout::{self, ContextLayout};
 use crate::provider::{ModelFamily, ModelInfo, ModelState};
 use anyhow::{Context, Result, bail};
+use futures::StreamExt;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::sync::LazyLock;
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::Duration;
 
 const HUGGING_FACE: &str = "https://huggingface.co";
@@ -35,6 +38,61 @@ pub struct ShopModelItem {
     pub likes: u64,
     pub url: String,
     pub summary: String,
+    /// Memory for the model and its chats, with the settings as they are
+    #[serde(default)]
+    pub needed_gb: f64,
+    /// Which smaller setting would let it fit, if it doesn't at all
+    #[serde(default)]
+    pub fits_with: Option<String>,
+    #[serde(default)]
+    pub installed: bool,
+}
+
+/// What a model's published `config.json` says: its layout and its longest context.
+type Published = (Option<ContextLayout>, Option<u32>);
+
+/// Kept until the app closes, because a published model hardly ever changes.
+static PUBLISHED: LazyLock<Mutex<HashMap<String, Published>>> = LazyLock::new(Mutex::default);
+
+fn published() -> MutexGuard<'static, HashMap<String, Published>> {
+    PUBLISHED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn client() -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder().timeout(Duration::from_secs(8)).user_agent("GLASSROOM/0.1").build()
+}
+
+/// Asks for the `config.json` of every MLX model in the list. Whichever isn't there after three
+/// seconds is estimated from the model's name, as for an installed model without one.
+pub async fn read_layouts(items: &[ShopModelItem]) {
+    let Ok(client) = client() else { return };
+    let unknown: Vec<String> = {
+        let known = published();
+        let mlx = items.iter().filter(|item| item.format == "mlx" && !known.contains_key(&item.id));
+        mlx.map(|item| item.id.clone()).collect()
+    };
+    let asking = futures::stream::iter(unknown).for_each_concurrent(12, |id| {
+        let client = &client;
+        async move {
+            let url = format!("{HUGGING_FACE}/{id}/raw/main/config.json");
+            let Ok(answer) = client.get(url).send().await else { return };
+            if !answer.status().is_success() {
+                return;
+            }
+            if let Ok(config) = answer.json::<Value>().await {
+                published().insert(id, layout::of_config(&config));
+            }
+        }
+    });
+    let _ = tokio::time::timeout(Duration::from_secs(3), asking).await;
+}
+
+/// The model as it would be here once it is downloaded.
+pub fn as_installed(item: &ShopModelItem) -> ModelInfo {
+    let (layout, longest) = published().get(&item.id).copied().unwrap_or_default();
+    let mut model = shop_item_to_model_info(item).with_layout(layout);
+    model.max_context_length = longest.unwrap_or(model.max_context_length);
+    model
 }
 
 /// Models on Hugging Face from LM Studio's or the MLX community, or MLX models from anyone.
@@ -43,11 +101,7 @@ pub async fn search_model_shop(
     query: Option<&str>,
     newest: bool,
 ) -> Result<Vec<ShopModelItem>> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(8))
-        .user_agent("GLASSROOM/0.1")
-        .build()?;
-    let answer = client
+    let answer = client()?
         .get(format!("{HUGGING_FACE}/api/models"))
         .query(&request(source, query, newest))
         .send()
@@ -114,6 +168,9 @@ fn parse(model: &Value, source: &str) -> Option<ShopModelItem> {
         max_context_length: model["gguf"]["context_length"].as_u64().map_or(131_072, |n| n as u32),
         downloads: model["downloads"].as_u64().unwrap_or(0),
         likes: model["likes"].as_u64().unwrap_or(0),
+        needed_gb: 0.0,
+        fits_with: None,
+        installed: false,
         id,
     })
 }
@@ -295,6 +352,10 @@ mod tests {
                 let found = search_model_shop(source, Some("qwen"), newest).await.unwrap();
                 let exact = found.iter().filter(|m| m.size_is_exact).count();
                 assert!(found.len() > 5 && exact * 3 > found.len(), "{source}: {exact} of {}", found.len());
+                read_layouts(&found).await;
+                let mlx: Vec<_> = found.iter().filter(|m| m.format == "mlx").map(as_installed).collect();
+                let known = mlx.iter().filter(|m| m.layout_known).count();
+                assert!(known * 2 >= mlx.len(), "{source}: the layout of {known} of {}", mlx.len());
             }
         }
     }

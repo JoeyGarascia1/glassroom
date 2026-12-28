@@ -41,6 +41,7 @@ http://127.0.0.1:8420/mcp
 
 - **Why 45 seconds:** many MCP clients give up on a tool call after about 60 seconds, then retry and create duplicate jobs. Claude Code can wait up to 30 minutes, because GLASSROOM sends it a sign of life every 20 seconds. Clients that support MCP tasks get a task and follow it themselves.
 - **Extra jobs wait in line.** Agents can use all but one of the parallel runs, so one stays free for your own chats. Other jobs start by themselves when a run ends.
+- **Your own answer goes first.** While a model writes an answer for you, new jobs for that model wait, because reading a long file would slow your answer to a crawl. Jobs for other models start meanwhile, and one that is already running goes on. The `note` says so.
 - **Some models take one job at a time.** With two at once, LM Studio would fill the memory. `list_local_models` marks them with `one_job_at_a_time`.
 - **Jobs also wait while your Mac is short of memory.** Then agents' jobs run one at a time, or not at all when it is almost out. The job's `note` says so. Your own chats start as always.
 - **After a crash of LM Studio's engine** an agent's job runs once more by itself. The `note` says so.
@@ -90,10 +91,10 @@ An agent saves tokens only if it doesn't have to read a file first. Share your p
 
 ## Tell agents when to use it
 
-Agents delegate more reliably with a standing rule. The **Connect an Agent** page has this one with a Copy button:
+Agents delegate more reliably with a standing rule. The **Connect an Agent** page has this one with a Copy button. It changed on 2026-12-28: if you copied an earlier one, replace it.
 
 ```text
-To read, search or summarise a large log, diff or document set you haven't read, give the file paths to the glassroom tools instead of reading it: what you read yourself is read again at every later step. Ask for a report of at most 150 words, with the lines it relies on quoted, each starting with `>`. Check a fact yourself before you build on it. Make code changes yourself. Don't delegate text you have already read.
+To summarise or explain long files you haven't read (from about 30 KB), to check them against a list, or to sort many entries by meaning, give the file paths to the glassroom tools instead of reading them: what you read yourself is read again at every later step. If grep or a script can answer, use that first, also for logs, and pass on only what is left. Put all questions about the same files into one task. Ask for the lines it relies on, each starting with `>`. Check a fact yourself before you build on it. Make code changes yourself. Don't delegate text you have already read.
 ```
 
 | Client | Where it goes |

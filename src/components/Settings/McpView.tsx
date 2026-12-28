@@ -16,7 +16,7 @@ const TOOLS = [
 
 /** For the client's own instructions: agents rarely delegate unless told when it pays off */
 const AGENT_RULE =
-  "To read, search or summarise a large log, diff or document set you haven't read, give the file paths to the glassroom tools instead of reading it: what you read yourself is read again at every later step. Ask for a report of at most 150 words, with the lines it relies on quoted, each starting with `>`. Check a fact yourself before you build on it. Make code changes yourself. Don't delegate text you have already read.";
+  "To summarise or explain long files you haven't read (from about 30 KB), to check them against a list, or to sort many entries by meaning, give the file paths to the glassroom tools instead of reading them: what you read yourself is read again at every later step. If grep or a script can answer, use that first, also for logs, and pass on only what is left. Put all questions about the same files into one task. Ask for the lines it relies on, each starting with `>`. Check a fact yourself before you build on it. Make code changes yourself. Don't delegate text you have already read.";
 
 const CLAUDE_CODE_ALLOW = JSON.stringify(
   { permissions: { allow: ["mcp__glassroom__*"] } },

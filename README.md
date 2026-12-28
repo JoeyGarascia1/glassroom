@@ -39,7 +39,7 @@ A frontier model reads a 40,000-token log at every step that follows. A local mo
 **For your agents**
 - **Files by path.** The agent names a file in a folder you share. The local model reads it, and only its answer goes back.
 - **Checked quotes.** Quoted lines are looked up in the file, so the agent knows which ones are real.
-- **A queue.** Agents get every slot but one, so your own chat always starts. When macOS runs short of memory, their jobs wait.
+- **A queue.** Agents get every slot but one, so your own chat always starts, and a model that is answering you takes no new jobs until it is done. When macOS runs short of memory, their jobs wait.
 
 **For your models**
 - **Checked before loading.** What a model needs is worked out from its own `config.json`, for the context and the number of chats at once. What doesn't fit isn't loaded.

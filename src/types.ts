@@ -185,6 +185,11 @@ export interface ShopModelItem {
   likes: number;
   url: string;
   summary: string;
+  /** Memory for the model and its chats, with the settings as they are */
+  needed_gb: number;
+  /** Which smaller setting would let it fit, if it doesn't at all */
+  fits_with?: string | null;
+  installed: boolean;
 }
 
 export interface HourlyActivityPoint {

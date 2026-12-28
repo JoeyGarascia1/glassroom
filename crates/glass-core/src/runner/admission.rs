@@ -4,6 +4,10 @@
 //! a slot is left for the person, and wait in line when theirs are taken. They also wait while the
 //! Mac is short of memory, because every job that runs beside another one needs more of it.
 //!
+//! An agent's job also waits while its model writes an answer for the person. The engine reads up to
+//! 2,048 tokens of a new prompt between two tokens of a running answer, so on a large model one long
+//! file slows that answer to a word every two seconds.
+//!
 //! Some models take one job at a time (`ContextLayout::one_job`). Everyone waits for those, the
 //! person at the front of the line.
 use super::awake::KeepAwake;
@@ -53,6 +57,8 @@ struct State {
     /// Models that take one job at a time, and those of them that have one
     one_job: HashSet<String>,
     taken: HashSet<String>,
+    /// The model of each run of the person's own that has a slot
+    persons: Vec<String>,
     waiting: VecDeque<Waiter>,
     next_ticket: u64,
     awake: KeepAwake,
@@ -62,8 +68,9 @@ struct State {
 /// What decides when a run may start.
 struct Run {
     agent: bool,
-    /// Its model, if that takes one job at a time
-    one_job: Option<String>,
+    model: String,
+    /// Its model takes one job at a time
+    one_job: bool,
 }
 
 struct Waiter {
@@ -90,21 +97,34 @@ impl State {
 
     fn may_start(&self, run: &Run) -> bool {
         let room = if run.agent { self.free_for_agents() > 0 } else { self.running < self.max };
-        room && !run.one_job.as_ref().is_some_and(|model| self.taken.contains(model))
+        room && !(run.one_job && self.taken.contains(&run.model)) && !self.person_first(run)
+    }
+
+    /// Whether this agent's job would slow down an answer the person is waiting for.
+    fn person_first(&self, run: &Run) -> bool {
+        run.agent && self.persons.contains(&run.model)
     }
 
     fn take_slot(&mut self, run: &Run) {
         self.running += 1;
         self.agents += usize::from(run.agent);
-        self.taken.extend(run.one_job.clone());
+        if run.one_job {
+            self.taken.insert(run.model.clone());
+        }
+        if !run.agent {
+            self.persons.push(run.model.clone());
+        }
         self.awake.set(true);
     }
 
     fn free_slot(&mut self, run: &Run) {
         self.running -= 1;
         self.agents -= usize::from(run.agent);
-        if let Some(model) = &run.one_job {
-            self.taken.remove(model);
+        if run.one_job {
+            self.taken.remove(&run.model);
+        }
+        if !run.agent && let Some(at) = self.persons.iter().position(|model| *model == run.model) {
+            self.persons.swap_remove(at);
         }
         self.awake.set(self.running > 0);
     }
@@ -192,6 +212,7 @@ impl Admission {
                 chats: HashSet::new(),
                 one_job: HashSet::new(),
                 taken: HashSet::new(),
+                persons: Vec::new(),
                 waiting: VecDeque::new(),
                 next_ticket: 0,
                 awake: KeepAwake::default(),
@@ -248,7 +269,7 @@ impl Admission {
                 "This chat is already running or waiting. Wait for it to finish or click Stop first."
             ));
         }
-        let run = Run { agent, one_job: s.one_job.get(model_id).cloned() };
+        let run = Run { agent, model: model_id.to_string(), one_job: s.one_job.contains(model_id) };
         // A slot may have come free that the next one in line hasn't taken yet
         let first = !agent || !s.waiting.iter().any(|w| s.may_start(&w.run));
         let (mut slot, mut ticket) = (None, None);
@@ -324,6 +345,13 @@ impl Admission {
             .map(|at| at + 1)
     }
 
+    /// Whether a waiting job could start if its model weren't writing an answer for the person.
+    pub fn waits_for_person(&self, ticket: u64) -> bool {
+        let s = self.lock();
+        let job = s.waiting.iter().find(|w| w.ticket == ticket);
+        s.free_for_agents() > 0 && job.is_some_and(|w| s.person_first(&w.run))
+    }
+
     /// For agents: how many jobs they may run at once, and how many would start right away.
     pub fn agent_slots(&self) -> (usize, usize) {
         let s = self.lock();
@@ -347,8 +375,9 @@ mod tests {
         assert_eq!(a.position(third.ticket().unwrap()), Some(1));
         assert_eq!(a.position(fourth.ticket().unwrap()), Some(2));
 
-        // The person still gets in, and only then is it full
-        let mine = a.admit(Some("mine"), false, "m").unwrap();
+        // The person still gets in, and only then is it full. With another model, because agents
+        // wait for the one that answers the person
+        let mine = a.admit(Some("mine"), false, "other").unwrap();
         assert!(a.admit(None, false, "m").is_err());
         assert!(a.admit(Some("mine"), true, "m").is_err());
 
@@ -443,6 +472,35 @@ mod tests {
         drop(held);
         assert_eq!(a.agent_slots(), (1, 1));
     }
+
+    #[tokio::test]
+    async fn agents_leave_a_model_alone_while_it_answers_the_person() {
+        let a = Admission::new(4);
+        // What already runs goes on
+        let before = a.admit(None, true, "main").unwrap();
+        let mine = a.admit(Some("mine"), false, "main").unwrap();
+        let also_mine = a.admit(Some("too"), false, "main").unwrap();
+        assert!(before.ticket().is_none() && mine.ticket().is_none() && also_mine.ticket().is_none());
+        let mut held = a.admit(None, true, "main").unwrap();
+        let ticket = held.ticket().unwrap();
+        assert!(a.waits_for_person(ticket));
+
+        // Another model takes jobs, also from behind in the line
+        let other = a.admit(None, true, "bulk").unwrap();
+        assert!(other.ticket().is_none());
+        assert!(!a.waits_for_person(ticket), "now it waits for a slot as well");
+        drop(other);
+
+        // Until the last of the person's answers is done
+        drop(mine);
+        assert!(a.waits_for_person(ticket));
+        drop(also_mine);
+        held.ready().await;
+        assert!(held.ticket().is_none() && !a.waits_for_person(ticket));
+        // The person never waits for an agent's job
+        assert!(a.admit(None, false, "main").unwrap().ticket().is_none());
+    }
+
     #[tokio::test]
     async fn some_models_take_one_job_at_a_time() {
         let a = Admission::new(4);

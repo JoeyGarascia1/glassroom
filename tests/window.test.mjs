@@ -760,6 +760,32 @@ test("the shop asks again for another sorting, and says when it can't", async ()
   assert.match(s().shopError, /can't be reached/);
 });
 
+test("the shop's badge counts the chats, not only the files", async () => {
+  const { shopFit } = await helper("memory");
+  const item = { estimated_size_gb: 15.3, size_is_exact: true, needed_gb: 104.4, fits_with: null };
+  const kind = (free, over = {}) => shopFit({ ...item, ...over }, free, 96).kind;
+  assert.equal(kind(96), "blocked");
+  assert.equal(kind(96, { fits_with: "it would fit with less." }), "warn");
+  assert.equal(kind(50, { needed_gb: 69.8 }), "warn");
+  assert.equal(kind(70, { needed_gb: 69.8 }), "fits");
+  assert.match(shopFit({ ...item, needed_gb: 20, size_is_exact: false }, 96, 96).label, /~20\.0 GB/);
+});
+
+test("the shop asks again once a setting has changed what fits", async () => {
+  const profile = { default_context_length: 65536, max_concurrent_streams: 3, metal_budget_gb: 96 };
+  const config = (over) => ({ active_profile: "p", profiles: { p: { ...profile, ...over } } });
+  answers = { searchModelShop: async () => [] };
+  store.setState({ config: config({}), shopQuery: "fit" });
+  const asked = () => calls.filter(([name]) => name === "searchModelShop").length;
+  const before = asked();
+  await store.getState().fetchModelShop();
+  await store.getState().fetchModelShop();
+  assert.equal(asked() - before, 1, "the second time it is known");
+  store.setState({ config: config({ max_concurrent_streams: 2 }) });
+  await store.getState().fetchModelShop();
+  assert.equal(asked() - before, 2);
+});
+
 test("a winner needs more than luck", () => {
   assert.deepEqual([5, 6, 8, 10, 12, 14, 16, 18, 20].map(winsNeeded), [null, 6, 8, 9, 10, 12, 13, 14, 15]);
 

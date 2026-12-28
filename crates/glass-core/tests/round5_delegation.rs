@@ -634,6 +634,39 @@ async fn jobs_wait_in_line_and_the_user_never_does() {
     assert_eq!(chat.unwrap().unwrap().status, "cancelled");
 }
 
+/// While a model writes the user's own answer, no agent's job starts on it, and the agent hears why.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_leaves_the_users_answer_its_pace() {
+    let r = Rig::new(4).await;
+    let mcp = Mcp::plain(&r.core).await;
+    let start = async |model: &str| {
+        mcp.ok("start_local_job", json!({"task": "t", "model": model})).await
+    };
+    let (_, mine) = r
+        .core
+        .start_chat_turn(StartTurnRequest {
+            origin: "me".into(),
+            model_id: "held".into(),
+            prompt: "Hi".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let waiting = start("held").await;
+    assert_eq!((&waiting["status"], &waiting["queue_position"]), (&json!("queued"), &json!(1)));
+    let note = waiting["note"].as_str().unwrap();
+    assert!(note.contains("the answer the user is reading") && note.contains("start by itself"), "{note}");
+    // Another model takes jobs meanwhile
+    let other = start("echo").await;
+    let wait = |job: &Value| json!({"job_id": job["job_id"], "wait_seconds": 5});
+    assert_eq!(mcp.ok("get_local_job_status", wait(&other)).await["status"], "completed");
+    assert_eq!(r.fake.chats.lock().unwrap().iter().filter(|c| c["model"] == "held").count(), 1);
+
+    r.fake.release.add_permits(2);
+    assert_eq!(mine.await.unwrap().status, "completed");
+    assert_eq!(mcp.ok("get_local_job_status", wait(&waiting)).await["status"], "completed");
+}
+
 /// While the Mac is short of memory, agents' jobs run one at a time and are told why.
 #[tokio::test(flavor = "multi_thread")]
 async fn agents_wait_while_memory_is_short() {
@@ -956,6 +989,7 @@ async fn tool_descriptions_stay_lean() {
     // The chat of the Claude desktop app sees only this, not the server's instructions
     let text = delegate.unwrap()["description"].as_str().unwrap();
     assert!(text.contains("files you haven't read") && text.contains("Don't use it for"), "{text}");
+    assert!(text.contains("about 30 KB") && text.contains("If grep or a script can answer"), "{text}");
 }
 
 /// Group B, item 13: an agent must know that nobody else has this answer.

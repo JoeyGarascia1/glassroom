@@ -43,6 +43,36 @@ pub fn of_installed(key: &str, size_bytes: u64) -> Option<ContextLayout> {
     )?)
 }
 
+/// The layout of a model that isn't installed, from its published `config.json`, and the longest
+/// context it can take.
+pub fn of_config(config: &Value) -> (Option<ContextLayout>, Option<u32>) {
+    let longest = config.get("text_config").unwrap_or(config).get("max_position_embeddings");
+    let longest = longest.and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok());
+    (parse(config), longest.filter(|n| *n > 0))
+}
+
+/// Whether LM Studio has all files of a repository on Hugging Face. It lists a model under a name
+/// of its own, but keeps the files in `<author>/<repository>`. `size_bytes` is what the weights
+/// should take, if that is known.
+pub fn is_installed(repository: &str, size_bytes: Option<u64>) -> bool {
+    models_dir().is_some_and(|models| has_files(&models, repository, size_bytes))
+}
+
+fn has_files(models: &Path, repository: &str, size_bytes: Option<u64>) -> bool {
+    let files = std::fs::read_dir(models.join(repository)).into_iter().flatten().flatten();
+    let (mut mlx, mut gguf) = (0, false);
+    for file in files {
+        let name = file.file_name().to_string_lossy().to_lowercase();
+        if name.ends_with(".safetensors") {
+            mlx += std::fs::metadata(file.path()).map_or(0, |m| m.len());
+        }
+        gguf |= name.ends_with(".gguf") && !name.contains("mmproj");
+    }
+    // A download that was broken off has only some of the weights. A GGUF repository offers several
+    // files, of which LM Studio takes one
+    gguf || (mlx > 0 && size_bytes.is_none_or(|whole| mlx >= whole / 100 * 95))
+}
+
 fn read_json(path: &Path) -> Option<Value> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
@@ -300,6 +330,29 @@ mod tests {
         std::fs::remove_dir(&drive).unwrap();
         assert_eq!(moved_models(&lm_home).filter(|folder| !folder.is_dir()), Some(drive));
         let _ = std::fs::remove_dir_all(&lm_home);
+    }
+
+    #[test]
+    fn a_model_of_the_shop_is_known_by_its_files() {
+        let root = std::env::temp_dir().join(format!("glassroom_{}", uuid::Uuid::new_v4()));
+        let id = "lmstudio-community/Qwen4-35B-A3B-MLX-4bit";
+        assert!(!has_files(&root, id, None));
+        let dir = root.join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), "{}").unwrap();
+        assert!(!has_files(&root, id, None), "no weights yet");
+        std::fs::write(dir.join("model-00001-of-00002.safetensors"), vec![0; 5_000]).unwrap();
+        assert!(!has_files(&root, id, Some(10_000)), "half of them");
+        std::fs::write(dir.join("model-00002-of-00002.safetensors"), vec![0; 4_900]).unwrap();
+        assert!(has_files(&root, id, Some(10_000)) && has_files(&root, id, None));
+
+        let gguf = root.join("someone/Model-GGUF");
+        std::fs::create_dir_all(&gguf).unwrap();
+        std::fs::write(gguf.join("mmproj-model.gguf"), "x").unwrap();
+        assert!(!has_files(&root, "someone/Model-GGUF", Some(10_000)), "only its eyes");
+        std::fs::write(gguf.join("Model-Q4_K_M.gguf"), "x").unwrap();
+        assert!(has_files(&root, "someone/Model-GGUF", Some(10_000)));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

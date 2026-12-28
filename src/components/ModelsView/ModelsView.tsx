@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { onActivate } from "../../lib/keys";
-import { defaultContext, neededGb } from "../../lib/memory";
+import { defaultContext, neededGb, shopFit } from "../../lib/memory";
 import { pinnedModels, useCockpitStore } from "../../store/useCockpitStore";
 import { IconClose, IconPin, IconRefresh, IconSearch } from "../Icons";
 import { ModelRoles } from "./ModelRoles";
@@ -309,9 +309,8 @@ export const ModelsView: React.FC = () => {
                 {visibleShopModels.map((item) => {
                   const dl = downloads[item.id];
                   const alreadyInstalled =
-                    dl?.status === "completed" || models.some((m) => m.id === item.id);
-                  const fitsTotal = item.estimated_size_gb + 1.0 <= totalRam * 0.78;
-                  const fitsFree = item.estimated_size_gb + 0.8 <= freeForModels;
+                    item.installed || dl?.status === "completed" || models.some((m) => m.id === item.id);
+                  const fit = shopFit(item, freeForModels, profile?.metal_budget_gb ?? totalRam * 0.75);
                   const isDownloading = dl?.status === "downloading" || dl?.status === "paused";
                   const pct =
                     dl && dl.total_bytes > 0
@@ -325,17 +324,10 @@ export const ModelsView: React.FC = () => {
                           {item.display_name}
                         </span>
                         <span
-                          className={`fit-badge ${fitsFree ? "fits" : fitsTotal ? "warn" : "blocked"}`}
-                          title={item.size_is_exact ? "Size of the files" : "Guessed from the name"}
+                          className={`fit-badge ${fit.kind}`}
+                          title={fit.why}
                         >
-                          {(() => {
-                            const sz = `${item.size_is_exact === false ? "~" : ""}${item.estimated_size_gb.toFixed(1)} GB`;
-                            return fitsFree
-                              ? `Fits · ${sz}`
-                              : fitsTotal
-                                ? `Unload to fit · ${sz}`
-                                : `Too large · ${sz}`;
-                          })()}
+                          {fit.label}
                         </span>
                       </div>
 
@@ -346,10 +338,18 @@ export const ModelsView: React.FC = () => {
                         {item.id}
                       </div>
                       <div className="stage-card-desc">{item.summary}</div>
+                      {item.fits_with && <div className="setting-hint">{fit.why}</div>}
 
                       <div className="shop-card-footer">
                         <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                           <span className="kbd-chip">{item.quantization}</span>
+                          <span
+                            className="kbd-chip"
+                            title={item.size_is_exact ? "Size of the files" : "Guessed from the name"}
+                          >
+                            {item.size_is_exact ? "" : "~"}
+                            {item.estimated_size_gb.toFixed(1)} GB
+                          </span>
                           <span className="kbd-chip">↓ {formatDownloads(item.downloads)}</span>
                           <span className="kbd-chip">♥ {item.likes}</span>
                         </div>
@@ -380,7 +380,7 @@ export const ModelsView: React.FC = () => {
                           </div>
                           <span>
                             {dl.total_bytes > 0
-                              ? `${(dl.downloaded_bytes / 1e9).toFixed(1)} of ${(dl.total_bytes / 1e9).toFixed(1)} GB`
+                              ? `${(dl.downloaded_bytes / 1024 ** 3).toFixed(1)} of ${(dl.total_bytes / 1024 ** 3).toFixed(1)} GB`
                               : "Asking LM Studio..."}
                           </span>
                         </div>

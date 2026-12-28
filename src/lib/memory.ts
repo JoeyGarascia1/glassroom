@@ -1,4 +1,4 @@
-import type { AppConfig, ModelInfo } from "../types";
+import type { AppConfig, ModelInfo, ShopModelItem } from "../types";
 
 const GIB = 1024 ** 3;
 /** What MLX leaves behind while it writes, in full contexts */
@@ -26,4 +26,15 @@ export function neededGb(model: ModelInfo, contextLength: number): number {
   const copies = model.format.toLowerCase() === "mlx" ? OLD_COPIES : 0;
   const old = copies * model.kv_bytes_per_token * contextLength;
   return round1(model.size_gb + round1((job * jobs + pile + old + once) / GIB));
+}
+
+/** How a model of the shop would fit here, chats included: now, once memory is free, with a smaller
+ *  setting, or not at all. */
+export function shopFit(item: ShopModelItem, freeGb: number, budgetGb: number): { kind: "fits" | "warn" | "blocked"; label: string; why: string } {
+  const need = `${item.size_is_exact ? "" : "~"}${item.needed_gb.toFixed(1)} GB`;
+  const why = "What it needs with its chats, as set in Settings";
+  if (item.needed_gb <= freeGb) return { kind: "fits", label: `Fits · needs ${need}`, why };
+  if (item.needed_gb <= budgetGb) return { kind: "warn", label: `Free memory first · needs ${need}`, why };
+  if (item.fits_with) return { kind: "warn", label: `Too large as set · needs ${need}`, why: `With its chats, ${item.fits_with}` };
+  return { kind: "blocked", label: `Too large · needs ${need}`, why };
 }

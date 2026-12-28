@@ -1225,8 +1225,11 @@ export const useCockpitStore = create<CockpitState>((set, get) => ({
   setShopQuery: (shopQuery) => set({ shopQuery }),
   setShopNewest: (shopNewest) => set({ shopNewest }),
   fetchModelShop: async (again = false) => {
-    const { shopSource, shopQuery, shopNewest } = get();
-    const cacheKey = `${shopSource}::${shopNewest}::${shopQuery.trim().toLowerCase()}`;
+    const { shopSource, shopQuery, shopNewest, config } = get();
+    // What a model needs depends on these settings
+    const p = config?.profiles?.[config.active_profile];
+    const sizes = [p?.default_context_length, p?.max_concurrent_streams, p?.metal_budget_gb].join();
+    const cacheKey = `${shopSource}::${shopNewest}::${sizes}::${shopQuery.trim().toLowerCase()}`;
     const reqId = ++shopSearchReqId;
     const known = again ? undefined : shopQueryCache.get(cacheKey);
     if (known) {

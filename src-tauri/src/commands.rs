@@ -12,7 +12,7 @@ use glass_core::files::{self, AttachedFile};
 use glass_core::forward::forward_events;
 use glass_core::provider::ModelInfo;
 use glass_core::runner::{ActiveRunSummary, StartTurnRequest, StartedTurn};
-use glass_core::shop::{search_model_shop as core_search_shop, ShopModelItem};
+use glass_core::shop::ShopModelItem;
 use glass_core::telemetry::{sample_memory_async, MemoryBreakdown, MemorySnapshot};
 use glass_core::voice::{VoiceDirectorSnapshot, VoiceInteraction};
 use glass_core::{BootstrapState, GlassCore};
@@ -142,11 +142,16 @@ pub async fn get_memory_breakdown(
 
 #[tauri::command]
 pub async fn search_model_shop(
+    state: State<'_, TauriAppState>,
     source: String,
     query: Option<String>,
     newest: bool,
 ) -> Result<Vec<ShopModelItem>, String> {
-    core_search_shop(&source, query.as_deref(), newest).await.map_err(|e| e.to_string())
+    state
+        .core
+        .search_model_shop(&source, query.as_deref(), newest)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
