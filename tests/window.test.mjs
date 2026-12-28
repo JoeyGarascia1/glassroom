@@ -47,7 +47,8 @@ await build({
     },
   ],
 });
-const { useCockpitStore: store, composerTarget, newChatWaits, pinnedModels } = await import(pathToFileURL(out));
+const { useCockpitStore: store, composerTarget, markModelTurnedOff, newChatWaits, pinnedModels } =
+  await import(pathToFileURL(out));
 /** One of the window's helpers, by its file's name */
 const helper = async (name) => {
   const outfile = join(dir, `${name}.mjs`);
@@ -62,6 +63,7 @@ const helper = async (name) => {
 const { explainFailure } = await helper("failure");
 const { elapsed } = await helper("time");
 const { codePieces } = await helper("codePieces");
+const { verdict, winsNeeded } = await helper("verdict");
 rmSync(dir, { recursive: true });
 const fresh = store.getState();
 
@@ -411,8 +413,11 @@ test("an answer nobody saw is marked until its chat is open", async () => {
   status("B", "completed");
   event("chat_updated", chat("C", { origin: "claude" }));
   assert.deepEqual(s().unseenAnswers, ["B"], "not the open one, and not an agent's");
+  globalThis.window.innerWidth = 800;
   s().setSidebarOpen(true);
+  assert.ok(s().sidebarOpen);
   assert.deepEqual(s().unseenAnswers, ["B"], "a look at the list isn't a look at the answer");
+  globalThis.window.innerWidth = 1000;
   await s().openChat("B");
   assert.deepEqual(s().unseenAnswers, []);
 
@@ -550,6 +555,8 @@ test("a failure says what helps", () => {
     ["X can't load: Y is loaded, and your limit is 1. Unload one first", /Too many models/],
     ["This message is about 90000 tokens. The model runs with a context of 65536", /more than the model/],
     ["The prompt filled the model's whole context, leaving no room for an answer", /more than the model/],
+    ["LM Studio didn't take this text and doesn't say why. Most often it is longer than the model's context.", /more than the model/],
+    ["LM Studio stream error: The number of tokens to keep is greater than the context length", /more than the model/],
     ["The local engine is not reachable: LM Studio runs on port 1235, but GLASSROOM looks on 1234. In LM Studio, set it back", /another port/],
     ["Something new", /The answer failed/],
   ]) {
@@ -660,7 +667,7 @@ test("code in pieces is still the same code", () => {
 
 test("the sidebar starts with a few models, and then keeps to what is pinned", () => {
   const model = (id) => ({ id, state: "unloaded" });
-  const config = { main_model: { now: "d" }, bulk_model: { now: "gone" } };
+  const config = { main_model: { now: { model: "d" } }, bulk_model: { now: { model: "gone" } } };
   store.setState({ models: ["a", "b", "c", "d"].map(model), config });
   assert.deepEqual(pinnedModels(s()), ["d", "a", "b"], "the main model first, and only installed ones");
   s().togglePinModel("a");
@@ -705,4 +712,81 @@ test("typing doesn't bring back a model that was switched off", async () => {
   type("");
   type("and another");
   assert.equal(warmed(), 1, "sending asked for it again");
+});
+
+test("a model unloaded in the menu bar hands over, and typing doesn't bring it back", async () => {
+  const warmed = () => calls.filter(([name]) => name === "warmModel").length;
+  const without = (id) => s().models.map((m) => (m.id === id ? { ...m, state: "unloaded" } : m));
+  store.setState({ config: { provider_mode: "live" } });
+  // The menu goes straight to the engine. The window gets the new list, and the model's name
+  event("models_updated", without("one"));
+  markModelTurnedOff("one");
+  assert.equal(s().selectedModelId, "two");
+  event("models_updated", without("two"));
+  markModelTurnedOff("two");
+  type("hello there");
+  await settled();
+  assert.equal(warmed(), 0);
+});
+
+test("a change in the settings leaves the others alone", async () => {
+  const before = { provider_mode: "live", always_on_top: false, mcp_port: 8420 };
+  store.setState({ config: before });
+  answers.updateConfig = (now, change) => ({ ...now, ...change });
+  await s().updateConfig({ mcp_port: 8421 });
+  assert.deepEqual(calls.at(-1), ["updateConfig", before, { mcp_port: 8421 }], "only the port is new");
+  // Changed in the menu bar
+  event("settings_changed", { ...s().config, always_on_top: true });
+  assert.deepEqual(s().config, { provider_mode: "live", always_on_top: true, mcp_port: 8421 });
+});
+
+test("a wide window has no drawer that Esc would have to close", () => {
+  s().setSidebarOpen(true);
+  assert.equal(s().sidebarOpen, false);
+});
+
+test("the shop asks again for another sorting, and says when it can't", async () => {
+  const asked = () => calls.filter(([name]) => name === "searchModelShop").map(([, ...what]) => what);
+  answers.searchModelShop = () => [{ id: "x/y" }];
+  await s().fetchModelShop();
+  await s().fetchModelShop();
+  assert.deepEqual(asked(), [["lmstudio-community", "", false]], "known answers aren't asked for twice");
+  s().setShopNewest(true);
+  await s().fetchModelShop();
+  assert.deepEqual(asked().at(-1), ["lmstudio-community", "", true]);
+  answers.searchModelShop = () => Promise.reject("Hugging Face can't be reached. Is this Mac online?");
+  await s().fetchModelShop(true);
+  assert.deepEqual([s().shopModels, s().shopLoading], [[], false]);
+  assert.match(s().shopError, /can't be reached/);
+});
+
+test("a winner needs more than luck", () => {
+  assert.deepEqual([5, 6, 8, 10, 12, 14, 16, 18, 20].map(winsNeeded), [null, 6, 8, 9, 10, 12, 13, 14, 15]);
+
+  const run = (model_id, mark, reasoning = null) => ({ model_id, mark, reasoning });
+  const jobs = (many, a, b, level) =>
+    Array.from({ length: many }, () => ({ runs: [run("a", a), run("b", b, level)] }));
+  const say = (cases, others = ["a"]) => verdict(cases, "b", others, (id) => id.toUpperCase());
+  assert.equal(say([]), null);
+  assert.equal(say(jobs(9, "right", null)), null, "one of them isn't judged");
+  assert.equal(
+    say([...jobs(3, "wrong", "right"), ...jobs(2, "right", "wrong"), ...jobs(5, "right", "right")]),
+    "no clear winner yet between B and A: 3 jobs to 2, and 5 the same."
+  );
+  assert.equal(say(jobs(5, "wrong", "right")), "no clear winner yet between B and A: 5 jobs to 0.");
+  assert.equal(
+    say([...jobs(9, "wrong", "right"), ...jobs(1, "right", "wrong")]),
+    "B is better than A: 9 jobs to 1."
+  );
+  assert.equal(say(jobs(6, "right", "wrong")), "A is better than B: 6 jobs to 0.");
+  assert.match(say(jobs(9, "wrong", "right", "high")), /thought different amounts/);
+  assert.match(say(jobs(6, "right", "wrong"), ["never tested", undefined]), /^A is better/);
+});
+
+test("a folder can have any name", () => {
+  for (const name of ["Work", "Büro", "日本", "中国", "🎨", "🚀", "C++", "C#", "work"]) s().addCustomFolder(name);
+  const folders = s().customFolders.slice(fresh.customFolders.length);
+  assert.deepEqual(folders.map((f) => f.name), ["Work", "Büro", "日本", "中国", "🎨", "🚀", "C++", "C#"]);
+  assert.equal(new Set(folders.map((f) => f.id)).size, 8);
+  assert.deepEqual(folders.slice(0, 3).map((f) => f.id), ["work", "büro", "日本"]);
 });

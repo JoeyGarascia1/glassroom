@@ -1,3 +1,4 @@
+mod answer;
 pub mod layout;
 pub mod lmstudio;
 pub mod mock;
@@ -63,7 +64,7 @@ pub struct ModelInfo {
     #[serde(default)]
     pub instance_ids: Vec<String>,
     /// Context memory each token costs one job. The guardrail and every "Fits" badge use this
-    /// number and the next four.
+    /// number and the next four, see `kv_cache_gb`.
     #[serde(default)]
     pub kv_bytes_per_token: u32,
     /// Context memory of one job that doesn't depend on the length
@@ -79,6 +80,9 @@ pub struct ModelInfo {
     /// Freed memory the engine piles up while jobs write, per token, times jobs x (jobs + 1)
     #[serde(default)]
     pub pile_bytes_per_token: u32,
+    /// Takes one job at a time, see `ContextLayout::one_job`
+    #[serde(default)]
+    pub one_job: bool,
     /// False when the model's own files couldn't be read, so the figures come from its size
     #[serde(default)]
     pub layout_known: bool,
@@ -92,6 +96,10 @@ pub struct ModelInfo {
 
 /// Jobs LM Studio runs at once on a model, unless its settings say otherwise.
 const LM_STUDIO_PARALLEL: u32 = 4;
+
+/// MLX moves a growing context to a new place every 256 tokens and clears the old ones away every
+/// 512. Small copies of Muse Glimmer and Qwen4 had 2.6 and 2.2 times their context lying around.
+const OLD_COPIES: f64 = 2.5;
 
 fn dense_ratio() -> f32 {
     1.0
@@ -130,6 +138,7 @@ impl ModelInfo {
             self.kv_fixed_bytes = known.fixed_bytes;
             self.read_bytes_per_token = known.read_bytes_per_token;
             self.pile_bytes_per_token = known.pile_bytes_per_token;
+            self.one_job = known.one_job;
             self.layout_known = true;
         }
         self
@@ -143,24 +152,27 @@ impl ModelInfo {
     /// as many jobs as LM Studio runs at once on this model. llama.cpp shares one between them.
     pub fn settle_jobs(&mut self, at_once: usize) {
         let engine = match self.parallel_jobs {
-            _ if !self.is_mlx() => 1,
+            _ if self.one_job || !self.is_mlx() => 1,
             0 => LM_STUDIO_PARALLEL,
             reported => reported,
         };
         self.parallel_jobs = engine.min(at_once as u32).max(1);
     }
 
-    /// Memory (GB) the engine can't do without, besides the weights: every job that can run at once
-    /// with `context_length` tokens in use, one of them reading its prompt, and what models with a
-    /// search index pile up. Any MLX model can hold a few GB more while jobs run in parallel. It
-    /// gives those back near its own limit, not when another app needs the room.
+    /// Memory (GB) the engine needs besides the weights: every job that can run at once with
+    /// `context_length` tokens in use, one of them reading its prompt, and what MLX leaves behind
+    /// while it writes. It gives that back near its own limit, not when another app needs the room.
+    /// The old copies count for one full job: the sum already has every model at its longest with
+    /// every job, which the few chats that may run at once can't do on two models.
     pub fn kv_cache_gb(&self, context_length: u32) -> f64 {
         let ctx = context_length as f64;
         let job = self.kv_bytes_per_token as f64 * ctx + self.kv_fixed_bytes as f64;
         let once = self.read_bytes_per_token as f64 * ctx + self.work_bytes as f64;
         let jobs = self.parallel_jobs.max(1) as f64;
         let pile = self.pile_bytes_per_token as f64 * ctx * jobs * (jobs + 1.0);
-        let gb = (job * jobs + pile + once) / (1024.0 * 1024.0 * 1024.0);
+        let copies = if self.is_mlx() { OLD_COPIES } else { 0.0 };
+        let old = copies * self.kv_bytes_per_token as f64 * ctx;
+        let gb = (job * jobs + pile + old + once) / (1024.0 * 1024.0 * 1024.0);
         (gb * 10.0).round() / 10.0
     }
 

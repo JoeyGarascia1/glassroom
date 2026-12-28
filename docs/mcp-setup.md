@@ -32,7 +32,7 @@ http://127.0.0.1:8420/mcp
 | `list_local_models` | Installed models with real IDs, load state, size, context length, measured speed, and whether each fits in free memory now. Also returns which models you made `main` and `bulk`, the folders whose files agents may pass, `max_parallel` and `free_slots`. |
 | `delegate_local_task` | Runs a task and waits for the answer, 45 seconds for most clients. If it isn't finished by then, it returns `status: "running"` with a `job_id`, and the task keeps going. Cancelling the call in the client stops the task. |
 | `start_local_job` | Returns a `job_id` immediately, even if the model still has to load. |
-| `get_local_job_status` | Status (`queued`, `running`, `completed`, `failed`, `cancelled`), elapsed time and, once finished, the output. Takes a `job_id`, or a `chat_id` for the latest task in that chat. `wait_seconds` waits for the result instead of polling, and `offset` reads the next part of a long output. Finished tasks stay readable after a restart, as long as their chat exists. If GLASSROOM could not save an answer, a `note` says so: that reply is then the only copy. |
+| `get_local_job_status` | Status (`queued`, `running`, `completed`, `failed`, `cancelled`), elapsed time, how far the model has read (`reading_pct`) and, once finished, the output. Takes a `job_id`, or a `chat_id` for the latest task in that chat. `wait_seconds` waits for the result instead of polling, and `offset` reads the next part of a long output. Finished tasks stay readable after a restart, as long as their chat exists. If GLASSROOM could not save an answer, a `note` says so: that reply is then the only copy. |
 | `cancel_local_job` | Stops a delegated job that is waiting, loading or running. It can't stop your own chats. |
 | `unload_local_model` | Frees a loaded model's memory. Refuses while the model is in use. |
 | `get_active_runs` | What is running or waiting now, `queued_count`, `max_parallel` and `free_slots`. Your own chats are counted, but their titles aren't shown. `finished` lists the last five finished jobs of agents, so a new session can read a result again. |
@@ -41,15 +41,16 @@ http://127.0.0.1:8420/mcp
 
 - **Why 45 seconds:** many MCP clients give up on a tool call after about 60 seconds, then retry and create duplicate jobs. Claude Code can wait up to 30 minutes, because GLASSROOM sends it a sign of life every 20 seconds. Clients that support MCP tasks get a task and follow it themselves.
 - **Extra jobs wait in line.** Agents can use all but one of the parallel runs, so one stays free for your own chats. Other jobs start by themselves when a run ends.
+- **Some models take one job at a time.** With two at once, LM Studio would fill the memory. `list_local_models` marks them with `one_job_at_a_time`.
 - **Jobs also wait while your Mac is short of memory.** Then agents' jobs run one at a time, or not at all when it is almost out. The job's `note` says so. Your own chats start as always.
 - **After a crash of LM Studio's engine** an agent's job runs once more by itself. The `note` says so.
 
 ### Models and thinking
 
 - **`model` is optional.** Without it, GLASSROOM uses the **main model** from Models > Installed, or whatever is loaded. With `bulk` it uses the **fast model** set there, for simple work on a lot of material. When you replace a model there, no agent has to learn a new name. An unknown ID returns an error that lists the real IDs.
-- **`reasoning`** sets how much a thinking model thinks first: `off`, `low` or `high`. A model that can't stop thinking, like Muse Glimmer, gets `low` for `off`, and also when neither the agent nor you chose a level. Jobs for the fast model then think a little too, or not at all if the model only knows on and off. Models that don't offer the choice ignore it.
+- **`reasoning`** sets how much a thinking model thinks first: `off`, `low` or `high`. A model that can't stop thinking, like Muse Glimmer, gets `low` for `off`, and also when neither the agent nor you chose a level. Jobs for the fast model then think a little too, or not at all if the model only knows on and off. A model that doesn't offer the choice works as usual, and the `note` says so.
 - **A model that is gone is named.** If a role or an old chat points to a model you deleted, the job runs on another one and its `note` says which and why.
-- **Too long for the model's context:** a task may fill three quarters of it, so there is room for the answer. A longer one is refused before anything loads, with the size of each file and ready-made line ranges that fit. In a long chat the oldest messages are left out: `history_trimmed` says how many, and the `note` names files that went with them.
+- **Too long for the model's context:** a task may fill three quarters of it, so there is room for the answer. A longer one is refused before anything loads, with the size of each file, and with ready-made line ranges or groups of files that fit. In a long chat the oldest messages are left out: `history_trimmed` says how many, and the `note` names files that went with them.
 
 ### What comes back
 
@@ -187,7 +188,7 @@ If the file already lists other servers, add only the `glassroom` entry inside t
 
 ## 5. Antigravity
 
-Add to `~/.gemini/antigravity/mcp_config.json`:
+Add to `~/.gemini/config/mcp_config.json`:
 
 ```json
 {

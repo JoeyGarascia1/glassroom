@@ -304,7 +304,7 @@ impl GlassCore {
     ) -> Result<Ran> {
         while !stop.is_cancelled() {
             let waits_for = match self.runner.memory() {
-                MemoryState::Enough if self.runner.has_room() => None,
+                MemoryState::Enough if self.runner.has_room(&picked.model.id) => None,
                 MemoryState::Enough => Some("slot"),
                 _ => Some("memory"),
             };

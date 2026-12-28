@@ -48,7 +48,8 @@ def section(n, row, left, right):
     e = html.escape
     names = ", ".join(e(f["name"]) for f in row["files"])
     known = f"<p>What a good answer says:</p><pre>{e(row['right_answer'])}</pre>" if row["right_answer"] else ""
-    return (f"<section><h2>Job {n}</h2><pre>{e(row['task'])}</pre>{f"<p>Notes that came with it:</p><pre>{e(row['context'])}</pre>" if row.get('context') else ''}{f'<p>With {names}</p>' if names else ''}{known}<div class=two><div><h3>Left</h3><pre>{e(left)}</pre></div>"
+    notes = f"<p>Notes that came with it:</p><pre>{e(row['context'])}</pre>" if row.get("context") else ""
+    return (f"<section><h2>Job {n}</h2><pre>{e(row['task'])}</pre>{notes}{f'<p>With {names}</p>' if names else ''}{known}<div class=two><div><h3>Left</h3><pre>{e(left)}</pre></div>"
             f"<div><h3>Right</h3><pre>{e(right)}</pre></div></div><button data-v=L>Left</button><button data-v=S>Same</button><button data-v=R>Right</button></section>")
 
 if __name__ == "__main__":

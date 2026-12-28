@@ -49,8 +49,17 @@ export const ModelRoles: React.FC = () => {
   );
   const updateConfig = useCockpitStore((s) => s.updateConfig);
   const toggleModelLoaded = useCockpitStore((s) => s.toggleModelLoaded);
+  const reloadModel = useCockpitStore((s) => s.reloadModel);
   if (!config || models.length === 0) return null;
   const inUse = ROLES.map(({ key }) => config[key].now?.model);
+  const usual = config.profiles[config.active_profile]?.default_context_length ?? 8192;
+  /** The context a model gets when it is loaded, as in `GlassCore::context_for` */
+  const contextFor = (model: ModelInfo) => {
+    const chosen = ROLES.map(({ key }) => config[key].now)
+      .filter((role) => role?.model === model.id)
+      .map((role) => role?.context_length ?? 0);
+    return Math.min(Math.max(...chosen) || usual, model.max_context_length);
+  };
 
   return (
     <div className="stage-glass-card">
@@ -138,14 +147,7 @@ export const ModelRoles: React.FC = () => {
                   }}
                 >
                   <option value="">
-                    Context: profile default (
-                    {formatCtx(
-                      Math.min(
-                        config.profiles[config.active_profile]?.default_context_length ?? 8192,
-                        model.max_context_length
-                      )
-                    )}
-                    )
+                    Context: as in Settings ({formatCtx(Math.min(usual, model.max_context_length))})
                   </option>
                   {CONTEXT_STEPS.filter((n) => n <= model.max_context_length).map((n) => (
                     <option key={n} value={n}>
@@ -153,6 +155,21 @@ export const ModelRoles: React.FC = () => {
                     </option>
                   ))}
                 </select>
+              )}
+              {model?.state === "loaded" && model.active_context_length !== contextFor(model) && (
+                <div className="role-leftover">
+                  <span className="setting-hint">
+                    Loaded with {formatCtx(model.active_context_length)}. {formatCtx(contextFor(model))}{" "}
+                    counts once it is loaded again.
+                  </span>
+                  <button
+                    type="button"
+                    className="kbd-chip"
+                    onClick={() => void reloadModel(model.id, contextFor(model))}
+                  >
+                    Load again
+                  </button>
+                </div>
               )}
               {before && previous && (
                 <div className="setting-actions">

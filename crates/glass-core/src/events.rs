@@ -1,4 +1,4 @@
-use crate::config::ProviderMode;
+use crate::config::{AppConfig, ProviderMode};
 use crate::db::ChatRecord;
 use crate::provider::{ModelInfo, StreamBlock};
 use crate::telemetry::{HourlyActivityPoint, MemorySnapshot};
@@ -42,6 +42,8 @@ pub enum AppEvent {
         state: String,
     },
     MemoryUpdated(MemorySnapshot),
+    /// All settings as they are now, whoever changed one.
+    SettingsChanged(AppConfig),
     ActivityUpdated(Vec<HourlyActivityPoint>),
     EngineHealthChanged {
         health: EngineHealth,

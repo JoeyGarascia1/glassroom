@@ -1,4 +1,6 @@
 //! What the app does when something goes wrong, against a fake LM Studio.
+mod common;
+
 use async_trait::async_trait;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -123,7 +125,7 @@ async fn rig(models: &[Value]) -> (Arc<GlassCore>, Arc<Fake>, PathBuf) {
         .with_state(Arc::clone(&fake));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    tokio::spawn(async move { axum::serve(listener, common::both_addresses(app, addr)).await.unwrap() });
     let dir = tmp();
     let mut cfg = AppConfig {
         provider_mode: ProviderMode::Live,

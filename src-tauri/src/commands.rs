@@ -9,6 +9,7 @@ use glass_core::diff::{
 };
 use glass_core::events::{AppEvent, DroppedFile};
 use glass_core::files::{self, AttachedFile};
+use glass_core::forward::forward_events;
 use glass_core::provider::ModelInfo;
 use glass_core::runner::{ActiveRunSummary, StartTurnRequest, StartedTurn};
 use glass_core::shop::{search_model_shop as core_search_shop, ShopModelItem};
@@ -143,10 +144,9 @@ pub async fn get_memory_breakdown(
 pub async fn search_model_shop(
     source: String,
     query: Option<String>,
+    newest: bool,
 ) -> Result<Vec<ShopModelItem>, String> {
-    core_search_shop(&source, query.as_deref())
-        .await
-        .map_err(|e| format!("Model shop query failed: {e}"))
+    core_search_shop(&source, query.as_deref(), newest).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -389,18 +389,19 @@ pub fn apply_shell_settings(app: &AppHandle, config: &AppConfig) {
     };
 }
 
+/// Changes the named settings, see `GlassCore::change_config`.
 #[tauri::command]
 pub async fn update_config(
     app: AppHandle,
     state: State<'_, TauriAppState>,
-    config: AppConfig,
+    change: serde_json::Value,
 ) -> Result<AppConfig, String> {
     let before = state.core.config.read().await.clone();
     let saved = state
         .core
-        .update_config(config)
+        .change_config(change)
         .await
-        .map_err(|e| format!("Failed to update config: {e}"))?;
+        .map_err(|e| format!("The settings were not saved: {e}"))?;
     if saved.always_on_top != before.always_on_top
         || saved.voice_shortcut != before.voice_shortcut
         || saved.summon_shortcut != before.summon_shortcut
@@ -968,8 +969,8 @@ pub async fn subscribe_events(
         }
     }
     let events = state.core.events.subscribe();
-    let on_screen = state.on_screen.subscribe();
-    tokio::spawn(glass_core::forward::forward_events(events, on_screen, cancel, move |batch| {
+    let (on_screen, in_front) = (state.on_screen.subscribe(), state.in_front.subscribe());
+    tokio::spawn(forward_events(events, on_screen, in_front, cancel, move |batch| {
         on_events.send(batch).is_ok()
     }));
     Ok(())

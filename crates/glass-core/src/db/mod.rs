@@ -353,12 +353,13 @@ impl Database {
         }
 
         if user_version < 9 {
-            // Expression index for fast `find_job_prompt` lookups without FTS5 write amplification
-            // or shadow-table corruption risks.
+            // For `find_job_prompt`. A rescued file can have rows with broken details, and without
+            // `json_valid` one of them would keep every chat from opening
             sqlx::query(
                 r#"CREATE INDEX IF NOT EXISTS idx_blocks_job_id
                    ON message_blocks (json_extract(metadata_json, '$.job_id'))
-                   WHERE json_extract(metadata_json, '$.job_id') IS NOT NULL"#,
+                   WHERE json_valid(metadata_json)
+                     AND json_extract(metadata_json, '$.job_id') IS NOT NULL"#,
             )
             .execute(&pool)
             .await?;

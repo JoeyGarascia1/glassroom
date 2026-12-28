@@ -1,11 +1,11 @@
+use super::answer::{Address, Asking};
 use super::layout::{self, ContextLayout};
 use super::{
     ChatStreamRequest, InferenceProvider, LoadProgressUpdate, ModelFamily, ModelInfo, ModelState,
-    ProgressStream, Reasoning, RunStats, StreamBlock, StreamBlockReceiver,
+    ProgressStream, Reasoning, StreamBlockReceiver,
 };
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
-use futures::StreamExt;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -101,6 +101,12 @@ impl LmStudioProvider {
         found
     }
 
+    /// See `ContextLayout::one_job`.
+    fn takes_one_job(&self, model_id: &str) -> bool {
+        let layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
+        layouts.iter().any(|((key, _), layout)| key == model_id && layout.is_some_and(|l| l.one_job))
+    }
+
     /// Unloads one copy of a model.
     pub async fn unload_instance(&self, instance_id: &str) -> Result<()> {
         let resp = self
@@ -171,7 +177,7 @@ fn list_changed(what: &str) -> anyhow::Error {
 /// Separates inline reasoning tags (`<think>`, `<thought>`, `<|thought|>`, `[THINK]`) from the
 /// answer when both arrive in one stream, in pieces.
 /// Tags only count before the answer starts: an answer may mention them as ordinary text.
-struct ThinkTagParser {
+pub(super) struct ThinkTagParser {
     state: ThinkState,
     pending: String,
     close_tag: &'static str,
@@ -240,21 +246,10 @@ impl ReasoningSupport {
         self.supported && !self.options.is_empty() && !self.has("off")
     }
 
-    /// The `reasoning` value to send to LM Studio's native `/api/v1/chat` endpoint.
-    fn v1_option(&self, wanted: Reasoning) -> Option<&'static str> {
+    /// The model's own setting that comes closest to the wish, or none when it has nothing like it.
+    fn setting(&self, wanted: Reasoning) -> Option<&'static str> {
         match wanted {
             Reasoning::Off if self.has("off") => Some("off"),
-            Reasoning::Off | Reasoning::Low if self.has("low") => Some("low"),
-            Reasoning::High if self.has("high") => Some("high"),
-            Reasoning::Low | Reasoning::High if self.has("on") => Some("on"),
-            _ => None,
-        }
-    }
-
-    /// The `reasoning_effort` to send, or none when the model has nothing that matches the wish.
-    fn effort(&self, wanted: Reasoning) -> Option<&'static str> {
-        match wanted {
-            Reasoning::Off if self.has("off") => Some("none"),
             // The least it can do
             Reasoning::Off | Reasoning::Low if self.has("low") => Some("low"),
             Reasoning::High if self.has("high") => Some("high"),
@@ -262,7 +257,7 @@ impl ReasoningSupport {
             Reasoning::Low | Reasoning::High
                 if self.has("on") && self.default.as_deref() == Some("off") =>
             {
-                Some("medium")
+                Some("on")
             }
             _ => None,
         }
@@ -270,7 +265,7 @@ impl ReasoningSupport {
 }
 
 impl ThinkTagParser {
-    fn new(assumed: bool) -> Self {
+    pub(super) fn new(assumed: bool) -> Self {
         Self {
             state: ThinkState::Start { assumed },
             pending: String::new(),
@@ -279,14 +274,14 @@ impl ThinkTagParser {
     }
 
     /// LM Studio already sends reasoning in its own field, so the text field is all answer.
-    fn on_native_reasoning(&mut self) {
+    pub(super) fn on_native_reasoning(&mut self) {
         if self.state != ThinkState::Thinking {
             self.state = ThinkState::Answer;
         }
     }
 
     /// True when everything so far was taken for reasoning without any tag to prove it.
-    fn unconfirmed(&self) -> bool {
+    pub(super) fn unconfirmed(&self) -> bool {
         matches!(
             self.state,
             ThinkState::Start { assumed: true } | ThinkState::Assumed
@@ -294,7 +289,7 @@ impl ThinkTagParser {
     }
 
     /// Feeds a text delta and returns `(is_thought, chunk)` slices ready to emit.
-    fn push(&mut self, delta: &str) -> Vec<(bool, String)> {
+    pub(super) fn push(&mut self, delta: &str) -> Vec<(bool, String)> {
         self.pending.push_str(delta);
         let mut out = Vec::new();
 
@@ -363,7 +358,7 @@ impl ThinkTagParser {
         out
     }
 
-    fn flush(&mut self) -> Option<(bool, String)> {
+    pub(super) fn flush(&mut self) -> Option<(bool, String)> {
         if self.pending.is_empty() {
             return None;
         }
@@ -392,7 +387,7 @@ fn trailing_tag_prefix_len(s: &str, tag: &str) -> usize {
         .unwrap_or(0)
 }
 
-fn extract_error_detail(body: &str) -> String {
+pub(super) fn extract_error_detail(body: &str) -> String {
     if let Ok(val) = serde_json::from_str::<Value>(body) {
         if let Some(msg) = val
             .pointer("/error/message")
@@ -560,6 +555,7 @@ impl InferenceProvider for LmStudioProvider {
                     parallel_jobs,
                     read_bytes_per_token: 0,
                     pile_bytes_per_token: 0,
+                    one_job: false,
                     layout_known: false,
                     work_bytes: 0,
                     active_param_ratio: 1.0,
@@ -577,108 +573,68 @@ impl InferenceProvider for LmStudioProvider {
         let url = format!("{}/api/v1/models/load", self.base_url);
         let client = self.client.clone();
         let id = model_id.to_string();
+        let one_job = self.takes_one_job(model_id);
 
         tokio::spawn(async move {
-            if tx
-                .send(LoadProgressUpdate {
-                    model_id: id.clone(),
-                    pct: 0.0, // LM Studio doesn't report how far a load is
-                    done: false,
-                    failed: false,
-                    error: None,
-                    context_length: None,
-                    instance_id: None,
-                })
-                .await
-                .is_err()
-            {
+            let start = LoadProgressUpdate {
+                model_id: id.clone(),
+                pct: 0.0, // LM Studio doesn't report how far a load is
+                done: false,
+                failed: false,
+                error: None,
+                context_length: None,
+                instance_id: None,
+            };
+            if tx.send(start.clone()).await.is_err() {
                 return;
             }
 
-            let rich_payload = json!({
+            let mut wanted = json!({
                 "model": id,
                 "context_length": context_length,
                 // LM Studio may load with less than was asked for
                 "echo_load_config": true,
-                "flash_attention": true,
-                "offload_kv_cache_to_gpu": true,
             });
-            let base_payload = json!({
-                "model": id,
-                "context_length": context_length,
-                "echo_load_config": true,
-            });
-
-            let sent = client
-                .post(&url)
-                .timeout(LOAD_MODEL_TIMEOUT)
-                .json(&rich_payload)
-                .send()
-                .await;
-            let sent = match sent {
-                Ok(resp) if resp.status().is_client_error() => {
-                    client
-                        .post(&url)
-                        .timeout(LOAD_MODEL_TIMEOUT)
-                        .json(&base_payload)
-                        .send()
-                        .await
-                }
-                other => other,
-            };
-
-            match sent {
-                Ok(resp) if resp.status().is_success() => {
-                    let body: Value = resp.json().await.unwrap_or_default();
-                    let _ = tx
-                        .send(LoadProgressUpdate {
-                            model_id: id,
-                            pct: 100.0,
-                            done: true,
-                            failed: false,
-                            error: None,
-                            context_length: body
-                                .pointer("/load_config/context_length")
-                                .and_then(Value::as_u64)
-                                .map(|n| n as u32),
-                            instance_id: body["instance_id"].as_str().map(ToString::to_string),
-                        })
-                        .await;
-                }
-                Ok(resp) => {
-                    let status = resp.status();
-                    let body = resp.text().await.unwrap_or_default();
-                    let detail = extract_error_detail(&body);
-                    let msg = format!("LM Studio load failed (HTTP {status}): {detail}");
-                    tracing::error!("{msg}");
-                    let _ = tx
-                        .send(LoadProgressUpdate {
-                            model_id: id,
-                            pct: 0.0,
-                            done: true,
-                            failed: true,
-                            error: Some(msg),
-                            context_length: None,
-                            instance_id: None,
-                        })
-                        .await;
-                }
-                Err(err) => {
-                    let msg = format!("LM Studio load request failed: {err}");
-                    tracing::error!("{msg}");
-                    let _ = tx
-                        .send(LoadProgressUpdate {
-                            model_id: id,
-                            pct: 0.0,
-                            done: true,
-                            failed: true,
-                            error: Some(msg),
-                            context_length: None,
-                            instance_id: None,
-                        })
-                        .await;
-                }
+            let plain = wanted.clone();
+            wanted["flash_attention"] = json!(true);
+            wanted["offload_kv_cache_to_gpu"] = json!(true);
+            if one_job {
+                wanted["parallel"] = json!(1);
             }
+            let load = async |body: &Value| -> Result<Value, String> {
+                let sent = client.post(&url).timeout(LOAD_MODEL_TIMEOUT).json(body).send().await;
+                let resp = sent.map_err(|err| format!("LM Studio load request failed: {err}"))?;
+                let status = resp.status();
+                if status.is_success() {
+                    return Ok(resp.json().await.unwrap_or_default());
+                }
+                let detail = extract_error_detail(&resp.text().await.unwrap_or_default());
+                Err(format!("LM Studio load failed (HTTP {status}): {detail}"))
+            };
+            let mut loaded = load(&wanted).await;
+            // An older LM Studio refuses a setting it doesn't know. Every other refusal stands, or
+            // a model that is too large would be tried twice
+            if loaded.as_ref().is_err_and(|why| why.contains("nrecognized key")) {
+                loaded = load(&plain).await;
+            }
+            let update = LoadProgressUpdate { model_id: id, pct: 0.0, done: true, ..start };
+            let _ = tx
+                .send(match loaded {
+                    Ok(body) => LoadProgressUpdate {
+                        pct: 100.0,
+                        context_length: body
+                            .pointer("/load_config/context_length")
+                            .and_then(Value::as_u64)
+                            .map(|n| n as u32),
+                        instance_id: body["instance_id"].as_str().map(ToString::to_string),
+                        ..update
+                    },
+                    Err(why) => {
+                        tracing::error!("{why}");
+                        LoadProgressUpdate { failed: true, error: Some(why), ..update }
+                    }
+                })
+                .await;
         });
 
         Ok(rx)
@@ -704,36 +660,58 @@ impl InferenceProvider for LmStudioProvider {
 
     async fn stream_chat(&self, req: ChatStreamRequest) -> Result<StreamBlockReceiver> {
         let (tx, rx) = mpsc::channel(128);
-        let client = self.client.clone();
-        let base_url = self.base_url.clone();
-        let first_token_timeout = self.first_token_timeout;
-        let idle_timeout = self.idle_timeout;
-        let starts_in_think = self.starts_in_think(&req.model_id);
         let support = self.reasoning_support(&req.model_id);
-        let mut effort = req.reasoning.and_then(|wanted| support.effort(wanted));
-        let v1_reasoning = req.reasoning.and_then(|wanted| support.v1_option(wanted));
-        let raw_instructions = req.instructions.clone();
-        let latest_user_input = req
-            .messages
-            .last()
-            .filter(|m| m.role == "user")
-            .map(|m| m.content.clone());
-        // Use `/api/v1/chat` strictly for single-turn requests (Turn 1 & delegated MCP tasks) with
-        // `store: false`: gives real `prompt_processing.progress` while keeping GLASSROOM's
-        // trimmed/edited `messages` history as the single source of truth on multi-turn chats.
-        let can_try_v1_chat = latest_user_input.is_some() && req.messages.len() == 1;
+        let thinking = req.reasoning.and_then(|wanted| support.setting(wanted));
 
         let mut messages = req.messages;
         if let (Some(text), Some(first)) = (&req.instructions, messages.first_mut()) {
-            // Not a system message: some chat templates refuse those
+            // Not a system message: some chat templates refuse those. And the same at both addresses,
+            // or the second message of a chat would make the model read the first one again
             first.content = format!("{text}\n\n{}", first.content);
         }
+        // Off. A penalty for repeating drops digits and parts of paths from copied text
+        let repeat_penalty = 1.0;
+        let mut first_message = match messages.as_slice() {
+            // Not stored: GLASSROOM keeps the chats, and what LM Studio keeps is on its disk for good
+            [only] if only.role == "user" => Some(json!({
+                "model": req.model_id,
+                "input": only.content,
+                "stream": true,
+                "store": false,
+                "repeat_penalty": repeat_penalty,
+            })),
+            _ => None,
+        };
+        let mut whole_chat = json!({
+            "model": req.model_id,
+            "messages": messages,
+            "stream": true,
+            "stream_options": { "include_usage": true },
+            "repeat_penalty": repeat_penalty,
+        });
+        if let Some(most) = req.max_tokens {
+            whole_chat["max_tokens"] = json!(most);
+            if let Some(body) = &mut first_message {
+                body["max_output_tokens"] = json!(most);
+            }
+        }
 
+        let asking = Asking {
+            client: self.client.clone(),
+            base_url: self.base_url.clone(),
+            starts_in_think: self.starts_in_think(&req.model_id),
+            model_id: req.model_id,
+            max_tokens: req.max_tokens,
+            first_wait: self.first_token_timeout,
+            next_wait: self.idle_timeout,
+            blocks: tx.clone(),
+            over: AtomicBool::new(false),
+        };
         let broken_off = Arc::clone(&self.broken_off);
         tokio::spawn(async move {
             // Another answer may be broken off during the pause, so it counts from the latest one
             loop {
-                let last = broken_off.lock().ok().and_then(|all| all.get(&req.model_id).copied());
+                let last = broken_off.lock().ok().and_then(|all| all.get(&asking.model_id).copied());
                 let pause = last.map_or(Duration::ZERO, |at| {
                     PAUSE_AFTER_BREAKING_OFF.saturating_sub(at.elapsed())
                 });
@@ -745,593 +723,13 @@ impl InferenceProvider for LmStudioProvider {
                     _ = tokio::time::sleep(pause) => {}
                 }
             }
-            let model_id = req.model_id.clone();
-            // Set once LM Studio has said its last word, so nothing is broken off any more
-            let over = AtomicBool::new(false);
             let work = async {
-            // Prefer LM Studio's native `/api/v1/chat` SSE for single-turn requests (Turn 1 &
-            // delegated MCP tasks): gives real `prompt_processing.progress` and native `reasoning.delta`.
-            // Transparently falls back to `/v1/chat/completions` on 404/405.
-            if can_try_v1_chat {
-                if let Some(input_text) = latest_user_input.as_deref() {
-                    let v1_url = format!("{base_url}/api/v1/chat");
-                    let mut v1_payload = json!({
-                        "model": req.model_id,
-                        "input": input_text,
-                        "stream": true,
-                        "store": false,
-                        "repeat_penalty": 1.0,
-                    });
-                    if let Some(sys) = raw_instructions.as_deref() {
-                        v1_payload["system_prompt"] = json!(sys);
-                    }
-                    if let Some(opt) = v1_reasoning {
-                        v1_payload["reasoning"] = json!(opt);
-                    }
-                    if let Some(most) = req.max_tokens {
-                        v1_payload["max_output_tokens"] = json!(most);
-                    }
-
-                    let v1_sent = tokio::time::timeout(
-                        first_token_timeout,
-                        client.post(&v1_url).json(&v1_payload).send(),
-                    )
-                    .await;
-
-                    if let Ok(Ok(resp)) = v1_sent {
-                        if resp.status().is_success() {
-                            let started = Instant::now();
-                            let mut ttft_ms: Option<u32> = None;
-                            let mut delta_chunks: u32 = 0;
-                            let mut raw_buf: Vec<u8> = Vec::with_capacity(4096);
-                            let mut think_parser = ThinkTagParser::new(starts_in_think);
-                            let mut current_event = String::new();
-                            let mut saw_end = false;
-                            let mut end_stats: Option<RunStats> = None;
-                            let mut byte_stream = resp.bytes_stream();
-
-                            loop {
-                                let active_timeout = if ttft_ms.is_some() {
-                                    idle_timeout
-                                } else {
-                                    first_token_timeout
-                                };
-                                let next_chunk = match tokio::time::timeout(
-                                    active_timeout,
-                                    byte_stream.next(),
-                                )
-                                .await
-                                {
-                                    Ok(Some(res)) => res,
-                                    Ok(None) => {
-                                        over.store(true, Ordering::Relaxed);
-                                        break;
-                                    }
-                                    Err(_) => {
-                                        let when = if ttft_ms.is_some() {
-                                            "in the middle of the answer"
-                                        } else {
-                                            "before the answer began"
-                                        };
-                                        let _ = tx
-                                            .send(StreamBlock::Error(format!(
-                                                "LM Studio stopped answering {when}: nothing came for {} seconds. Try again; if that doesn't help, restart LM Studio.",
-                                                active_timeout.as_secs()
-                                            )))
-                                            .await;
-                                        return;
-                                    }
-                                };
-
-                                let bytes = match next_chunk {
-                                    Ok(b) => b,
-                                    Err(err) => {
-                                        tracing::warn!("LM Studio broke off /api/v1/chat stream: {err}");
-                                        let _ = tx
-                                            .send(StreamBlock::Error(
-                                                "LM Studio broke off the answer. Try again.".into(),
-                                            ))
-                                            .await;
-                                        return;
-                                    }
-                                };
-                                raw_buf.extend_from_slice(&bytes);
-
-                                while let Some(nl_pos) = raw_buf.iter().position(|&b| b == b'\n') {
-                                    let line_bytes: Vec<u8> = raw_buf.drain(..=nl_pos).collect();
-                                    let line = String::from_utf8_lossy(&line_bytes).trim().to_string();
-                                    if line.is_empty() {
-                                        current_event.clear();
-                                        continue;
-                                    }
-                                    if let Some(ev) = line.strip_prefix("event:") {
-                                        current_event = ev.trim().to_string();
-                                        continue;
-                                    }
-                                    let Some(data) = line.strip_prefix("data:") else {
-                                        continue;
-                                    };
-                                    let data = data.trim();
-                                    let Ok(val) = serde_json::from_str::<Value>(data) else {
-                                        continue;
-                                    };
-                                    let ev_type = val
-                                        .get("type")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or(current_event.as_str());
-
-                                    match ev_type {
-                                        "model_load.progress" => {
-                                            if let Some(p) = val.get("progress").and_then(Value::as_f64) {
-                                                let pct = (p * 100.0).clamp(0.0, 100.0) as f32;
-                                                let _ = tx
-                                                    .send(StreamBlock::LoadProgress {
-                                                        pct,
-                                                        model_id: model_id.clone(),
-                                                    })
-                                                    .await;
-                                            }
-                                        }
-                                        "prompt_processing.progress" => {
-                                            if let Some(p) = val.get("progress").and_then(Value::as_f64) {
-                                                let pct = (p * 100.0).clamp(0.0, 100.0) as f32;
-                                                let _ = tx
-                                                    .send(StreamBlock::PromptEval {
-                                                        pct,
-                                                        expected_ms: None,
-                                                    })
-                                                    .await;
-                                            }
-                                        }
-                                        "reasoning.delta" => {
-                                            if let Some(c) = val.get("content").and_then(Value::as_str) {
-                                                if !c.is_empty() {
-                                                    think_parser.on_native_reasoning();
-                                                    ttft_ms.get_or_insert(
-                                                        started.elapsed().as_millis() as u32,
-                                                    );
-                                                    delta_chunks += 1;
-                                                    if tx
-                                                        .send(StreamBlock::ThoughtDelta(c.to_string()))
-                                                        .await
-                                                        .is_err()
-                                                    {
-                                                        return;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        "message.delta" => {
-                                            if let Some(c) = val.get("content").and_then(Value::as_str) {
-                                                if !c.is_empty() {
-                                                    ttft_ms.get_or_insert(
-                                                        started.elapsed().as_millis() as u32,
-                                                    );
-                                                    delta_chunks += 1;
-                                                    for (is_thought, piece) in think_parser.push(c) {
-                                                        let blk = if is_thought {
-                                                            StreamBlock::ThoughtDelta(piece)
-                                                        } else {
-                                                            StreamBlock::TextDelta(piece)
-                                                        };
-                                                        if tx.send(blk).await.is_err() {
-                                                            return;
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        "chat.end" => {
-                                            over.store(true, Ordering::Relaxed);
-                                            saw_end = true;
-                                            let result = val.get("result").unwrap_or(&val);
-                                            let stats = result.get("stats").unwrap_or(&Value::Null);
-                                            let total_ms = started.elapsed().as_millis() as u64;
-                                            let ttft = stats
-                                                .get("time_to_first_token_seconds")
-                                                .and_then(Value::as_f64)
-                                                .map(|s| (s * 1000.0).round() as u32)
-                                                .or(ttft_ms)
-                                                .unwrap_or(total_ms as u32);
-                                            let prompt_tokens = stats
-                                                .get("input_tokens")
-                                                .and_then(Value::as_u64)
-                                                .unwrap_or(0)
-                                                as u32;
-                                            let output_tokens = stats
-                                                .get("total_output_tokens")
-                                                .and_then(Value::as_u64)
-                                                .map(|n| n as u32)
-                                                .unwrap_or(delta_chunks);
-                                            let tps = stats
-                                                .get("tokens_per_second")
-                                                .and_then(Value::as_f64)
-                                                .map(|v| v as f32)
-                                                .unwrap_or_else(|| {
-                                                    let decode_ms = total_ms
-                                                        .saturating_sub(ttft as u64)
-                                                        .max(50);
-                                                    (output_tokens as f32)
-                                                        / (decode_ms as f32 / 1000.0)
-                                                });
-                                            let response_id = result
-                                                .get("response_id")
-                                                .and_then(Value::as_str)
-                                                .map(ToString::to_string);
-                                            let stop = result
-                                                .get("stop_reason")
-                                                .and_then(Value::as_str)
-                                                .unwrap_or("");
-                                            let truncated =
-                                                stop == "length" || stop == "max_tokens";
-                                            end_stats = Some(RunStats {
-                                                tok_per_sec: (tps * 10.0).round() / 10.0,
-                                                ttft_ms: ttft,
-                                                prompt_tokens,
-                                                output_tokens,
-                                                total_ms,
-                                                response_id,
-                                                truncated,
-                                            });
-                                        }
-                                        "error" => {
-                                            over.store(true, Ordering::Relaxed);
-                                            let detail = extract_error_detail(&val.to_string());
-                                            let _ = tx
-                                                .send(StreamBlock::Error(format!(
-                                                    "LM Studio stream error: {detail}"
-                                                )))
-                                                .await;
-                                            return;
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                            }
-
-                            if let Some((is_thought, rest)) = think_parser.flush() {
-                                let blk = if is_thought {
-                                    StreamBlock::ThoughtDelta(rest)
-                                } else {
-                                    StreamBlock::TextDelta(rest)
-                                };
-                                if tx.send(blk).await.is_err() {
-                                    return;
-                                }
-                            }
-
-                            let ran_out = end_stats.as_ref().is_some_and(|s| s.truncated);
-                            let problem = if !saw_end {
-                                Some("LM Studio closed the stream unexpectedly before completion")
-                            } else if delta_chunks == 0 && ran_out {
-                                Some("The prompt filled the model's whole context, leaving no room for an answer")
-                            } else if delta_chunks == 0 {
-                                Some("LM Studio returned an empty reply")
-                            } else {
-                                None
-                            };
-                            if let Some(msg) = problem {
-                                let _ = tx.send(StreamBlock::Error(msg.to_string())).await;
-                                return;
-                            }
-                            if think_parser.unconfirmed() && !ran_out {
-                                let _ = tx.send(StreamBlock::ReasoningWasAnswer).await;
-                            }
-                            let stats = end_stats.unwrap_or_else(|| {
-                                let total_ms = started.elapsed().as_millis() as u64;
-                                let ttft = ttft_ms.unwrap_or(total_ms as u32);
-                                let decode_ms = total_ms.saturating_sub(ttft as u64).max(50);
-                                let tps = (delta_chunks as f32) / (decode_ms as f32 / 1000.0);
-                                RunStats {
-                                    tok_per_sec: (tps * 10.0).round() / 10.0,
-                                    ttft_ms: ttft,
-                                    prompt_tokens: 0,
-                                    output_tokens: delta_chunks,
-                                    total_ms,
-                                    response_id: None,
-                                    truncated: false,
-                                }
-                            });
-                            let _ = tx.send(StreamBlock::RunStats(stats)).await;
-                            return;
-                        } else if resp.status() == reqwest::StatusCode::NOT_FOUND
-                            || resp.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED
-                        {
-                            tracing::debug!(
-                                "LM Studio /api/v1/chat returned {} — falling back to /v1/chat/completions",
-                                resp.status()
-                            );
-                        } else {
-                            // Non-fallback error (e.g. 500 or bad model) — fall through to /v1/chat/completions
-                            // only if 404/405; otherwise report the real error directly.
-                            over.store(true, Ordering::Relaxed);
-                            let status = resp.status();
-                            let body = resp.text().await.unwrap_or_default();
-                            let detail = extract_error_detail(&body);
-                            let msg = if detail.is_empty() {
-                                format!("LM Studio returned HTTP {status}")
-                            } else {
-                                format!("LM Studio returned HTTP {status}: {detail}")
-                            };
-                            let _ = tx.send(StreamBlock::Error(msg)).await;
-                            return;
-                        }
-                    }
-                }
-            }
-
-            let started = Instant::now();
-            let mut ttft_ms: Option<u32> = None;
-            let mut delta_chunk_count: u32 = 0;
-            let mut reported_prompt_tokens: Option<u32> = None;
-            let mut reported_output_tokens: Option<u32> = None;
-            let mut finish_reason: Option<String> = None;
-            let mut saw_done = false;
-            let mut stream_errored = false;
-
-            let url = format!("{base_url}/v1/chat/completions");
-            let mut payload = json!({
-                "model": req.model_id,
-                "messages": messages,
-                "stream": true,
-                "stream_options": { "include_usage": true },
-                // Off. A penalty for repeating drops digits and parts of paths from copied text
-                "repeat_penalty": 1.0,
-            });
-            if let Some(most) = req.max_tokens {
-                payload["max_tokens"] = json!(most);
-            }
-
-            let sent = loop {
-                if let Some(effort) = effort {
-                    payload["reasoning_effort"] = json!(effort);
-                }
-                let sent = tokio::time::timeout(
-                    first_token_timeout,
-                    client.post(&url).json(&payload).send(),
-                )
-                .await;
-                // Which efforts a model takes isn't documented, so ask again without one
-                let refused = matches!(&sent, Ok(Ok(r)) if r.status().is_client_error());
-                if !(refused && effort.take().is_some()) {
-                    break sent;
-                }
-                tracing::warn!("LM Studio refused the reasoning setting; using the default");
-                if let Some(fields) = payload.as_object_mut() {
-                    fields.remove("reasoning_effort");
-                }
-            };
-            let resp = match sent {
-                Ok(Ok(r)) if r.status().is_success() => r,
-                Ok(Ok(r)) => {
-                    over.store(true, Ordering::Relaxed);
-                    let status = r.status();
-                    let body = r.text().await.unwrap_or_default();
-                    let detail = extract_error_detail(&body);
-                    let msg = if detail.is_empty() {
-                        format!("LM Studio returned HTTP {status}")
-                    } else {
-                        format!("LM Studio returned HTTP {status}: {detail}")
-                    };
-                    let _ = tx.send(StreamBlock::Error(msg)).await;
+                if let Some(body) = first_message
+                    && asking.ask(Address::New, body, thinking).await
+                {
                     return;
                 }
-                Ok(Err(err)) => {
-                    over.store(true, Ordering::Relaxed);
-                    let _ = tx
-                        .send(StreamBlock::Error(format!("LM Studio unreachable: {err}")))
-                        .await;
-                    return;
-                }
-                Err(_) => {
-                    let _ = tx
-                        .send(StreamBlock::Error(format!(
-                            "LM Studio didn't answer within {} seconds. Try again; if that doesn't help, restart LM Studio.",
-                            first_token_timeout.as_secs()
-                        )))
-                        .await;
-                    return;
-                }
-            };
-
-            let mut byte_stream = resp.bytes_stream();
-            // Buffer raw bytes and split strictly on b'\n' so multi-byte UTF-8 characters split across TCP chunks never corrupt
-            let mut raw_buf: Vec<u8> = Vec::with_capacity(4096);
-            let mut think_parser = ThinkTagParser::new(starts_in_think);
-
-            loop {
-                // Switch from generous 10m prefill timeout to 60s between-chunk timeout only after the first actual token arrives
-                let active_timeout = if ttft_ms.is_some() {
-                    idle_timeout
-                } else {
-                    first_token_timeout
-                };
-                let next_chunk =
-                    match tokio::time::timeout(active_timeout, byte_stream.next()).await {
-                        Ok(Some(res)) => res,
-                        Ok(None) => {
-                            over.store(true, Ordering::Relaxed);
-                            break;
-                        }
-                        Err(_) => {
-                            stream_errored = true;
-                            let when = if ttft_ms.is_some() {
-                                "in the middle of the answer"
-                            } else {
-                                "before the answer began"
-                            };
-                            let _ = tx
-                                .send(StreamBlock::Error(format!(
-                                    "LM Studio stopped answering {when}: nothing came for {} seconds. Try again; if that doesn't help, restart LM Studio.",
-                                    active_timeout.as_secs()
-                                )))
-                                .await;
-                            break;
-                        }
-                    };
-
-                let bytes = match next_chunk {
-                    Ok(b) => b,
-                    Err(err) => {
-                        stream_errored = true;
-                        tracing::warn!("LM Studio broke off an answer: {err}");
-                        let _ = tx
-                            .send(StreamBlock::Error("LM Studio broke off the answer. Try again.".into()))
-                            .await;
-                        break;
-                    }
-                };
-
-                raw_buf.extend_from_slice(&bytes);
-
-                while let Some(nl_pos) = raw_buf.iter().position(|&b| b == b'\n') {
-                    let line_bytes: Vec<u8> = raw_buf.drain(..=nl_pos).collect();
-                    let line_str = String::from_utf8_lossy(&line_bytes);
-                    let line = line_str.trim();
-
-                    let Some(data) = line.strip_prefix("data:") else {
-                        continue;
-                    };
-                    let data = data.trim();
-                    if data.is_empty() {
-                        continue;
-                    }
-                    if data == "[DONE]" {
-                        over.store(true, Ordering::Relaxed);
-                        saw_done = true;
-                        continue;
-                    }
-
-                    let Ok(val) = serde_json::from_str::<Value>(data) else {
-                        continue;
-                    };
-
-                    // Surface SSE error frames returned inline by LM Studio / OpenAI-compatible servers
-                    if let Some(err_val) = val.get("error") {
-                        if !err_val.is_null() {
-                            let detail = extract_error_detail(&val.to_string());
-                            let _ = tx
-                                .send(StreamBlock::Error(format!(
-                                    "LM Studio stream error: {detail}"
-                                )))
-                                .await;
-                            return;
-                        }
-                    }
-
-                    // Capture real prompt & completion usage counts when include_usage emits the usage frame
-                    if let Some(usage) = val.get("usage").filter(|u| u.is_object()) {
-                        if let Some(pt) = usage.get("prompt_tokens").and_then(Value::as_u64) {
-                            reported_prompt_tokens = Some(pt as u32);
-                        }
-                        if let Some(ct) = usage.get("completion_tokens").and_then(Value::as_u64) {
-                            reported_output_tokens = Some(ct as u32);
-                        }
-                    }
-
-                    if let Some(fr) = val
-                        .pointer("/choices/0/finish_reason")
-                        .and_then(Value::as_str)
-                    {
-                        finish_reason = Some(fr.to_string());
-                    }
-
-                    let delta = val
-                        .pointer("/choices/0/delta")
-                        .cloned()
-                        .unwrap_or(Value::Null);
-
-                    if let Some(reasoning) = delta
-                        .get("reasoning_content")
-                        .or_else(|| delta.get("reasoning"))
-                        .and_then(Value::as_str)
-                    {
-                        if !reasoning.is_empty() {
-                            think_parser.on_native_reasoning();
-                            ttft_ms.get_or_insert(started.elapsed().as_millis() as u32);
-                            delta_chunk_count += 1;
-                            if tx
-                                .send(StreamBlock::ThoughtDelta(reasoning.to_string()))
-                                .await
-                                .is_err()
-                            {
-                                // Receiver dropped (user cancelled / deleted chat) — drop HTTP stream immediately!
-                                return;
-                            }
-                        }
-                    }
-
-                    if let Some(content) = delta.get("content").and_then(Value::as_str) {
-                        if !content.is_empty() {
-                            ttft_ms.get_or_insert(started.elapsed().as_millis() as u32);
-                            delta_chunk_count += 1;
-                            for (is_thought, piece) in think_parser.push(content) {
-                                let blk = if is_thought {
-                                    StreamBlock::ThoughtDelta(piece)
-                                } else {
-                                    StreamBlock::TextDelta(piece)
-                                };
-                                if tx.send(blk).await.is_err() {
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            if !stream_errored {
-                if let Some((is_thought, rest)) = think_parser.flush() {
-                    let blk = if is_thought {
-                        StreamBlock::ThoughtDelta(rest)
-                    } else {
-                        StreamBlock::TextDelta(rest)
-                    };
-                    if tx.send(blk).await.is_err() {
-                        return;
-                    }
-                }
-
-                let ran_out = finish_reason.as_deref() == Some("length");
-                // Without [DONE] or a finish reason the connection broke; without output there is no answer
-                let problem = if delta_chunk_count == 0 && ran_out {
-                    Some("The prompt filled the model's whole context, leaving no room for an answer")
-                } else if delta_chunk_count == 0 {
-                    Some("LM Studio returned an empty reply")
-                } else if !saw_done && finish_reason.is_none() {
-                    Some("LM Studio closed the stream unexpectedly before completion")
-                } else {
-                    None
-                };
-                if let Some(msg) = problem {
-                    let _ = tx.send(StreamBlock::Error(msg.to_string())).await;
-                    return;
-                }
-                // The model answered straight away instead of reasoning first
-                if think_parser.unconfirmed() && !ran_out {
-                    let _ = tx.send(StreamBlock::ReasoningWasAnswer).await;
-                }
-
-                let total_ms = started.elapsed().as_millis() as u64;
-                let ttft = ttft_ms.unwrap_or(total_ms as u32);
-                let out_tokens = reported_output_tokens.unwrap_or(delta_chunk_count);
-                let prompt_tokens = reported_prompt_tokens.unwrap_or(0);
-                // Measure true decode throughput: tokens / (total_time - prefill_ttft)
-                let decode_ms = total_ms.saturating_sub(ttft as u64).max(50);
-                let tps = (out_tokens as f32) / (decode_ms as f32 / 1000.0);
-
-                let _ = tx
-                    .send(StreamBlock::RunStats(RunStats {
-                        tok_per_sec: (tps * 10.0).round() / 10.0,
-                        ttft_ms: ttft,
-                        prompt_tokens,
-                        output_tokens: out_tokens,
-                        total_ms,
-                        response_id: None,
-                        truncated: ran_out,
-                    }))
-                    .await;
-            }
+                asking.ask(Address::Old, whole_chat, thinking).await;
             };
             // Stop drops the receiver. Dropping the request too closes the connection, which is
             // the only way to tell LM Studio to stop, even while it is still reading the prompt.
@@ -1339,10 +737,10 @@ impl InferenceProvider for LmStudioProvider {
                 _ = tx.closed() => {}
                 _ = work => {}
             }
-            if !over.load(Ordering::Relaxed) {
-                if let Ok(mut all) = broken_off.lock() {
-                    all.insert(model_id, Instant::now());
-                }
+            if !asking.over.load(Ordering::Relaxed)
+                && let Ok(mut all) = broken_off.lock()
+            {
+                all.insert(asking.model_id, Instant::now());
             }
         });
 
@@ -1428,17 +826,14 @@ mod tests {
             ReasoningSupport::parse(&json!({"capabilities": {"reasoning": {
                 "allowed_options": options, "default": default}}}))
         };
-        let efforts = |m: ReasoningSupport| [Off, Low, High].map(|r| m.effort(r));
-        assert_eq!(efforts(model(&["off", "on"], "on")), [Some("none"), None, None]);
+        let settings = |m: ReasoningSupport| [Off, Low, High].map(|r| m.setting(r));
+        assert_eq!(settings(model(&["off", "on"], "on")), [Some("off"), None, None]);
+        assert_eq!(settings(model(&["off", "on"], "off")), [Some("off"), Some("on"), Some("on")]);
         assert_eq!(
-            efforts(model(&["off", "on"], "off")),
-            [Some("none"), Some("medium"), Some("medium")]
-        );
-        assert_eq!(
-            efforts(model(&["low", "medium", "high"], "medium")),
+            settings(model(&["low", "medium", "high"], "medium")),
             [Some("low"), Some("low"), Some("high")]
         );
-        assert_eq!(efforts(model(&["on"], "on")), [None, None, None]);
-        assert_eq!(efforts(ReasoningSupport::default()), [None, None, None]);
+        assert_eq!(settings(model(&["on"], "on")), [None, None, None]);
+        assert_eq!(settings(ReasoningSupport::default()), [None, None, None]);
     }
 }

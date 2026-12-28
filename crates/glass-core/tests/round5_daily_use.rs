@@ -117,7 +117,7 @@ impl Rig {
 
     /// The same, but the model doesn't load.
     async fn failed_turn(&self, req: StartTurnRequest) -> ChatDetail {
-        let permit = self.runner.admit(req.chat_id.as_deref(), &req.origin).unwrap();
+        let permit = self.runner.admit(req.chat_id.as_deref(), &req.origin, &req.model_id).unwrap();
         let no_room: PrepareModel =
             Box::new(|| Box::pin(async { Err(anyhow::anyhow!("not enough memory")) }));
         let engine: Arc<dyn InferenceProvider> = self.engine.clone();

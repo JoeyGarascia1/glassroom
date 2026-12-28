@@ -1,8 +1,21 @@
+//! The Model Shop: models on Hugging Face that LM Studio can download.
+
 use crate::provider::{ModelFamily, ModelInfo, ModelState};
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::sync::LazyLock;
 use std::time::Duration;
+
+const HUGGING_FACE: &str = "https://huggingface.co";
+
+/// What Hugging Face only sends when asked. It refuses the whole request over a field that it has
+/// for one model but not for a list, such as `usedStorage`. `live_hugging_face` checks this.
+const FIELDS: [&str; 6] = ["safetensors", "gguf", "downloads", "likes", "createdAt", "pipeline_tag"];
+
+/// Kinds of models that can chat. Many others are listed, for speech or pictures.
+const CHAT_KINDS: [&str; 3] = ["text-generation", "image-text-to-text", "any-to-any"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShopModelItem {
@@ -14,10 +27,9 @@ pub struct ShopModelItem {
     pub quantization: String,
     pub format: String,
     pub estimated_size_gb: f64,
+    /// Hugging Face says how large the files are. Otherwise the size is guessed from the name
     #[serde(default)]
     pub size_is_exact: bool,
-    #[serde(default)]
-    pub created_at: Option<String>,
     pub max_context_length: u32,
     pub downloads: u64,
     pub likes: u64,
@@ -25,138 +37,88 @@ pub struct ShopModelItem {
     pub summary: String,
 }
 
-/// Queries live Hugging Face model shops (`lmstudio-community`, `mlx-community`, or global MLX/GGUF),
-/// gracefully falling back to a curated Apple Silicon catalog if offline.
-pub async fn search_model_shop(source: &str, query: Option<&str>) -> Result<Vec<ShopModelItem>> {
+/// Models on Hugging Face from LM Studio's or the MLX community, or MLX models from anyone.
+pub async fn search_model_shop(
+    source: &str,
+    query: Option<&str>,
+    newest: bool,
+) -> Result<Vec<ShopModelItem>> {
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(6))
+        .timeout(Duration::from_secs(8))
         .user_agent("GLASSROOM/0.1")
         .build()?;
-
-    let mut params: Vec<(&str, String)> = vec![
-        ("sort", "downloads".to_string()),
-        ("direction", "-1".to_string()),
-        ("limit", "24".to_string()),
-        ("expand[]", "usedStorage".to_string()),
-        ("expand[]", "createdAt".to_string()),
-        ("expand[]", "lastModified".to_string()),
-    ];
-
-    match source {
-        "lmstudio-community" => {
-            params.push(("author", "lmstudio-community".to_string()));
-        }
-        "mlx-community" => {
-            params.push(("author", "mlx-community".to_string()));
-        }
-        _ => {
-            params.push(("filter", "mlx".to_string()));
-        }
-    }
-
-    if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
-        params.push(("search", q.to_string()));
-    }
-
-    let resp = client
-        .get("https://huggingface.co/api/models")
-        .query(&params)
+    let answer = client
+        .get(format!("{HUGGING_FACE}/api/models"))
+        .query(&request(source, query, newest))
         .send()
-        .await;
-
-    match resp {
-        Ok(r) if r.status().is_success() => {
-            let list: Vec<Value> = r.json().await.unwrap_or_default();
-            let parsed: Vec<ShopModelItem> = list
-                .into_iter()
-                .filter_map(|v| parse_hf_model(&v, source))
-                .collect();
-            if !parsed.is_empty() {
-                return Ok(parsed);
-            }
-        }
-        Ok(r) => {
-            tracing::warn!("Hugging Face shop returned HTTP {}", r.status());
-        }
-        Err(err) => {
-            tracing::warn!("Hugging Face shop unreachable ({err}); serving curated fallback catalog");
-        }
+        .await
+        .context("Hugging Face can't be reached. Is this Mac online?")?;
+    if !answer.status().is_success() {
+        bail!("Hugging Face refused the search ({}).", answer.status());
     }
-
-    Ok(curated_fallback_catalog(source, query))
+    let list: Vec<Value> = answer.json().await.context("Hugging Face's answer was cut off.")?;
+    Ok(list.iter().filter_map(|model| parse(model, source)).collect())
 }
 
-fn parse_hf_model(v: &Value, source: &str) -> Option<ShopModelItem> {
-    let id = v.get("id").and_then(Value::as_str)?.to_string();
-    let mut parts = id.splitn(2, '/');
-    let author = parts.next().unwrap_or(source).to_string();
-    let repo_name = parts.next().unwrap_or(&id).to_string();
+fn request<'a>(source: &'a str, query: Option<&'a str>, newest: bool) -> Vec<(&'a str, &'a str)> {
+    let mut params = vec![
+        ("sort", if newest { "createdAt" } else { "downloads" }),
+        ("direction", "-1"),
+        ("limit", "40"),
+        match source {
+            "lmstudio-community" | "mlx-community" => ("author", source),
+            _ => ("filter", "mlx"),
+        },
+    ];
+    params.extend(FIELDS.map(|field| ("expand[]", field)));
+    params.extend(query.map(str::trim).filter(|q| !q.is_empty()).map(|q| ("search", q)));
+    params
+}
 
-    let downloads = v.get("downloads").and_then(Value::as_u64).unwrap_or(0);
-    let likes = v.get("likes").and_then(Value::as_u64).unwrap_or(0);
-
+fn parse(model: &Value, source: &str) -> Option<ShopModelItem> {
+    let id = model["id"].as_str()?.to_string();
+    if model["pipeline_tag"].as_str().is_some_and(|kind| !CHAT_KINDS.contains(&kind)) {
+        return None;
+    }
+    let (author, name) = id.split_once('/').unwrap_or((source, &id));
     let lower = id.to_lowercase();
-    let format = if lower.contains("gguf") {
-        "gguf".to_string()
-    } else {
-        "mlx".to_string()
-    };
-    let quantization = infer_quantization(&lower);
-    let exact_bytes = v
-        .get("usedStorage")
-        .and_then(Value::as_u64)
-        .filter(|&b| b >= 100_000_000);
-    let (estimated_size_gb, size_is_exact) = match exact_bytes {
-        Some(bytes) => {
-            let gb = (bytes as f64) / (1024.0 * 1024.0 * 1024.0);
-            (((gb * 10.0).round() / 10.0).max(0.1), true)
-        }
-        None => (estimate_size_gb(&lower, &quantization), false),
-    };
-    let created_at = v
-        .get("createdAt")
-        .or_else(|| v.get("lastModified"))
-        .and_then(Value::as_str)
-        .map(ToString::to_string);
-    let family = infer_family(&lower);
-    let display_name = clean_title(&repo_name);
-    let max_context_length = if lower.contains("qwen") || lower.contains("llama-3") || lower.contains("mistral") {
-        131072
-    } else {
-        32768
-    };
+    let format = if model["gguf"].is_object() || lower.contains("gguf") { "gguf" } else { "mlx" };
+    let quantization = quantization(name, format);
+    let files = ["safetensors", "gguf"]
+        .iter()
+        .find_map(|kind| model[kind]["totalFileSize"].as_f64())
+        .map(|bytes| bytes / (1024.0 * 1024.0 * 1024.0));
+    let size_gb = files.unwrap_or_else(|| guess_size_gb(&lower));
 
     Some(ShopModelItem {
-        url: format!("https://huggingface.co/{id}"),
+        url: format!("{HUGGING_FACE}/{id}"),
+        display_name: clean_title(name),
+        author: author.to_string(),
+        source: source.to_string(),
+        family: infer_family(&lower),
         summary: format!(
-            "{} · {} ({} format) from {}",
-            quantization,
-            if estimated_size_gb < 10.0 {
+            "{quantization} · {} ({} format) from {author}",
+            if size_gb < 10.0 {
                 "Compact / 8–16 GB friendly"
-            } else if estimated_size_gb < 45.0 {
+            } else if size_gb < 45.0 {
                 "Workstation / 64 GB+"
             } else {
                 "Frontier Local / 128 GB class"
             },
             format.to_uppercase(),
-            author
         ),
-        id,
-        display_name,
-        author,
-        source: source.to_string(),
-        family,
         quantization,
-        format,
-        estimated_size_gb,
-        size_is_exact,
-        created_at,
-        max_context_length,
-        downloads,
-        likes,
+        format: format.to_string(),
+        estimated_size_gb: ((size_gb * 10.0).round() / 10.0).max(0.1),
+        size_is_exact: files.is_some(),
+        max_context_length: model["gguf"]["context_length"].as_u64().map_or(131_072, |n| n as u32),
+        downloads: model["downloads"].as_u64().unwrap_or(0),
+        likes: model["likes"].as_u64().unwrap_or(0),
+        id,
     })
 }
 
+/// The model as the pretend engine of mock mode lists it once it is "downloaded".
 pub fn shop_item_to_model_info(item: &ShopModelItem) -> ModelInfo {
     ModelInfo {
         id: item.id.clone(),
@@ -192,6 +154,7 @@ pub fn shop_item_to_model_info(item: &ShopModelItem) -> ModelInfo {
         parallel_jobs: 0,
         read_bytes_per_token: 0,
         pile_bytes_per_token: 0,
+        one_job: false,
         layout_known: false,
         work_bytes: 0,
         active_param_ratio: 1.0,
@@ -215,48 +178,41 @@ fn infer_family(lower: &str) -> ModelFamily {
     }
 }
 
-fn infer_quantization(lower: &str) -> String {
-    if lower.contains("4bit") || lower.contains("q4") {
-        "MLX 4-bit".to_string()
-    } else if lower.contains("6bit") || lower.contains("q6") {
-        "MLX 6-bit".to_string()
-    } else if lower.contains("8bit") || lower.contains("q8") {
-        "MLX 8-bit".to_string()
-    } else if lower.contains("fp8") {
-        "FP8".to_string()
-    } else if lower.contains("bf16") || lower.contains("fp16") {
-        "BF16".to_string()
-    } else if lower.contains("gguf") {
-        "GGUF Q4_K_M".to_string()
-    } else {
-        "MLX 4-bit".to_string()
+/// Bits per weight in a name: `4bit`, `6-bit`, `2.5bit`, `Q8_0`, `oQ4e`.
+static BITS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:^|[^0-9.])(\d(?:\.\d)?)[-_ ]?bit|(?:^|[^a-z])o?q(\d(?:\.\d)?)").expect("a fixed pattern")
+});
+
+fn bits(name: &str) -> Option<&str> {
+    let found = BITS.captures(name)?;
+    found.get(1).or_else(|| found.get(2)).map(|m| m.as_str())
+}
+
+fn quantization(name: &str, format: &str) -> String {
+    let lower = name.to_lowercase();
+    match bits(name) {
+        Some(bits) => format!("{} {bits}-bit", format.to_uppercase()),
+        // LM Studio takes this one of several files
+        None if format == "gguf" => "GGUF Q4_K_M".to_string(),
+        None if ["bf16", "fp16", "-f16"].iter().any(|kind| lower.contains(kind)) => "16-bit".to_string(),
+        None => "MLX".to_string(),
     }
 }
 
-fn estimate_size_gb(lower: &str, quant: &str) -> f64 {
-    // Parse parameter count token like "7b", "32b", "70b", "1.5b", "0.5b", "35b"
-    let mut params_b: f64 = 8.0;
-    for token in lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '.') {
-        if let Some(num_str) = token.strip_suffix('b') {
-            if let Ok(val) = num_str.parse::<f64>() {
-                if (0.3..=700.0).contains(&val) {
-                    params_b = val;
-                    break;
-                }
-            }
-        }
-    }
-    let bytes_per_param = if quant.contains("BF16") {
-        2.05
-    } else if quant.contains("8-bit") || quant.contains("FP8") {
-        1.08
-    } else if quant.contains("6-bit") {
-        0.82
+/// From the number of parameters and the bits in the name, for models without a size.
+fn guess_size_gb(lower: &str) -> f64 {
+    let params_b = lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '.')
+        .filter_map(|part| part.strip_suffix('b')?.parse::<f64>().ok())
+        .find(|billions| (0.3..=2000.0).contains(billions))
+        .unwrap_or(8.0);
+    let bits = if lower.contains("bf16") || lower.contains("fp16") {
+        16.0
     } else {
-        0.58 // 4-bit + metadata overhead
+        bits(lower).and_then(|bits| bits.parse().ok()).unwrap_or(4.0)
     };
-    let gb = (params_b * bytes_per_param).max(0.6);
-    (gb * 10.0).round() / 10.0
+    // Smaller weights come with half a bit of scale
+    params_b * (bits + 0.5) / 8.0 * 1e9 / (1024.0 * 1024.0 * 1024.0)
 }
 
 fn clean_title(repo_name: &str) -> String {
@@ -268,129 +224,78 @@ fn clean_title(repo_name: &str) -> String {
         .join(" ")
 }
 
-fn curated_fallback_catalog(source: &str, query: Option<&str>) -> Vec<ShopModelItem> {
-    let all = vec![
-        ShopModelItem {
-            id: "lmstudio-community/Qwen3-4B-MLX-4bit".to_string(),
-            display_name: "Qwen3 4B MLX".to_string(),
-            author: "lmstudio-community".to_string(),
-            source: "lmstudio-community".to_string(),
-            family: ModelFamily::Qwen,
-            quantization: "MLX 4-bit".to_string(),
-            format: "mlx".to_string(),
-            estimated_size_gb: 2.5,
-            size_is_exact: false,
-            created_at: None,
-            max_context_length: 32768,
-            downloads: 418_200,
-            likes: 1290,
-            url: "https://huggingface.co/lmstudio-community/Qwen3-4B-MLX-4bit".to_string(),
-            summary: "Ultra-fast local coding & reasoning model that fits comfortably in 8 GB MacBooks.".to_string(),
-        },
-        ShopModelItem {
-            id: "lmstudio-community/gemma-3-4b-it-MLX-4bit".to_string(),
-            display_name: "Gemma 3 4B Instruct".to_string(),
-            author: "lmstudio-community".to_string(),
-            source: "lmstudio-community".to_string(),
-            family: ModelFamily::Gemma,
-            quantization: "MLX 4-bit".to_string(),
-            format: "mlx".to_string(),
-            estimated_size_gb: 2.4,
-            size_is_exact: false,
-            created_at: None,
-            max_context_length: 32768,
-            downloads: 382_400,
-            likes: 980,
-            url: "https://huggingface.co/lmstudio-community/gemma-3-4b-it-MLX-4bit".to_string(),
-            summary: "Lightweight Google Gemma MLX build ideal for 8 GB Apple Silicon.".to_string(),
-        },
-        ShopModelItem {
-            id: "mlx-community/Qwen2.5-Coder-7B-Instruct-4bit".to_string(),
-            display_name: "Qwen2.5 Coder 7B".to_string(),
-            author: "mlx-community".to_string(),
-            source: "mlx-community".to_string(),
-            family: ModelFamily::Qwen,
-            quantization: "MLX 4-bit".to_string(),
-            format: "mlx".to_string(),
-            estimated_size_gb: 4.4,
-            size_is_exact: false,
-            created_at: None,
-            max_context_length: 65536,
-            downloads: 612_000,
-            likes: 1840,
-            url: "https://huggingface.co/mlx-community/Qwen2.5-Coder-7B-Instruct-4bit".to_string(),
-            summary: "High-accuracy local coding assistant tuned for Apple Metal MLX.".to_string(),
-        },
-        ShopModelItem {
-            id: "lmstudio-community/DeepSeek-R1-Distill-Qwen-32B-MLX-4bit".to_string(),
-            display_name: "DeepSeek R1 32B".to_string(),
-            author: "lmstudio-community".to_string(),
-            source: "lmstudio-community".to_string(),
-            family: ModelFamily::DeepSeek,
-            quantization: "MLX 4-bit".to_string(),
-            format: "mlx".to_string(),
-            estimated_size_gb: 18.6,
-            size_is_exact: false,
-            created_at: None,
-            max_context_length: 65536,
-            downloads: 524_900,
-            likes: 2410,
-            url: "https://huggingface.co/lmstudio-community/DeepSeek-R1-Distill-Qwen-32B-MLX-4bit".to_string(),
-            summary: "Deep reasoning chain-of-thought powerhouse for 32 GB+ Apple Silicon.".to_string(),
-        },
-        ShopModelItem {
-            id: "mlx-community/Llama-3.3-70B-Instruct-4bit".to_string(),
-            display_name: "Llama 3.3 70B".to_string(),
-            author: "mlx-community".to_string(),
-            source: "mlx-community".to_string(),
-            family: ModelFamily::Llama,
-            quantization: "MLX 4-bit".to_string(),
-            format: "mlx".to_string(),
-            estimated_size_gb: 39.8,
-            size_is_exact: false,
-            created_at: None,
-            max_context_length: 131072,
-            downloads: 490_100,
-            likes: 2150,
-            url: "https://huggingface.co/mlx-community/Llama-3.3-70B-Instruct-4bit".to_string(),
-            summary: "70B flagship dense model for 64–128 GB M-series workstations.".to_string(),
-        },
-        ShopModelItem {
-            id: "mlx-community/Mistral-Large-123B-Instruct-4bit".to_string(),
-            display_name: "Mistral Large 123B".to_string(),
-            author: "mlx-community".to_string(),
-            source: "mlx-community".to_string(),
-            family: ModelFamily::Mistral,
-            quantization: "MLX 4-bit".to_string(),
-            format: "mlx".to_string(),
-            estimated_size_gb: 71.4,
-            size_is_exact: false,
-            created_at: None,
-            max_context_length: 131072,
-            downloads: 215_300,
-            likes: 1120,
-            url: "https://huggingface.co/mlx-community/Mistral-Large-123B-Instruct-4bit".to_string(),
-            summary: "Frontier-scale 123B local model requiring 128 GB Unified Memory (blocked on 8 GB hosts).".to_string(),
-        },
-    ];
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
 
-    let q = query.map(|s| s.trim().to_lowercase()).unwrap_or_default();
-    all.into_iter()
-        .filter(|m| {
-            let src_ok = source == "huggingface" || m.source == source;
-            let q_ok = q.is_empty()
-                || m.display_name.to_lowercase().includes(&q)
-                || m.id.to_lowercase().includes(&q);
-            src_ok && q_ok
-        })
-        .collect()
-}
+    #[test]
+    fn asks_only_for_what_a_list_has() {
+        let asked = request("mlx-community", Some(" qwen "), true);
+        let of = |name| -> Vec<&str> { asked.iter().filter(|(n, _)| *n == name).map(|(_, v)| *v).collect() };
+        assert_eq!((of("author"), of("search"), of("sort")), (vec!["mlx-community"], vec!["qwen"], vec!["createdAt"]));
+        for refused in ["usedStorage", "size", "siblings"] {
+            assert!(!of("expand[]").contains(&refused));
+        }
+        let everyone = request("huggingface", Some("  "), false);
+        assert!(everyone.contains(&("filter", "mlx")) && everyone.contains(&("sort", "downloads")));
+        assert!(!everyone.iter().any(|(name, _)| ["author", "search"].contains(name)));
+    }
 
-trait StrContainsExt {
-    fn includes(&self, needle: &str) -> bool;
-}
-impl StrContainsExt for str {
-    fn includes(&self, needle: &str) -> bool {
-        self.contains(needle)
+    #[test]
+    fn sizes_are_those_of_the_files() {
+        // As Hugging Face sends them. By its name, the first one would be 20 GB
+        let mlx = json!({
+            "id": "lmstudio-community/Qwen4-35B-A3B-MLX-4bit", "pipeline_tag": "image-text-to-text",
+            "downloads": 7, "likes": 3, "createdAt": "2026-12-04T18:47:10.000Z",
+            "safetensors": {"parameters": {"U32": 55_516_348_416u64}, "total": 55_964_637_075u64, "totalFileSize": 32_124_000_000u64},
+        });
+        let item = parse(&mlx, "lmstudio-community").unwrap();
+        assert_eq!((item.estimated_size_gb, item.size_is_exact), (29.9, true));
+        assert_eq!((item.quantization.as_str(), item.format.as_str()), ("MLX 4-bit", "mlx"));
+        assert_eq!((item.downloads, item.likes, item.author.as_str()), (7, 3, "lmstudio-community"));
+
+        let gguf = json!({
+            "id": "lmstudio-community/Qwen4-35B-A3B-GGUF",
+            "gguf": {"total": 56_376_690_560u64, "totalFileSize": 36_078_191_840u64, "context_length": 1_048_576},
+        });
+        let item = parse(&gguf, "lmstudio-community").unwrap();
+        assert_eq!((item.estimated_size_gb, item.max_context_length), (33.6, 1_048_576));
+        assert_eq!((item.quantization.as_str(), item.format.as_str()), ("GGUF Q4_K_M", "gguf"));
+
+        // An old upload without a size is guessed, and marked so
+        let old = parse(&json!({"id": "mlx-community/gemma-3-27b-it-4bit"}), "mlx-community").unwrap();
+        assert!(!old.size_is_exact && (13.0..16.0).contains(&old.estimated_size_gb), "{old:?}");
+        // Speech and pictures aren't for chatting
+        let speech = json!({"id": "mlx-community/parakeet-tdt-0.6b-v3", "pipeline_tag": "automatic-speech-recognition"});
+        assert!(parse(&speech, "mlx-community").is_none());
+    }
+
+    #[test]
+    fn bits_are_read_from_the_name() {
+        for (name, expected) in [
+            ("Qwen3.8-27B-MLX-5bit", Some("5")),
+            ("Qwen4-35B-A3B-oQ4e-mtp", Some("4")),
+            ("Agent-Venus-35BA3B-LayerFit-MLX-2.5bit", Some("2.5")),
+            ("OkiAI-Sarashina-3B-MLX-Avg8bit", Some("8")),
+            ("Meta-Llama-3.1-8B-Instruct-Q6_K-GGUF", Some("6")),
+            ("Qwen4-35B-A3B", None),
+            ("orpheus-3b-0.1-ft-bf16", None),
+        ] {
+            assert_eq!(bits(name), expected, "{name}");
+        }
+    }
+
+    /// Run by `scripts/check.sh --live`.
+    #[tokio::test]
+    #[ignore = "asks Hugging Face"]
+    async fn live_hugging_face() {
+        for source in ["lmstudio-community", "mlx-community", "huggingface"] {
+            for newest in [false, true] {
+                let found = search_model_shop(source, Some("qwen"), newest).await.unwrap();
+                let exact = found.iter().filter(|m| m.size_is_exact).count();
+                assert!(found.len() > 5 && exact * 3 > found.len(), "{source}: {exact} of {}", found.len());
+            }
+        }
     }
 }

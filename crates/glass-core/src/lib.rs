@@ -35,6 +35,7 @@ use runner::{
     StreamRunner,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -44,7 +45,7 @@ use telemetry::{
     sample_memory_async,
     sample_memory_breakdown_async,
 };
-use tokio::sync::{Mutex, RwLock, oneshot};
+use tokio::sync::{Mutex, Notify, RwLock, oneshot};
 use tokio_util::sync::CancellationToken;
 use voice::{VoiceDirector, VoiceDirectorSnapshot};
 
@@ -123,12 +124,14 @@ pub struct GlassCore {
     warmed: Mutex<Option<String>>,
     /// Kept beside the database, so a test or second instance never writes the user's real settings.
     config_path: PathBuf,
-    /// Signals the Tauri shell to bring the window to the front (e.g., second instance launch).
-    focus_tx: tokio::sync::broadcast::Sender<()>,
+    /// Asks the app to bring its window to the front, for example at a second start.
+    focus: Notify,
     /// Tracks window visibility/focus so background polling slows down while working in other apps.
     window_on_screen: AtomicBool,
     window_in_front: AtomicBool,
-    sampler_wake: Arc<tokio::sync::Notify>,
+    sampler_wake: Arc<Notify>,
+    /// Held while settings change, so that two changes at once both count
+    settings_lock: Mutex<()>,
 }
 
 const TRUSTED_REPOS_KEY: &str = "trustedRepos";
@@ -215,10 +218,11 @@ impl GlassCore {
             downloads: Mutex::new(HashSet::new()),
             warmed: Mutex::new(None),
             config_path: db_path.with_file_name("config.json"),
-            focus_tx: tokio::sync::broadcast::channel(8).0,
+            focus: Notify::new(),
             window_on_screen: AtomicBool::new(true),
             window_in_front: AtomicBool::new(true),
-            sampler_wake: Arc::new(tokio::sync::Notify::new()),
+            sampler_wake: Arc::new(Notify::new()),
+            settings_lock: Mutex::new(()),
         });
 
         // The mute button is saved as UI state; apply it before anything can speak
@@ -234,11 +238,12 @@ impl GlassCore {
     }
 
     pub fn request_focus(&self) {
-        let _ = self.focus_tx.send(());
+        self.focus.notify_one();
     }
 
-    pub fn subscribe_focus(&self) -> tokio::sync::broadcast::Receiver<()> {
-        self.focus_tx.subscribe()
+    /// Returns when the window is to come to the front. Requests while nobody waits count as one.
+    pub async fn focus_requested(&self) {
+        self.focus.notified().await;
     }
 
     pub fn set_window_on_screen(&self, visible: bool) {
@@ -323,8 +328,8 @@ impl GlassCore {
             self.events.publish(AppEvent::MemoryUpdated(snap));
         }
 
-        // Start the adaptive rolling sampler strictly once:
-        // 5s when focused or running jobs, 15s when unfocused side-by-side & idle, 25s when hidden & idle.
+        // Start the memory watch strictly once. It looks every 5 s while there is something to watch,
+        // and less often while nothing runs and the user is elsewhere. `start_chat_turn` wakes it.
         if !self.sampler_started.swap(true, Ordering::SeqCst) {
             let core_weak = Arc::downgrade(self);
             let wake = Arc::clone(&self.sampler_wake);
@@ -334,7 +339,9 @@ impl GlassCore {
                     let Some(core) = core_weak.upgrade() else {
                         break;
                     };
-                    let busy = !core.get_active_runs().await.is_empty();
+                    // It takes two looks at too little memory before a model makes way
+                    let busy = !core.get_active_runs().await.is_empty()
+                        || core.runner.memory() == MemoryState::Critical;
                     let in_front = core.window_in_front.load(Ordering::Relaxed);
                     let on_screen = core.window_on_screen.load(Ordering::Relaxed);
                     let wait = if busy || in_front {
@@ -489,6 +496,19 @@ impl GlassCore {
         self.events.publish(AppEvent::MemoryUpdated(snap));
     }
 
+    /// Changes the named settings and leaves all others alone. The window, the menu bar and the
+    /// engine each change some, and none of them knows what the others did since it last looked.
+    pub async fn change_config(self: &Arc<Self>, change: Value) -> Result<AppConfig> {
+        let _one_at_a_time = self.settings_lock.lock().await;
+        let mut cfg = serde_json::to_value(&*self.config.read().await)?;
+        for (name, value) in change.as_object().context("Settings come with their names")? {
+            let setting = cfg.get_mut(name).with_context(|| format!("There is no setting `{name}`"))?;
+            *setting = value.clone();
+        }
+        self.update_config(serde_json::from_value(cfg)?).await
+    }
+
+    /// Replaces all settings, see `change_config`.
     pub async fn update_config(self: &Arc<Self>, mut new_cfg: AppConfig) -> Result<AppConfig> {
         new_cfg.sanitize();
         {
@@ -509,6 +529,7 @@ impl GlassCore {
         }
 
         *self.config.write().await = new_cfg.clone();
+        self.events.publish(AppEvent::SettingsChanged(new_cfg.clone()));
 
         // Saving the same port again retries it after a failure
         if new_cfg.mcp_port != prev_port || self.mcp_bind_error.read().await.is_some() {
@@ -550,6 +571,7 @@ impl GlassCore {
                 );
             }
         }
+        self.runner.note_models(&models);
 
         let stats = self.model_stats().await;
         for m in &mut models {
@@ -955,7 +977,7 @@ impl GlassCore {
 
     /// Loads a model from the UI. Returns once the guardrail has passed; the load itself continues
     /// in the background with the lock held, so no chat or MCP request can slip past mid-load.
-    /// A `context_length` of 0 means the profile default.
+    /// A `context_length` of 0 means the one from the settings, see `context_for`.
     pub async fn load_model(
         self: &Arc<Self>,
         model_id: &str,
@@ -973,11 +995,9 @@ impl GlassCore {
             return Ok(models);
         }
         let ctx = match context_length {
-            0 => cfg.current_profile().default_context_length,
-            n => n,
-        }
-        .min(target.max_context_length)
-        .max(1024);
+            0 => self.context_for(&target).await,
+            n => n.min(target.max_context_length).max(1024),
+        };
         self.admit_model_load(&cfg, &target, ctx).await?;
         self.warmed.lock().await.take_if(|id| id.as_str() == model_id);
 
@@ -1269,14 +1289,15 @@ impl GlassCore {
         req: StartTurnRequest,
     ) -> Result<(StartedTurn, oneshot::Receiver<CompletedRunOutput>)> {
         // Reserve the slot and the chat FIRST, so a refused call never loads or unloads models
-        let permit = self.runner.admit(req.chat_id.as_deref(), &req.origin)?;
+        let permit = self.runner.admit(req.chat_id.as_deref(), &req.origin, &req.model_id)?;
         let provider = self.active_provider().await;
         let core_bg = Arc::clone(self);
         let model_id = req.model_id.clone();
 
         // Create chat, persist user message, and return StartedTurn + job_id IMMEDIATELY while
         // running the memory guardrail & model pre-load inside the background job!
-        self.runner
+        let started = self
+            .runner
             .start_turn_async_load(
                 provider,
                 req,
@@ -1286,7 +1307,10 @@ impl GlassCore {
                     Box::pin(async move { core.ensure_model_ready_for_inference(&id).await })
                 }),
             )
-            .await
+            .await;
+        // Memory is about to change, and the watch may be resting
+        self.sampler_wake.notify_one();
+        started
     }
 
     /// Stops a run because the user asked.
@@ -1370,10 +1394,12 @@ impl GlassCore {
 
     pub async fn set_provider_mode(self: &Arc<Self>, mode: ProviderMode) -> Result<BootstrapState> {
         {
+            let _one_at_a_time = self.settings_lock.lock().await;
             let mut cfg = self.config.write().await;
             cfg.provider_mode = mode;
             cfg.auto_live = false;
             cfg.save_to(&self.config_path)?;
+            self.events.publish(AppEvent::SettingsChanged(cfg.clone()));
         }
         self.startup().await;
         let state = self.bootstrap_state().await?;

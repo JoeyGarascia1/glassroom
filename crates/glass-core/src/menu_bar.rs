@@ -59,7 +59,7 @@ pub struct MenuBar {
     bridge_down: bool,
     /// Loaded models: (model_id, display_name, rounded GB)
     loaded_models: Vec<(String, String, u32)>,
-    /// Whole GB free for local models (rounded so 0.1 GB jitter never rebuilds the menu)
+    /// Whole GB free for local models
     free_gb: Option<u32>,
 }
 
@@ -120,7 +120,11 @@ impl MenuBar {
                     .collect();
             }
             AppEvent::MemoryUpdated(snap) => {
-                self.free_gb = Some(snap.free_for_models_gb.round().max(0.0) as u32);
+                let free = snap.free_for_models_gb.max(0.0);
+                // Half a GB up and down is no news, and every change rebuilds the menu
+                if !self.free_gb.is_some_and(|shown| (free - f64::from(shown)).abs() < 0.8) {
+                    self.free_gb = Some(free.round() as u32);
+                }
             }
             _ => {}
         }

@@ -3,6 +3,7 @@ use crate::commands::TauriAppState;
 use crate::window;
 use glass_core::GlassCore;
 use glass_core::menu_bar::{MenuBar, MenuBarView};
+use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::image::Image;
@@ -69,10 +70,10 @@ fn chosen(app: &AppHandle, id: &str) {
             let app_handle = app.clone();
             let core = Arc::clone(&app.state::<TauriAppState>().core);
             tauri::async_runtime::spawn(async move {
-                let mut cfg = core.config.read().await.clone();
-                cfg.always_on_top = !cfg.always_on_top;
-                if let Ok(saved) = core.update_config(cfg).await {
-                    crate::commands::apply_shell_settings(&app_handle, &saved);
+                let on_top = !core.config.read().await.always_on_top;
+                match core.change_config(json!({ "always_on_top": on_top })).await {
+                    Ok(saved) => crate::commands::apply_shell_settings(&app_handle, &saved),
+                    Err(err) => tracing::warn!("Float on Top was not changed: {err}"),
                 }
             });
         }
@@ -93,10 +94,13 @@ fn chosen(app: &AppHandle, id: &str) {
                 let app_handle = app.clone();
                 let core = Arc::clone(&app.state::<TauriAppState>().core);
                 tauri::async_runtime::spawn(async move {
-                    if core.unload_model(&model_id).await.is_ok() {
-                        if let Some(main) = app_handle.get_webview_window("main") {
-                            window::tell(&main, "model-unloaded", &model_id);
+                    match core.unload_for_user(&model_id).await {
+                        Ok(_) => {
+                            if let Some(main) = app_handle.get_webview_window("main") {
+                                window::tell(&main, "model-unloaded", &model_id);
+                            }
                         }
+                        Err(err) => tracing::warn!("{model_id} was not unloaded: {err}"),
                     }
                 });
             } else if let (Some(chat_id), Some(main)) =

@@ -1,6 +1,5 @@
 //! Checks against the real LM Studio on this Mac. Loads a model, so it only runs on request:
-//! `cargo test -p glass-core --test live_lm_studio -- --ignored --nocapture`
-//! `GLASSROOM_LIVE_MODEL` picks the model (default: qwen/qwen3-4b-thinking-2507).
+//! `scripts/check.sh --live`, or with the name of a model behind it.
 use futures::FutureExt;
 use glass_core::GlassCore;
 use glass_core::config::{AppConfig, ProviderMode};
@@ -12,6 +11,17 @@ use glass_core::runner::{
 };
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// The one that was asked for, or the smallest one here.
+async fn live_model() -> String {
+    if let Ok(name) = std::env::var("GLASSROOM_LIVE_MODEL") {
+        return name;
+    }
+    let url = AppConfig::default().lm_studio_base_url;
+    let models = LmStudioProvider::new(url.as_str()).list_models().await.unwrap();
+    let smallest = models.into_iter().min_by(|a, b| a.size_gb.total_cmp(&b.size_gb));
+    smallest.expect("no models installed").id
+}
 
 /// Run this after an LM Studio update. It only reads.
 #[tokio::test]
@@ -46,8 +56,7 @@ async fn the_model_list_still_has_the_fields_glassroom_reads() {
 #[tokio::test]
 #[ignore = "loads a real model in LM Studio"]
 async fn reasoning_stays_out_of_the_answer() {
-    let model = std::env::var("GLASSROOM_LIVE_MODEL")
-        .unwrap_or_else(|_| "qwen/qwen3-4b-thinking-2507".to_string());
+    let model = live_model().await;
     let dir = std::env::temp_dir().join(format!("glassroom_live_{}", uuid::Uuid::new_v4()));
     let mut cfg = AppConfig::detect_for_host();
     cfg.provider_mode = ProviderMode::Live;
@@ -128,18 +137,17 @@ async fn reasoning_stays_out_of_the_answer() {
     if thinks {
         assert!(!out.thought_text.is_empty(), "reasoning was not separated");
     }
-    assert!(
-        out.output_text.contains('5') && out.output_text.len() < 80,
-        "reasoning leaked"
-    );
+    // A very small model can get it wrong, but not at length
+    let length = out.output_text.trim().len();
+    assert!((1..80).contains(&length), "reasoning leaked");
 }
 
 /// Memory is set aside for as many jobs as LM Studio says it runs at once, and it really does.
+/// Models that take one job at a time are loaded that way.
 #[tokio::test]
 #[ignore = "loads a real model in LM Studio"]
 async fn jobs_run_at_once_and_all_of_them_are_counted() {
-    let model = std::env::var("GLASSROOM_LIVE_MODEL")
-        .unwrap_or_else(|_| "qwen/qwen3-4b-thinking-2507".to_string());
+    let model = live_model().await;
     let dir = std::env::temp_dir().join(format!("glassroom_live_{}", uuid::Uuid::new_v4()));
     let mut cfg = AppConfig::detect_for_host();
     cfg.provider_mode = ProviderMode::Live;
@@ -163,6 +171,7 @@ async fn jobs_run_at_once_and_all_of_them_are_counted() {
         );
         assert!(engine.parallel_jobs > 0, "LM Studio no longer says how many jobs it runs at once");
         assert_eq!(loaded.parallel_jobs, engine.parallel_jobs.min(3));
+        assert_eq!(loaded.one_job, engine.parallel_jobs == 1, "LM Studio was told something else");
         assert_eq!(before.kv_cache_gb(2048), loaded.kv_cache_gb(2048), "set aside before the load");
 
         let prompt = "Count from 1 to 60, one number per line.";
@@ -173,7 +182,12 @@ async fn jobs_run_at_once_and_all_of_them_are_counted() {
         let each: Vec<u64> = all.iter().map(|o| o.stats.as_ref().unwrap().total_ms).collect();
         println!("alone {:?}, three at once took {took} ms, each {each:?}", alone.stats);
         assert!(all.iter().all(|o| o.status == "completed"));
-        assert!(took < each.iter().sum::<u64>() * 2 / 3, "they ran one after another");
+        let one_by_one = each.iter().sum::<u64>();
+        if loaded.one_job {
+            assert!(took >= one_by_one, "two ran at once");
+        } else {
+            assert!(took < one_by_one * 2 / 3, "they ran one after another");
+        }
     })
     .catch_unwind()
     .await;
@@ -223,8 +237,7 @@ async fn ask(
 #[tokio::test]
 #[ignore = "loads a real model in LM Studio"]
 async fn the_engine_does_what_glassroom_relies_on() {
-    let model = std::env::var("GLASSROOM_LIVE_MODEL")
-        .unwrap_or_else(|_| "qwen/qwen3-4b-thinking-2507".to_string());
+    let model = live_model().await;
     let dir = std::env::temp_dir().join(format!("glassroom_live_{}", uuid::Uuid::new_v4()));
     let mut cfg = AppConfig::detect_for_host();
     cfg.provider_mode = ProviderMode::Live;
@@ -288,8 +301,7 @@ async fn the_engine_does_what_glassroom_relies_on() {
 #[tokio::test]
 #[ignore = "loads a real model in LM Studio"]
 async fn a_long_log_is_counted_right_and_read_to_its_end() {
-    let model = std::env::var("GLASSROOM_LIVE_MODEL")
-        .unwrap_or_else(|_| "qwen/qwen3-4b-thinking-2507".to_string());
+    let model = live_model().await;
     let dir = std::env::temp_dir().join(format!("glassroom_live_{}", uuid::Uuid::new_v4()));
     let mut cfg = AppConfig::detect_for_host();
     cfg.provider_mode = ProviderMode::Live;

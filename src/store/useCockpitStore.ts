@@ -98,6 +98,8 @@ export function pickModel(models: ModelInfo[], ...preferred: string[]): string {
 
 /** How many models the sidebar shows before the user has pinned any */
 const PINS_AT_FIRST = 3;
+/** From this width on, the sidebar is always there */
+const WIDE = 900;
 
 /** The models with a switch in the sidebar. Until the user chooses, the main and the bulk model and
  *  the first of the others. */
@@ -105,7 +107,8 @@ export function pinnedModels(
   s: Pick<CockpitState, "models" | "pinnedModelIds" | "config">
 ): string[] {
   if (s.pinnedModelIds) return s.pinnedModelIds;
-  const first = [s.config?.main_model?.now, s.config?.bulk_model?.now, ...s.models.map((m) => m.id)];
+  const roles = [s.config?.main_model?.now?.model, s.config?.bulk_model?.now?.model];
+  const first = [...roles, ...s.models.map((m) => m.id)];
   const installed = first.filter((id): id is string => s.models.some((m) => m.id === id));
   return [...new Set(installed)].slice(0, PINS_AT_FIRST);
 }
@@ -427,7 +430,11 @@ interface CockpitState {
   shopModels: ShopModelItem[];
   shopSource: "lmstudio-community" | "mlx-community" | "huggingface";
   shopQuery: string;
+  /** Sorted by date instead of by downloads */
+  shopNewest: boolean;
   shopLoading: boolean;
+  /** Why there is no list, in words for the user */
+  shopError: string | null;
   downloads: Record<string, DownloadState>;
 
   // Navigation & Split Layout (Split is a layout state inside Chats, NOT a separate tab)
@@ -531,7 +538,9 @@ interface CockpitState {
   refreshMemoryBreakdown: () => Promise<void>;
   setShopSource: (source: "lmstudio-community" | "mlx-community" | "huggingface") => void;
   setShopQuery: (q: string) => void;
-  fetchModelShop: (source?: "lmstudio-community" | "mlx-community" | "huggingface", query?: string) => Promise<void>;
+  setShopNewest: (newest: boolean) => void;
+  /** Lists what the shop's source, search and sorting ask for. `again` asks even if it is known. */
+  fetchModelShop: (again?: boolean) => Promise<void>;
   downloadShopModel: (item: ShopModelItem) => Promise<void>;
   downloadSttModel: () => Promise<void>;
   downloadTtsModel: () => Promise<void>;
@@ -680,7 +689,9 @@ export const useCockpitStore = create<CockpitState>((set, get) => ({
   shopModels: [],
   shopSource: "lmstudio-community",
   shopQuery: "",
+  shopNewest: false,
   shopLoading: false,
+  shopError: null,
   downloads: {},
 
   theme: "light",
@@ -900,9 +911,12 @@ export const useCockpitStore = create<CockpitState>((set, get) => ({
   addCustomFolder: (rawName: string) => {
     const name = rawName.trim();
     if (!name) return;
-    const id = name.toLowerCase().replace(/[^a-z0-9]+/g, "-");
-    if (get().customFolders.some((f) => f.id === id)) return;
-    const next = [...get().customFolders, { id, name }];
+    const { customFolders } = get();
+    if (customFolders.some((f) => f.name.toLowerCase() === name.toLowerCase())) return;
+    const plain = name.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "-");
+    // Two names of signs only would both be "-"
+    const id = plain === "-" || customFolders.some((f) => f.id === plain) ? crypto.randomUUID() : plain;
+    const next = [...customFolders, { id, name }];
     set({ customFolders: next });
     void api.setUiState("customFolders", next);
   },
@@ -1020,13 +1034,13 @@ export const useCockpitStore = create<CockpitState>((set, get) => ({
   },
 
   updateConfig: (patch) => {
-    // The backend takes the whole config, so two saves at once would undo each other
+    // A change can depend on the settings before it, so they are saved one after another
     const save = configSaves.then(async () => {
       const cur = get().config;
       if (!cur) return false;
       const change = typeof patch === "function" ? patch(cur) : patch;
       try {
-        set({ config: await api.updateConfig({ ...cur, ...change }) });
+        set({ config: await api.updateConfig(cur, change) });
         return true;
       } catch (err) {
         get().showToast(String(err));
@@ -1128,9 +1142,12 @@ export const useCockpitStore = create<CockpitState>((set, get) => ({
       if (reqId === chatSearchReqId) void search();
     }, 180);
   },
-  // The list marks failed chats itself, so opening it counts as having seen them
-  setSidebarOpen: (sidebarOpen) =>
-    set((s) => ({ sidebarOpen, unseenFailures: sidebarOpen ? [] : s.unseenFailures })),
+  // The list marks failed chats itself, so opening it counts as having seen them. A wide window
+  // always shows it, and Esc would first have to close what nobody sees
+  setSidebarOpen: (open) => {
+    const sidebarOpen = open && window.innerWidth < WIDE;
+    set((s) => ({ sidebarOpen, unseenFailures: sidebarOpen ? [] : s.unseenFailures }));
+  },
   loadOlderChats: async () => {
     // Everything newer than the last loaded page is in the list, so counting it gives the offset
     // even after chats were added, deleted or opened from search
@@ -1204,34 +1221,31 @@ export const useCockpitStore = create<CockpitState>((set, get) => ({
       set({ memoryBreakdown: breakdown, memory: breakdown.snapshot });
     } catch {}
   },
-  setShopSource: (shopSource) => {
-    set({ shopSource });
-  },
+  setShopSource: (shopSource) => set({ shopSource }),
   setShopQuery: (shopQuery) => set({ shopQuery }),
-  fetchModelShop: async (sourceOverride, queryOverride) => {
-    const source = sourceOverride ?? get().shopSource;
-    const query = queryOverride ?? get().shopQuery;
-    const cacheKey = `${source}::${query.trim().toLowerCase()}`;
-    const cached = shopQueryCache.get(cacheKey);
+  setShopNewest: (shopNewest) => set({ shopNewest }),
+  fetchModelShop: async (again = false) => {
+    const { shopSource, shopQuery, shopNewest } = get();
+    const cacheKey = `${shopSource}::${shopNewest}::${shopQuery.trim().toLowerCase()}`;
     const reqId = ++shopSearchReqId;
-    if (cached) {
-      set({ shopModels: cached, shopLoading: false });
+    const known = again ? undefined : shopQueryCache.get(cacheKey);
+    if (known) {
+      set({ shopModels: known, shopLoading: false, shopError: null });
       return;
     }
     set({ shopLoading: true });
     try {
-      const items = await api.searchModelShop(source, query);
-      if (reqId !== shopSearchReqId) return;
+      const items = await api.searchModelShop(shopSource, shopQuery, shopNewest);
       if (shopQueryCache.size > 48) {
         const oldest = shopQueryCache.keys().next().value;
         if (oldest !== undefined) shopQueryCache.delete(oldest);
       }
       shopQueryCache.set(cacheKey, items);
-      set({ shopModels: items, shopLoading: false });
+      if (reqId !== shopSearchReqId) return;
+      set({ shopModels: items, shopLoading: false, shopError: null });
     } catch (err) {
       if (reqId !== shopSearchReqId) return;
-      set({ shopLoading: false });
-      get().showToast(String(err));
+      set({ shopModels: [], shopLoading: false, shopError: String(err) });
     }
   },
   downloadShopModel: async (item) => {
@@ -1915,6 +1929,7 @@ export const useCockpitStore = create<CockpitState>((set, get) => ({
       let notices = s.notices;
       let memory = s.memory;
       let activity24h = s.activity24h;
+      let config = s.config;
       let engineHealth = s.engineHealth;
       let engineDetail = s.engineDetail;
       let chats = s.chats;
@@ -1967,6 +1982,9 @@ export const useCockpitStore = create<CockpitState>((set, get) => ({
             break;
           case "activity_updated":
             activity24h = evt.payload;
+            break;
+          case "settings_changed":
+            config = evt.payload;
             break;
           case "engine_health_changed":
             engineHealth = evt.payload.health;
@@ -2232,6 +2250,7 @@ export const useCockpitStore = create<CockpitState>((set, get) => ({
         notices,
         memory,
         activity24h,
+        config,
         engineHealth,
         engineDetail,
         chats,

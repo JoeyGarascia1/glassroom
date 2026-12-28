@@ -1,6 +1,8 @@
 import type { AppConfig, ModelInfo } from "../types";
 
 const GIB = 1024 ** 3;
+/** What MLX leaves behind while it writes, in full contexts */
+const OLD_COPIES = 2.5;
 const round1 = (n: number) => Math.round(n * 10) / 10;
 
 /** Context length a model gets when nobody picks one: its per-role override if assigned to
@@ -21,5 +23,7 @@ export function neededGb(model: ModelInfo, contextLength: number): number {
   const once = model.read_bytes_per_token * contextLength + model.work_bytes;
   const jobs = Math.max(model.parallel_jobs, 1);
   const pile = model.pile_bytes_per_token * contextLength * jobs * (jobs + 1);
-  return round1(model.size_gb + round1((job * jobs + pile + once) / GIB));
+  const copies = model.format.toLowerCase() === "mlx" ? OLD_COPIES : 0;
+  const old = copies * model.kv_bytes_per_token * contextLength;
+  return round1(model.size_gb + round1((job * jobs + pile + old + once) / GIB));
 }

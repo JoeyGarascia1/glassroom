@@ -1,4 +1,6 @@
 //! What makes delegating pay off, against a fake LM Studio.
+mod common;
+
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -7,6 +9,7 @@ use axum::{Json, Router};
 use glass_core::GlassCore;
 use glass_core::config::{AppConfig, ProviderMode};
 use glass_core::provider::Reasoning;
+use glass_core::roles::{ModelRole, RoleModel};
 use glass_core::runner::StartTurnRequest;
 use glass_core::runner::admission::MemoryState;
 use serde_json::{Value, json};
@@ -34,6 +37,15 @@ struct Fake {
     chats: Mutex<Vec<Value>>,
     /// "held" models answer once per permit
     release: Semaphore,
+    /// Every load, as (model, context)
+    loads: Mutex<Vec<(String, u64)>>,
+}
+
+impl Fake {
+    fn context_of(&self, id: &str) -> Option<u64> {
+        let loads = self.loads.lock().unwrap();
+        loads.iter().rev().find(|(model, _)| model == id).map(|(_, context)| *context)
+    }
 }
 
 async fn models(State(f): State<Arc<Fake>>) -> Json<Value> {
@@ -44,7 +56,7 @@ async fn models(State(f): State<Arc<Fake>>) -> Json<Value> {
             let instances: Vec<Value> = loaded
                 .iter()
                 .filter(|l| l == id)
-                .map(|l| json!({"id": l, "config": {}}))
+                .map(|l| json!({"id": l, "config": {"context_length": f.context_of(l)}}))
                 .collect();
             let reasoning = match *id {
                 "thinker" => json!({"allowed_options": ["off", "on"], "default": "on"}),
@@ -64,7 +76,8 @@ async fn load(State(f): State<Arc<Fake>>, Json(b): Json<Value>) -> Json<Value> {
     let id = b["model"].as_str().unwrap().to_string();
     assert_eq!(b["echo_load_config"], true);
     // "small" never gets the context it was asked for
-    let context = if id == "small" { json!(1024) } else { b["context_length"].clone() };
+    let context = if id == "small" { 1024 } else { b["context_length"].as_u64().unwrap() };
+    f.loads.lock().unwrap().push((id.clone(), context));
     f.loaded.lock().unwrap().push(id);
     Json(json!({"status": "loaded", "load_config": {"context_length": context}}))
 }
@@ -127,6 +140,7 @@ impl Rig {
             loaded: Mutex::default(),
             chats: Mutex::default(),
             release: Semaphore::new(0),
+            loads: Mutex::default(),
         });
         let app = Router::new()
             .route("/api/v1/models", get(models))
@@ -136,7 +150,7 @@ impl Rig {
             .with_state(Arc::clone(&fake));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        tokio::spawn(async move { axum::serve(listener, common::both_addresses(app, addr)).await.unwrap() });
 
         let dir = std::env::temp_dir().join(format!("glassroom_r5_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(dir.join("shared")).unwrap();
@@ -763,8 +777,13 @@ async fn reasoning_can_be_set_per_task() {
     assert_eq!(effort, "none");
     assert!(note.contains("although"), "it reasoned anyway: {note}");
     assert_eq!(run("thinker", Value::Null).await, (Value::Null, "null".into()));
-    // No such setting: nothing is sent. Refused by LM Studio: asked again without it
-    assert_eq!(run("echo", json!("high")).await.0, Value::Null);
+    // No such setting: nothing is sent, and the agent hears of it
+    for (model, level) in [("echo", "high"), ("thinker", "low")] {
+        let (effort, note) = run(model, json!(level)).await;
+        assert_eq!(effort, Value::Null);
+        assert!(note.contains(&format!("no `{level}` level")), "{note}");
+    }
+    // Refused by LM Studio: asked again without it
     let before = r.fake.chats.lock().unwrap().len();
     assert_eq!(run("picky", json!("high")).await.0, Value::Null);
     let sent = r.fake.chats.lock().unwrap()[before..].to_vec();
@@ -961,4 +980,66 @@ async fn an_agent_is_told_when_its_answer_was_not_saved() {
     assert_eq!((facts["status"].as_str(), output.as_str()), (Some("completed"), "ok"));
     assert!(facts["note"].as_str().unwrap().contains("could not save this answer"), "{facts}");
     db.close().await;
+}
+
+fn role(model: &str, context: u32) -> ModelRole {
+    let now = RoleModel { model: model.into(), reasoning: None, context_length: Some(context) };
+    ModelRole { now: Some(now), before: None }
+}
+
+/// The context the user gave a role counts however the model is loaded, and agents hear of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_role_has_one_context_wherever_it_is_used() {
+    let r = Rig::new(3).await;
+    let mcp = Mcp::plain(&r.core).await;
+    let mut cfg = r.core.config.read().await.clone();
+    cfg.main_model = role("echo", 6144);
+    cfg.bulk_model = role("thinker", 2048);
+    r.core.update_config(cfg).await.unwrap();
+
+    let listed = mcp.ok("list_local_models", json!({})).await;
+    let told = |id: &str| {
+        let models = listed["models"].as_array().unwrap();
+        models.iter().find(|m| m["id"] == id).unwrap()["context_length"].clone()
+    };
+    assert_eq!((told("echo"), told("thinker"), told("cut")), (json!(6144), json!(2048), json!(4096)));
+
+    // By its switch in the window, and by a job
+    r.core.load_model("echo", 0).await.unwrap();
+    mcp.ok("delegate_local_task", json!({"task": "t", "model": "bulk"})).await;
+    eventually("both are loaded", async || r.fake.loads.lock().unwrap().len() == 2).await;
+    assert_eq!((r.fake.context_of("echo"), r.fake.context_of("thinker")), (Some(6144), Some(2048)));
+}
+
+/// Groups that are suggested to an agent have to be accepted when it sends them.
+#[tokio::test(flavor = "multi_thread")]
+async fn suggested_groups_of_files_fit() {
+    let r = Rig::new(3).await;
+    let mcp = Mcp::plain(&r.core).await;
+    let shared = std::fs::canonicalize(r.dir.join("shared")).unwrap();
+    let mut cfg = r.core.config.read().await.clone();
+    cfg.agent_folders = vec![shared.display().to_string()];
+    r.core.update_config(cfg).await.unwrap();
+    let make = |count: usize, words: usize| -> Vec<String> {
+        (0..count)
+            .map(|n| {
+                let path = shared.join(format!("{words}-part, {n}.txt"));
+                std::fs::write(&path, format!("some words here {n} ").repeat(words)).unwrap();
+                path.display().to_string()
+            })
+            .collect()
+    };
+    let args = |files: Value| json!({"task": "t", "model": "echo", "files": files});
+    // More files than one job takes, and few files that are too long together. A job has 3,072 tokens
+    for (files, at_least) in [(make(30, 110), 3), (make(6, 250), 2)] {
+        let err = mcp.error("start_local_job", args(json!(files))).await;
+        let (_, list) = err.split_once("Groups that fit: ").unwrap_or_else(|| panic!("{err}"));
+        let mut read = serde_json::Deserializer::from_str(list).into_iter::<Vec<Vec<String>>>();
+        let groups = read.next().unwrap().unwrap();
+        assert!(groups.len() >= at_least, "{groups:?}");
+        assert_eq!(groups.concat().len(), files.len(), "each file is in one group");
+        for group in groups {
+            mcp.ok("delegate_local_task", args(json!(group))).await;
+        }
+    }
 }

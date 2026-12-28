@@ -1,4 +1,6 @@
 //! Round 4 audit: runs, memory and the agent bridge against a fake LM Studio.
+mod common;
+
 use axum::body::Body;
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
@@ -185,7 +187,7 @@ async fn rig(
         .with_state(Arc::clone(&fake));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    tokio::spawn(async move { axum::serve(listener, common::both_addresses(app, addr)).await.unwrap() });
 
     let dir = std::env::temp_dir().join(format!("glassroom_r4_{}", uuid::Uuid::new_v4()));
     let mut cfg = AppConfig {
@@ -272,9 +274,12 @@ async fn first_token_limit_covers_every_silent_wait() {
         let reply = async {
             match p.stream_chat(req).await {
                 Err(err) => err.to_string(),
-                Ok(mut rx) => match rx.recv().await {
-                    Some(StreamBlock::Error(err)) => err,
-                    other => panic!("{model}: expected an error, got {other:?}"),
+                Ok(mut rx) => loop {
+                    match rx.recv().await {
+                        Some(StreamBlock::Error(err)) => break err,
+                        Some(StreamBlock::PromptEval { .. }) => {}
+                        other => panic!("{model}: expected an error, got {other:?}"),
+                    }
                 },
             }
         };

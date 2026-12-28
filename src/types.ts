@@ -102,6 +102,8 @@ export interface ModelInfo {
   read_bytes_per_token: number;
   /** Freed memory the engine piles up while chats run, per token, times chats x (chats + 1) */
   pile_bytes_per_token: number;
+  /** Runs one chat at a time, because the engine would run out of memory with two */
+  one_job: boolean;
   /** False when the figures are only estimated from the model's size */
   layout_known: boolean;
   /** Buffers and a safety margin. Once per model */
@@ -176,8 +178,8 @@ export interface ShopModelItem {
   quantization: string;
   format: string;
   estimated_size_gb: number;
+  /** Hugging Face says how large the files are. Otherwise the size is guessed from the name. */
   size_is_exact?: boolean;
-  created_at?: string | null;
   max_context_length: number;
   downloads: number;
   likes: number;
@@ -475,6 +477,7 @@ export type AppEvent =
   | { type: "model_load_progress"; payload: { model_id: string; pct: number; state: string } }
   | { type: "memory_updated"; payload: MemorySnapshot }
   | { type: "activity_updated"; payload: HourlyActivityPoint[] }
+  | { type: "settings_changed"; payload: AppConfig }
   | {
       type: "engine_health_changed";
       payload: { health: EngineHealth; provider_mode: ProviderMode; detail: string };

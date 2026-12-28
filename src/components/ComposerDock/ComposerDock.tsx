@@ -94,6 +94,7 @@ export const ComposerDock: React.FC<{ inPage?: boolean }> = ({ inPage }) => {
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const anchorRef = useRef<HTMLDivElement | null>(null);
+  const dockRef = useRef<HTMLFormElement | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
   const activeModel = models.find((m) => m.id === selectedModelId);
   const noModelLabel =
@@ -132,6 +133,26 @@ export const ComposerDock: React.FC<{ inPage?: boolean }> = ({ inPage }) => {
     el.style.height = "auto";
     el.style.height = `${Math.min(140, Math.max(24, el.scrollHeight))}px`;
   }, [composerDraft]);
+
+  // The end of the chat and "Latest" stay above the box, however many lines it has
+  useLayoutEffect(() => {
+    const dock = dockRef.current;
+    const around = anchorRef.current?.parentElement;
+    if (!dock || !around || inPage) return;
+    let frame = 0;
+    const observer = new ResizeObserver(() => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() =>
+        around.style.setProperty("--box-height", `${dock.offsetHeight}px`)
+      );
+    });
+    observer.observe(dock);
+    return () => {
+      observer.disconnect();
+      cancelAnimationFrame(frame);
+      around.style.removeProperty("--box-height");
+    };
+  }, [inPage]);
 
   useLayoutEffect(() => {
     const el = textareaRef.current;
@@ -284,6 +305,7 @@ export const ComposerDock: React.FC<{ inPage?: boolean }> = ({ inPage }) => {
       )}
 
       <form
+        ref={dockRef}
         className="composer-dock liquid-glass"
         onSubmit={handleSubmit}
       >

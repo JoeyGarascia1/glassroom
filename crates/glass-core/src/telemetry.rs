@@ -319,93 +319,16 @@ fn unfilled_gb(may_fill_gb: f64, engine_gb: f64, known_gb: f64) -> f64 {
     (may_fill_gb - filled).max(0.0)
 }
 
-/// What LM Studio holds in all (covers LM Studio.app, default/moved `~/.lmstudio`, `~/.cache/lm-studio`, and standalone `llmster`).
-/// Caches matched PIDs for 30s to avoid scanning all ~800 macOS PIDs every 5 seconds.
-#[cfg(target_os = "macos")]
+/// What LM Studio holds in all: the app, its engine and the version without a window, also when its
+/// folder was moved. Looking through all processes takes a millisecond. Remembering them instead
+/// would miss the one that has just loaded a model.
 pub fn engine_memory_gb() -> f64 {
-    static PID_CACHE: OnceLock<Mutex<(Instant, Vec<libc::pid_t>)>> = OnceLock::new();
-    let cache = PID_CACHE.get_or_init(|| {
-        Mutex::new((Instant::now() - Duration::from_secs(60), Vec::new()))
-    });
-
-    let matches_engine = |path: &str, custom_home: Option<&str>| -> bool {
-        if path.contains("/LM Studio.app/")
-            || path.contains("/.lmstudio/")
-            || path.contains("/.cache/lm-studio/")
-        {
-            return true;
-        }
-        if let Some(home) = custom_home {
-            if !home.is_empty() && path.starts_with(home) {
-                return true;
-            }
-        }
-        let base = path.rsplit('/').next().unwrap_or("");
-        base == "llmster" || base == "lms"
-    };
-
-    let read_rusage = |pids: &[libc::pid_t]| -> Option<u64> {
-        let mut sum: u64 = 0;
-        for &pid in pids {
-            let mut usage: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
-            let rc = unsafe {
-                libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V2, (&raw mut usage).cast())
-            };
-            if rc != 0 {
-                return None;
-            }
-            sum = sum.saturating_add(usage.ri_phys_footprint);
-        }
-        Some(sum)
-    };
-
-    if let Ok(guard) = cache.lock() {
-        if !guard.1.is_empty() && guard.0.elapsed() < Duration::from_secs(30) {
-            if let Some(bytes) = read_rusage(&guard.1) {
-                return bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-            }
-        }
-    }
-
-    let custom_home = crate::provider::layout::lm_home()
-        .map(|p| p.to_string_lossy().into_owned());
-    let mut matched = Vec::new();
-    // SAFETY: each call gets a buffer of its own and that buffer's size
-    let bytes: u64 = unsafe {
-        let count = libc::proc_listallpids(std::ptr::null_mut(), 0).max(0) as usize;
-        let mut pids = vec![0 as libc::pid_t; count + 64];
-        let room = (pids.len() * size_of::<libc::pid_t>()) as libc::c_int;
-        let count = libc::proc_listallpids(pids.as_mut_ptr().cast(), room).max(0) as usize;
-        pids.truncate(count);
-        let mut sum = 0u64;
-        for pid in pids {
-            let mut path = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-            let length = libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32);
-            if length > 0
-                && matches_engine(
-                    &String::from_utf8_lossy(&path[..length as usize]),
-                    custom_home.as_deref(),
-                )
-            {
-                matched.push(pid);
-                let mut usage: libc::rusage_info_v2 = std::mem::zeroed();
-                if libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V2, (&raw mut usage).cast()) == 0 {
-                    sum = sum.saturating_add(usage.ri_phys_footprint);
-                }
-            }
-        }
-        sum
-    };
-
-    if let Ok(mut guard) = cache.lock() {
-        *guard = (Instant::now(), matched);
-    }
-    bytes as f64 / (1024.0 * 1024.0 * 1024.0)
-}
-
-#[cfg(not(target_os = "macos"))]
-pub fn engine_memory_gb() -> f64 {
-    0.0
+    let home = crate::provider::layout::lm_home().map(|p| p.to_string_lossy().into_owned());
+    processes_gb(|path| {
+        ["/LM Studio.app/", "/.lmstudio/", "/.cache/lm-studio/"].iter().any(|part| path.contains(part))
+            || home.as_ref().is_some_and(|home| !home.is_empty() && path.starts_with(home))
+            || matches!(path.rsplit('/').next(), Some("llmster" | "lms"))
+    })
 }
 
 /// Memory (GB) of the processes whose program `belongs`, as Activity Monitor counts it: with what

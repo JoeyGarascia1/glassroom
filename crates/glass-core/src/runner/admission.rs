@@ -3,6 +3,9 @@
 //! The person's own chats start at once or are refused. Agents' jobs may use every slot but one, so
 //! a slot is left for the person, and wait in line when theirs are taken. They also wait while the
 //! Mac is short of memory, because every job that runs beside another one needs more of it.
+//!
+//! Some models take one job at a time (`ContextLayout::one_job`). Everyone waits for those, the
+//! person at the front of the line.
 use super::awake::KeepAwake;
 use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
@@ -47,14 +50,25 @@ struct State {
     agents: usize,
     /// Chats with a run that is waiting, loading or answering
     chats: HashSet<String>,
+    /// Models that take one job at a time, and those of them that have one
+    one_job: HashSet<String>,
+    taken: HashSet<String>,
     waiting: VecDeque<Waiter>,
     next_ticket: u64,
     awake: KeepAwake,
     memory: MemoryState,
 }
 
+/// What decides when a run may start.
+struct Run {
+    agent: bool,
+    /// Its model, if that takes one job at a time
+    one_job: Option<String>,
+}
+
 struct Waiter {
     ticket: u64,
+    run: Run,
     grant: oneshot::Sender<Slot>,
 }
 
@@ -74,19 +88,24 @@ impl State {
         }
     }
 
-    fn agent_may_start(&self) -> bool {
-        self.free_for_agents() > 0
+    fn may_start(&self, run: &Run) -> bool {
+        let room = if run.agent { self.free_for_agents() > 0 } else { self.running < self.max };
+        room && !run.one_job.as_ref().is_some_and(|model| self.taken.contains(model))
     }
 
-    fn take_slot(&mut self, agent: bool) {
+    fn take_slot(&mut self, run: &Run) {
         self.running += 1;
-        self.agents += usize::from(agent);
+        self.agents += usize::from(run.agent);
+        self.taken.extend(run.one_job.clone());
         self.awake.set(true);
     }
 
-    fn free_slot(&mut self, agent: bool) {
+    fn free_slot(&mut self, run: &Run) {
         self.running -= 1;
-        self.agents -= usize::from(agent);
+        self.agents -= usize::from(run.agent);
+        if let Some(model) = &run.one_job {
+            self.taken.remove(model);
+        }
         self.awake.set(self.running > 0);
     }
 }
@@ -94,12 +113,12 @@ impl State {
 /// One parallel run. Dropping it starts the next job in line.
 struct Slot {
     admission: Arc<Admission>,
-    agent: bool,
+    run: Run,
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        self.admission.lock().free_slot(self.agent);
+        self.admission.lock().free_slot(&self.run);
         self.admission.start_waiting();
     }
 }
@@ -171,6 +190,8 @@ impl Admission {
                 running: 0,
                 agents: 0,
                 chats: HashSet::new(),
+                one_job: HashSet::new(),
+                taken: HashSet::new(),
                 waiting: VecDeque::new(),
                 next_ticket: 0,
                 awake: KeepAwake::default(),
@@ -201,34 +222,43 @@ impl Admission {
         self.lock().memory
     }
 
+    /// Which models take one job at a time.
+    pub fn set_one_job(&self, models: HashSet<String>) {
+        self.lock().one_job = models;
+    }
+
     /// Whether a chat of the user's own could start now.
-    pub fn has_room(&self) -> bool {
+    pub fn has_room(&self, model_id: &str) -> bool {
         let s = self.lock();
-        s.running < s.max
+        s.running < s.max && !s.taken.contains(model_id)
     }
 
     /// Reserves a slot and the chat before any model is loaded or unloaded. An agent's job gets a
-    /// place in line instead when no slot is free; the person's chat is refused.
-    pub fn admit(self: &Arc<Self>, chat_id: Option<&str>, agent: bool) -> Result<Permit> {
+    /// place in line instead when no slot is free; the person's chat is refused. Both wait when the
+    /// model takes one job at a time and has one.
+    pub fn admit(
+        self: &Arc<Self>,
+        chat_id: Option<&str>,
+        agent: bool,
+        model_id: &str,
+    ) -> Result<Permit> {
         let mut s = self.lock();
         if chat_id.is_some_and(|id| s.chats.contains(id)) {
             return Err(anyhow!(
                 "This chat is already running or waiting. Wait for it to finish or click Stop first."
             ));
         }
-        let start = if agent {
-            s.waiting.is_empty() && s.agent_may_start()
-        } else {
-            s.running < s.max
-        };
+        let run = Run { agent, one_job: s.one_job.get(model_id).cloned() };
+        // A slot may have come free that the next one in line hasn't taken yet
+        let first = !agent || !s.waiting.iter().any(|w| s.may_start(&w.run));
         let (mut slot, mut ticket) = (None, None);
-        if start {
-            s.take_slot(agent);
+        if first && s.may_start(&run) {
+            s.take_slot(&run);
             slot = Some(Slot {
                 admission: Arc::clone(self),
-                agent,
+                run,
             });
-        } else if !agent {
+        } else if !agent && s.running >= s.max {
             return Err(anyhow!(
                 "Not sent: {}, which is your limit. Try again when one is done, or raise “Chats running at once” in Settings.",
                 if s.max == 1 { "1 chat is running".to_string() } else { format!("{} chats are running", s.max) }
@@ -241,7 +271,9 @@ impl Admission {
             let (grant, granted) = oneshot::channel();
             let id = s.next_ticket;
             s.next_ticket += 1;
-            s.waiting.push_back(Waiter { ticket: id, grant });
+            let agents_begin = s.waiting.iter().position(|w| w.run.agent && !agent);
+            let at = agents_begin.unwrap_or(s.waiting.len());
+            s.waiting.insert(at, Waiter { ticket: id, run, grant });
             ticket = Some(Ticket {
                 admission: Arc::clone(self),
                 id,
@@ -263,24 +295,22 @@ impl Admission {
         })
     }
 
-    /// Hands free slots to the jobs at the front of the line.
+    /// Hands free slots to the first in line who may start.
     fn start_waiting(self: &Arc<Self>) {
         loop {
             let next = {
                 let mut s = self.lock();
-                if !s.agent_may_start() {
-                    return;
-                }
-                let Some(next) = s.waiting.pop_front() else {
+                let first = s.waiting.iter().position(|w| s.may_start(&w.run));
+                let Some(next) = first.and_then(|at| s.waiting.remove(at)) else {
                     return;
                 };
-                s.take_slot(true);
+                s.take_slot(&next.run);
                 next
             };
             // If the job was stopped just now, the slot comes back and goes to the next one
             let _ = next.grant.send(Slot {
                 admission: Arc::clone(self),
-                agent: true,
+                run: next.run,
             });
         }
     }
@@ -297,8 +327,8 @@ impl Admission {
     /// For agents: how many jobs they may run at once, and how many would start right away.
     pub fn agent_slots(&self) -> (usize, usize) {
         let s = self.lock();
-        let free = if s.waiting.is_empty() { s.free_for_agents() } else { 0 };
-        (s.agent_share(), free)
+        // Whoever still waits while a slot is free, waits for its model
+        (s.agent_share(), s.free_for_agents())
     }
 }
 
@@ -309,18 +339,18 @@ mod tests {
     #[tokio::test]
     async fn one_slot_stays_free_for_the_person_and_jobs_start_in_order() {
         let a = Admission::new(3);
-        let first = a.admit(None, true).unwrap();
-        let _second = a.admit(None, true).unwrap();
-        let mut third = a.admit(None, true).unwrap();
-        let mut fourth = a.admit(None, true).unwrap();
+        let first = a.admit(None, true, "m").unwrap();
+        let _second = a.admit(None, true, "m").unwrap();
+        let mut third = a.admit(None, true, "m").unwrap();
+        let mut fourth = a.admit(None, true, "m").unwrap();
         assert_eq!(a.agent_slots(), (2, 0));
         assert_eq!(a.position(third.ticket().unwrap()), Some(1));
         assert_eq!(a.position(fourth.ticket().unwrap()), Some(2));
 
         // The person still gets in, and only then is it full
-        let mine = a.admit(Some("mine"), false).unwrap();
-        assert!(a.admit(None, false).is_err());
-        assert!(a.admit(Some("mine"), true).is_err());
+        let mine = a.admit(Some("mine"), false, "m").unwrap();
+        assert!(a.admit(None, false, "m").is_err());
+        assert!(a.admit(Some("mine"), true, "m").is_err());
 
         drop(first);
         third.ready().await;
@@ -329,21 +359,21 @@ mod tests {
         assert!(fourth.ticket().is_some(), "agents may not take the last slot");
         a.set_max(4);
         fourth.ready().await;
-        assert!(a.admit(Some("mine"), false).is_ok());
+        assert!(a.admit(Some("mine"), false, "m").is_ok());
     }
 
     #[tokio::test]
     async fn agents_wait_while_memory_is_short_and_the_person_doesnt() {
         let a = Admission::new(4);
-        let first = a.admit(None, true).unwrap();
+        let first = a.admit(None, true, "m").unwrap();
         // The names macOS's levels have in `MemorySnapshot`
         a.set_memory(MemoryState::from_level("warn"));
         assert_eq!(a.memory(), MemoryState::Tight);
-        let mut second = a.admit(None, true).unwrap();
-        let mut third = a.admit(None, true).unwrap();
+        let mut second = a.admit(None, true, "m").unwrap();
+        let mut third = a.admit(None, true, "m").unwrap();
         assert!(second.ticket().is_some() && third.ticket().is_some());
         assert_eq!(a.agent_slots(), (3, 0));
-        let mine = a.admit(None, false).unwrap();
+        let mine = a.admit(None, false, "m").unwrap();
         assert!(mine.ticket().is_none());
 
         // One at a time, and not beside the person's chat either
@@ -356,7 +386,7 @@ mod tests {
         a.set_memory(MemoryState::from_level("critical"));
         drop(second);
         assert_eq!(a.position(third.ticket().unwrap()), Some(1), "nothing starts now");
-        assert!(a.admit(None, false).unwrap().ticket().is_none());
+        assert!(a.admit(None, false, "m").unwrap().ticket().is_none());
 
         a.set_memory(MemoryState::from_level("nominal"));
         third.ready().await;
@@ -369,21 +399,21 @@ mod tests {
     #[tokio::test]
     async fn a_stopped_job_gives_up_its_place() {
         let a = Admission::new(1);
-        let running = a.admit(None, true).unwrap();
-        let stopped = a.admit(Some("c"), true).unwrap();
-        let mut next = a.admit(None, true).unwrap();
+        let running = a.admit(None, true, "m").unwrap();
+        let stopped = a.admit(Some("c"), true, "m").unwrap();
+        let mut next = a.admit(None, true, "m").unwrap();
         drop(stopped);
         assert_eq!(a.position(next.ticket().unwrap()), Some(1));
         drop(running);
         // A slot granted to a job that is stopped before it notices goes to the next one
         let granted = next;
-        let mut last = a.admit(None, true).unwrap();
+        let mut last = a.admit(None, true, "m").unwrap();
         drop(granted);
         last.ready().await;
         assert_eq!(a.agent_slots(), (1, 0));
         drop(last);
         assert_eq!(a.agent_slots(), (1, 1));
-        next = a.admit(Some("c"), true).unwrap();
+        next = a.admit(Some("c"), true, "m").unwrap();
         assert!(next.ticket().is_none());
     }
 
@@ -392,9 +422,9 @@ mod tests {
         let a = Admission::new(2);
         let helper = || a.lock().awake.process();
         assert_eq!(helper(), None);
-        let first = a.admit(None, false).unwrap();
+        let first = a.admit(None, false, "m").unwrap();
         let running = helper().expect("caffeinate runs");
-        let second = a.admit(None, false).unwrap();
+        let second = a.admit(None, false, "m").unwrap();
         drop(first);
         assert_eq!(helper(), Some(running), "one process for all jobs");
         drop(second);
@@ -407,10 +437,40 @@ mod tests {
     fn the_line_has_an_end() {
         let a = Admission::new(1);
         let held: Vec<Permit> = (0..=MAX_QUEUED_JOBS)
-            .map(|_| a.admit(None, true).unwrap())
+            .map(|_| a.admit(None, true, "m").unwrap())
             .collect();
-        assert!(a.admit(None, true).is_err());
+        assert!(a.admit(None, true, "m").is_err());
         drop(held);
         assert_eq!(a.agent_slots(), (1, 1));
+    }
+    #[tokio::test]
+    async fn some_models_take_one_job_at_a_time() {
+        let a = Admission::new(4);
+        a.set_one_job(HashSet::from(["one".to_string()]));
+        let first = a.admit(None, true, "one").unwrap();
+        let mut second = a.admit(None, true, "one").unwrap();
+        assert!(first.ticket().is_none() && second.ticket().is_some());
+        // Other models go on
+        assert_eq!(a.agent_slots(), (3, 2));
+        let other = a.admit(None, true, "m").unwrap();
+        assert!(other.ticket().is_none());
+
+        // The person waits as well, but ahead of the agents
+        assert!(a.has_room("m") && !a.has_room("one"));
+        let mut mine = a.admit(Some("mine"), false, "one").unwrap();
+        assert_eq!(a.position(mine.ticket().unwrap()), Some(1));
+        assert_eq!(a.position(second.ticket().unwrap()), Some(2));
+        assert!(a.admit(Some("mine"), false, "one").is_err(), "one run per chat");
+
+        drop(first);
+        mine.ready().await;
+        assert!(mine.ticket().is_none() && second.ticket().is_some());
+        drop(mine);
+        second.ready().await;
+        assert!(second.ticket().is_none());
+        // Who stops waiting for it is in nobody's way
+        drop(a.admit(None, true, "one").unwrap());
+        drop(second);
+        assert!(a.admit(None, true, "one").unwrap().ticket().is_none());
     }
 }

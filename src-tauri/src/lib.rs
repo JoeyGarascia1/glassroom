@@ -204,19 +204,16 @@ pub fn run() {
             commands::apply_shell_settings(app.handle(), &config);
             tray::follow(app.handle().clone(), Arc::clone(&core_for_startup));
 
-            let focus_handle = app.handle().clone();
-            let mut focus_rx = core_for_startup.subscribe_focus();
+            let (handle, core_focus) = (app.handle().clone(), Arc::clone(&core_for_startup));
             tauri::async_runtime::spawn(async move {
-                while focus_rx.recv().await.is_ok() {
-                    window::show(&focus_handle);
+                loop {
+                    core_focus.focus_requested().await;
+                    window::show(&handle);
                 }
             });
 
-            let start_hidden = std::env::args().any(|a| a == "--background");
-            if !start_hidden {
-                if let Some(window) = app.get_webview_window("main") {
-                    window::open(&window);
-                }
+            if let Some(window) = app.get_webview_window("main") {
+                window::open(&window);
             }
 
             let core_boot = Arc::clone(&core_for_startup);

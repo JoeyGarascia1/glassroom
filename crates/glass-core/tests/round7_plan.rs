@@ -1,5 +1,7 @@
 //! Engines that crash, requests that come
 //! too soon after a Stop, and models that come and go.
+mod common;
+
 use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
@@ -176,7 +178,7 @@ impl Rig {
             .with_state(Arc::clone(&fake));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        tokio::spawn(async move { axum::serve(listener, common::both_addresses(app, addr)).await.unwrap() });
         let dir = std::env::temp_dir().join(format!("glassroom_r7_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut cfg = AppConfig {
@@ -271,7 +273,14 @@ async fn a_chat_can_be_renamed_while_it_runs() {
     let id = older.chat.id.as_str();
     let mut events = r.core.events.subscribe();
     r.core.rename_chat(id, "  Budget\n for   May ").await.unwrap();
-    let AppEvent::ChatUpdated(told) = events.recv().await.unwrap() else { panic!("no news") };
+    // News about how far the answer is can still be on its way, with the old name
+    let told = loop {
+        if let AppEvent::ChatUpdated(c) = events.recv().await.unwrap()
+            && c.title != "Go"
+        {
+            break c;
+        }
+    };
     assert_eq!((told.title.as_str(), told.status.as_str()), ("Budget for May", "streaming"));
     assert_eq!(r.core.get_active_runs().await[0].title, "Budget for May");
     let list = r.core.db.list_chats().await.unwrap();

@@ -26,6 +26,12 @@ const KINDS: [RegExp, string, string][] = [
     "LM Studio took too long to answer.",
     "Retry. If it happens again, restart LM Studio.",
   ],
+  // LM Studio tells of it in different ways, one of them as a "stream error"
+  [
+    /^This message is about|whole context|too long|model.s context|context (length|window)/i,
+    "This is more than the model can take in at once.",
+    "Send less in a new chat, or raise “How much a chat can hold” in Settings.",
+  ],
   [
     /broke off|stream error|stream closed/i,
     "LM Studio broke off the answer.",
@@ -35,11 +41,6 @@ const KINDS: [RegExp, string, string][] = [
     /isn't installed|is not installed/i,
     "This model isn't on this Mac any more.",
     "Choose another one in the message box, then retry.",
-  ],
-  [
-    /^This message is about|whole context|too long|context (length|window)/i,
-    "This is more than the model can take in at once.",
-    "Send less in a new chat, or raise “How much a chat can hold” in Settings.",
   ],
   [
     /your limit is/i,

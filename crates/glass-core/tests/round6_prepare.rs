@@ -1,5 +1,7 @@
 //! An engine that loads more context than it was asked for, a limit on answers,
 //! and the connector for apps that start a program instead of opening an address.
+mod common;
+
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -106,7 +108,7 @@ impl Rig {
             .with_state(Arc::clone(&fake));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        tokio::spawn(async move { axum::serve(listener, common::both_addresses(app, addr)).await.unwrap() });
 
         let dir = std::env::temp_dir().join(format!("glassroom_r6_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -228,18 +230,18 @@ async fn a_load_is_refused_if_its_parallel_jobs_dont_fit() {
         rig.core.update_config(cfg).await.unwrap();
     };
     let mut events = rig.core.events.subscribe();
-    set(1, 1.0).await;
+    set(1, 2.0).await;
     let one = rig.model("exact").await.kv_cache_gb(16_384);
-    set(4, 1.0).await;
+    set(4, 2.0).await;
     let four = rig.model("exact").await.kv_cache_gb(16_384);
-    assert!(one < 1.0 && four > 1.0, "{one} {four}");
+    assert!(one < 2.0 && four > 2.0, "{one} {four}");
     let refused = rig.core.ensure_model_ready_for_inference("exact").await.unwrap_err();
     let refused = refused.to_string();
     assert!(refused.contains("for itself and 4 chats at once"), "{refused}");
     assert!(refused.contains("Chats running at once"), "{refused}");
     assert!(rig.fake.loaded.lock().unwrap().is_empty());
 
-    set(1, 1.0).await;
+    set(1, 2.0).await;
     rig.core.ensure_model_ready_for_inference("exact").await.unwrap();
     // The app's own numbers follow a changed setting
     let mut listed = Vec::new();

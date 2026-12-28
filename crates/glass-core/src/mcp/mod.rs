@@ -2,7 +2,7 @@ pub mod calls;
 pub mod connector;
 
 use crate::GlassCore;
-use crate::files::{self, AttachedFile, FileRequest};
+use crate::files::{self, AttachedFile, FileRequest, MAX_FILES};
 use crate::provider::{ModelState, Reasoning};
 use crate::runner::admission::MemoryState;
 use crate::runner::{
@@ -270,7 +270,7 @@ fn job_blocks(job: &JobStatusSnapshot, offset: usize) -> Vec<ContentBlock> {
         "model": job.model_id,
         "status": status,
         "phase": (status == "running").then_some(&job.phase),
-        "reading_pct": (status == "running").then_some(job.reading_pct).flatten(),
+        "reading_pct": (job.phase == "thinking").then_some(job.reading_pct).flatten(),
         "queue_position": job.queue_position,
         "elapsed_ms": job.elapsed_ms,
         "prompt_tokens": job.stats.as_ref().map(|s| s.prompt_tokens),
@@ -344,58 +344,47 @@ fn task_of(job: &JobStatusSnapshot) -> Task {
         .with_poll_interval_ms(2000)
 }
 
-/// Names what takes the room, so the agent can cut the right thing.
+/// Names what is too long and what fits together, so the agent can send it again in parts.
 fn check_size(text: &str, files: &[AttachedFile], context_tokens: u32) -> Result<()> {
     if files.is_empty() {
         return check_fits(text, context_tokens);
     }
     let own = estimate_tokens(text);
-    let total = own + files.iter().map(|f| f.tokens + f.wrapping()).sum::<u32>();
+    let cost = |f: &AttachedFile| f.tokens + f.wrapping();
+    let total = own + files.iter().map(cost).sum::<u32>();
     let limit = input_limit(context_tokens);
-    if total <= limit {
-        return Ok(());
-    }
-    let room = limit.saturating_sub(own);
-    let list: Vec<String> = files
-        .iter()
-        .map(|f| match f.suggest_parts(room.saturating_sub(f.wrapping())) {
-            Some(parts) => format!("{}: {}. {parts}.", f.label(), f.tokens),
-            None => format!("{}: {}.", f.label(), f.tokens),
-        })
-        .collect();
-    // Greedily pack files that fit individually into ready-made groups for multi-job delegation.
-    let mut groups: Vec<Vec<String>> = Vec::new();
-    let mut cur_group: Vec<String> = Vec::new();
-    let mut cur_tokens: u32 = 0;
-    for f in files {
-        let cost = f.tokens + f.wrapping();
-        if cost > room {
-            continue;
-        }
-        if !cur_group.is_empty() && cur_tokens + cost > room {
-            groups.push(std::mem::take(&mut cur_group));
-            cur_tokens = 0;
-        }
-        cur_group.push(f.label());
-        cur_tokens += cost;
-    }
-    if !cur_group.is_empty() {
-        groups.push(cur_group);
-    }
-    let groups_hint = if groups.len() > 1 {
-        let formatted: Vec<String> = groups
-            .iter()
-            .enumerate()
-            .map(|(i, g)| format!("Group {} ({} files): {}", i + 1, g.len(), g.join(", ")))
-            .collect();
-        format!(" Suggested groups: {}.", formatted.join("; "))
+    let why = if total > limit {
+        format!("this is about {total} tokens. The model's context of {context_tokens} has room for {limit} and the answer. Task and context: {own}.")
+    } else if files.len() > MAX_FILES {
+        format!("one job takes {MAX_FILES} files, and these are {}.", files.len())
     } else {
-        String::new()
+        return Ok(());
+    };
+    let room = limit.saturating_sub(own);
+    let (short, long): (Vec<_>, Vec<_>) = files.iter().partition(|f| cost(f) <= room);
+    let parts = long.iter().map(|f| match f.suggest_parts(room.saturating_sub(f.wrapping())) {
+        Some(parts) => format!(" {}: {}. {parts}.", f.label(), f.tokens),
+        None => format!(" {}: {}.", f.label(), f.tokens),
+    });
+    let mut groups: Vec<Vec<Value>> = Vec::new();
+    let mut used = 0;
+    for f in short {
+        used += cost(f);
+        match groups.last_mut() {
+            Some(group) if used <= room && group.len() < MAX_FILES => group.push(f.request()),
+            _ => {
+                groups.push(vec![f.request()]);
+                used = cost(f);
+            }
+        }
+    }
+    let groups = match groups.as_slice() {
+        [] => String::new(),
+        groups => format!(" Groups that fit: {}", json!(groups)),
     };
     anyhow::bail!(
-        "Not sent: this is about {total} tokens. The model's context of {context_tokens} has room for {limit} and the answer. Task and context: {own}. {}{} Pass line ranges with start_line and end_line, spread the files over several jobs, or use a model with a longer context.",
-        list.join(" "),
-        groups_hint
+        "Not sent: {why}{}{groups} Send one job for each group or range of lines (start_line, end_line), or use a model with a longer context.",
+        parts.collect::<String>()
     )
 }
 
@@ -482,9 +471,13 @@ impl GlassMcpHandler {
                 .await??
         };
         check_size(&text, &files, context_tokens)?;
-        let note = files.iter().filter_map(AttachedFile::damage).fold(note, |note, damage| {
-            Some(note.map_or(damage.clone(), |note| format!("{note} {damage}")))
+        // Whether a model thought although it was told not to is known afterwards
+        let level = args.reasoning.filter(|l| *l != Reasoning::Off && !model.offers(*l));
+        let level = level.map(|l| {
+            format!("This model has no `{}` level of reasoning, so it worked as usual.", l.as_str())
         });
+        let damage = files.iter().filter_map(AttachedFile::damage);
+        let notes: Vec<String> = note.into_iter().chain(level).chain(damage).collect();
         Ok(StartTurnRequest {
             chat_id,
             title: None,
@@ -499,7 +492,7 @@ impl GlassMcpHandler {
             reasoning: args.reasoning,
             usual_reasoning: reasoning,
             files,
-            model_note: note,
+            model_note: (!notes.is_empty()).then(|| notes.join(" ")),
             as_delegated: false,
             // Only the user can replace a message
             replaces: None,
@@ -614,7 +607,6 @@ impl GlassMcpHandler {
             Err(err) => return failed(err),
         };
         let memory = sample_memory_async(cfg.clone(), models.clone(), false).await;
-        let default_ctx = cfg.current_profile().default_context_length;
         let active_models: std::collections::HashSet<String> = self
             .core
             .get_active_runs()
@@ -622,33 +614,31 @@ impl GlassMcpHandler {
             .into_iter()
             .map(|r| r.model_id)
             .collect();
-        let rows: Vec<Value> = models
-            .iter()
-            .map(|m| {
-                let loaded = m.state == ModelState::Loaded;
-                let ctx = default_ctx.min(m.max_context_length);
-                let kv_gb = m.kv_cache_gb(if loaded { m.active_context_length } else { ctx });
-                json!({
-                    "id": m.id,
-                    "name": m.display_name,
-                    "state": m.state,
-                    "format": m.format,
-                    "size_gb": m.size_gb,
-                    "loaded_total_gb": loaded.then(|| (m.loaded_total_gb() * 10.0).round() / 10.0),
-                    "kv_cache_gb": (kv_gb * 10.0).round() / 10.0,
-                    "busy": active_models.contains(&m.id),
-                    "context_length": if loaded { m.active_context_length } else { ctx },
-                    "max_context_length": m.max_context_length,
-                    "supports_tools": m.supports_tools,
-                    "reasoning": m.supports_reasoning,
-                    "reasoning_options": (!m.reasoning_options.is_empty())
-                        .then_some(&m.reasoning_options),
-                    "tokens_per_second": (m.avg_tok_per_sec > 0.0).then_some(m.avg_tok_per_sec),
-                    "fits_in_free_memory": loaded
-                        || m.size_gb + m.kv_cache_gb(ctx) <= memory.free_for_models_gb,
-                })
-            })
-            .collect();
+        let mut rows: Vec<Value> = Vec::new();
+        for m in &models {
+            let loaded = m.state == ModelState::Loaded;
+            let ctx = self.core.context_for(m).await;
+            let kv_gb = m.kv_cache_gb(ctx);
+            rows.push(json!({
+                "id": m.id,
+                "name": m.display_name,
+                "state": m.state,
+                "format": m.format,
+                "size_gb": m.size_gb,
+                "loaded_total_gb": loaded.then(|| (m.loaded_total_gb() * 10.0).round() / 10.0),
+                "kv_cache_gb": (kv_gb * 10.0).round() / 10.0,
+                "busy": active_models.contains(&m.id),
+                "one_job_at_a_time": m.one_job.then_some(true),
+                "context_length": ctx,
+                "max_context_length": m.max_context_length,
+                "supports_tools": m.supports_tools,
+                "reasoning": m.supports_reasoning,
+                "reasoning_options": (!m.reasoning_options.is_empty())
+                    .then_some(&m.reasoning_options),
+                "tokens_per_second": (m.avg_tok_per_sec > 0.0).then_some(m.avg_tok_per_sec),
+                "fits_in_free_memory": loaded || m.size_gb + kv_gb <= memory.free_for_models_gb,
+            }));
+        }
         let (max_parallel, free_slots) = self.slots();
         let default = roles::pick(&cfg, &models, None, None);
         ok_json(json!({

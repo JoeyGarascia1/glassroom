@@ -23,10 +23,13 @@ export const ModelsView: React.FC = () => {
     shopModels,
     shopSource,
     shopQuery,
+    shopNewest,
     shopLoading,
+    shopError,
     downloads,
     setShopSource,
     setShopQuery,
+    setShopNewest,
     fetchModelShop,
     downloadShopModel,
     engineHealth,
@@ -45,10 +48,13 @@ export const ModelsView: React.FC = () => {
       shopModels: s.shopModels,
       shopSource: s.shopSource,
       shopQuery: s.shopQuery,
+      shopNewest: s.shopNewest,
       shopLoading: s.shopLoading,
+      shopError: s.shopError,
       downloads: s.downloads,
       setShopSource: s.setShopSource,
       setShopQuery: s.setShopQuery,
+      setShopNewest: s.setShopNewest,
       fetchModelShop: s.fetchModelShop,
       downloadShopModel: s.downloadShopModel,
       engineHealth: s.engineHealth,
@@ -60,39 +66,21 @@ export const ModelsView: React.FC = () => {
     }))
   );
 
-  // Live keystroke search: fires immediately on source switch or clear, and after 240ms debounce while typing
+  // Asks at once for another source or sorting, and shortly after the last key while typing
   useEffect(() => {
     if (subTab !== "shop") return;
-    const delay = shopQuery.trim().length === 0 ? 0 : 240;
-    const timer = window.setTimeout(() => {
-      void fetchModelShop(shopSource, shopQuery);
-    }, delay);
+    const timer = window.setTimeout(() => void fetchModelShop(), shopQuery.trim() ? 240 : 0);
     return () => window.clearTimeout(timer);
-  }, [subTab, shopSource, shopQuery, fetchModelShop]);
+  }, [subTab, shopSource, shopQuery, shopNewest, fetchModelShop]);
 
-  const [shopSort, setShopSort] = useState<"popular" | "newest">("popular");
-
-  // Instant multi-word client-side narrowing + Popular/Newest sort while live HF query is in flight
+  // Narrows what is on screen with every key, until the answer to the search is there
   const visibleShopModels = useMemo(() => {
-    const tokens = shopQuery
-      .trim()
-      .toLowerCase()
-      .split(/\s+/)
-      .filter(Boolean);
-    const filtered =
-      tokens.length === 0
-        ? shopModels
-        : shopModels.filter((m) => {
-            const hay = `${m.display_name} ${m.id} ${m.summary} ${m.quantization}`.toLowerCase();
-            return tokens.every((tok) => hay.includes(tok));
-          });
-    if (shopSort === "newest") {
-      return [...filtered].sort((a, b) =>
-        (b.created_at ?? "").localeCompare(a.created_at ?? "")
-      );
-    }
-    return filtered;
-  }, [shopModels, shopQuery, shopSort]);
+    const words = shopQuery.trim().toLowerCase().split(/\s+/);
+    return shopModels.filter((m) => {
+      const text = `${m.display_name} ${m.id} ${m.summary} ${m.quantization}`.toLowerCase();
+      return words.every((word) => text.includes(word));
+    });
+  }, [shopModels, shopQuery]);
 
   const pins = pinnedModels({ models, pinnedModelIds, config });
   const freeForModels = memory?.free_for_models_gb ?? 0;
@@ -264,7 +252,7 @@ export const ModelsView: React.FC = () => {
                 className="shop-search-form"
                 onSubmit={(e) => {
                   e.preventDefault();
-                  void fetchModelShop(shopSource, shopQuery);
+                  void fetchModelShop(true);
                 }}
               >
                 <span className="sidebar-search-icon">
@@ -273,7 +261,7 @@ export const ModelsView: React.FC = () => {
                 <input
                   type="text"
                   className="sidebar-search-input"
-                  placeholder="Type to search Qwen, Gemma, Mistral, DeepSeek, Llama..."
+                  placeholder="Search for a model..."
                   value={shopQuery}
                   onChange={(e) => setShopQuery(e.target.value)}
                 />
@@ -289,11 +277,11 @@ export const ModelsView: React.FC = () => {
                 )}
                 <button
                   type="button"
-                  className={`pane-action-btn ${shopSort === "newest" ? "active" : ""}`}
-                  title="Toggle sort between most downloaded and newest"
-                  onClick={() => setShopSort(shopSort === "popular" ? "newest" : "popular")}
+                  className={`pane-action-btn ${shopNewest ? "active" : ""}`}
+                  title={shopNewest ? "Sorted by date. Click to sort by downloads" : "Sorted by downloads. Click to sort by date"}
+                  onClick={() => setShopNewest(!shopNewest)}
                 >
-                  {shopSort === "newest" ? "Newest" : "Popular"}
+                  {shopNewest ? "Newest" : "Popular"}
                 </button>
                 <button
                   type="submit"
@@ -310,6 +298,8 @@ export const ModelsView: React.FC = () => {
                 Searching {shopSource}
                 {shopQuery.trim() ? ` for "${shopQuery.trim()}"` : ""}...
               </div>
+            ) : shopError ? (
+              <div className="fe-empty-card">{shopError}</div>
             ) : visibleShopModels.length === 0 ? (
               <div className="fe-empty-card">
                 No models matching "{shopQuery.trim()}" in {shopSource}. Try switching to Apple MLX or Hugging Face.
@@ -336,7 +326,7 @@ export const ModelsView: React.FC = () => {
                         </span>
                         <span
                           className={`fit-badge ${fitsFree ? "fits" : fitsTotal ? "warn" : "blocked"}`}
-                          title={item.size_is_exact ? "Exact size from Hugging Face storage" : "Estimated from model name"}
+                          title={item.size_is_exact ? "Size of the files" : "Guessed from the name"}
                         >
                           {(() => {
                             const sz = `${item.size_is_exact === false ? "~" : ""}${item.estimated_size_gb.toFixed(1)} GB`;

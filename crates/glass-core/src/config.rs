@@ -185,12 +185,6 @@ impl AppConfig {
                 .entry(self.active_profile.clone())
                 .or_insert_with(|| profile.clone());
         }
-        // Scale BIG_MAC metal budget dynamically on 192 GB / 256 GB Macs instead of clamping to 96 GB.
-        if self.active_profile == BIG_MAC && host_gb > 136.0 {
-            if let Some(p) = self.profiles.get_mut(BIG_MAC) {
-                p.metal_budget_gb = (host_gb * 0.75).round();
-            }
-        }
         if lm_studio_installed {
             self.provider_mode = ProviderMode::Live;
         }

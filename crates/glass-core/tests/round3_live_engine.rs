@@ -1,5 +1,7 @@
 //! Live-mode behaviour against a fake LM Studio server: slow loads, cancelling, the guardrail,
 //! downloads, engine loss, and quitting without touching other apps' models.
+mod common;
+
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
@@ -138,7 +140,7 @@ async fn rig(max_models: usize, auto_unload: bool) -> Rig {
         .with_state(Arc::clone(&fake));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let server = tokio::spawn(async move { axum::serve(listener, common::both_addresses(app, addr)).await.unwrap() });
 
     let dir = std::env::temp_dir().join(format!("glassroom_r3_{}", uuid::Uuid::new_v4()));
     let mut cfg = AppConfig::default();
@@ -323,7 +325,6 @@ async fn downloads_report_progress_and_completion() {
         format: "mlx".into(),
         estimated_size_gb: 1.0,
         size_is_exact: false,
-        created_at: None,
         max_context_length: 4096,
         downloads: 0,
         likes: 0,

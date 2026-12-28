@@ -9,8 +9,10 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-/// 30 times a second (exact 4-frame ProMotion multiple at 120Hz): smooth streaming with zero judder.
+/// 30 times a second, every fourth picture of a 120 Hz screen: text flows without judder.
 pub const SHOWN_PACE: Duration = Duration::from_millis(33);
+/// The user works in another app beside it. Text still moves, for two thirds of the work.
+pub const BESIDE_PACE: Duration = Duration::from_millis(100);
 /// Nobody watches, but the window has to be right when the user comes back.
 pub const HIDDEN_PACE: Duration = Duration::from_millis(500);
 /// Events that belong together arrive within this time.
@@ -18,10 +20,11 @@ const GATHER: Duration = Duration::from_millis(8);
 const MAX_BATCH: usize = 64;
 
 /// Runs until `cancel`, or until `send` returns false because the window is gone. When `shown`
-/// turns true, everything held back is sent at once.
+/// turns true or the window comes to the front, everything held back is sent at once.
 pub async fn forward_events(
     mut events: Receiver<AppEvent>,
     mut shown: watch::Receiver<bool>,
+    mut in_front: watch::Receiver<bool>,
     cancel: CancellationToken,
     mut send: impl FnMut(Vec<AppEvent>) -> bool,
 ) {
@@ -35,12 +38,17 @@ pub async fn forward_events(
         let mut open = batch.take(first);
         let gathered = Instant::now() + GATHER;
         while open && batch.events.len() < MAX_BATCH {
-            let pace = if *shown.borrow_and_update() { SHOWN_PACE } else { HIDDEN_PACE };
+            let pace = match (*shown.borrow_and_update(), *in_front.borrow_and_update()) {
+                (false, _) => HIDDEN_PACE,
+                (true, false) => BESIDE_PACE,
+                (true, true) => SHOWN_PACE,
+            };
             let due = last_sent.map_or(gathered, |at| gathered.max(at + pace));
             tokio::select! {
                 _ = cancel.cancelled() => return,
                 _ = tokio::time::sleep_until(due) => break,
                 Ok(()) = shown.changed() => {}
+                Ok(()) = in_front.changed() => {}
                 next = events.recv() => open = batch.take(next),
             }
         }
@@ -136,26 +144,30 @@ mod tests {
     struct Setup {
         bus: EventBus,
         shown: watch::Sender<bool>,
+        in_front: watch::Sender<bool>,
         cancel: CancellationToken,
         batches: mpsc::UnboundedReceiver<(Duration, Vec<String>)>,
     }
 
-    fn start(shown: bool) -> Setup {
+    fn start(shown: bool, in_front: bool) -> Setup {
         let bus = EventBus::new(256);
         let (shown, seen) = watch::channel(shown);
+        let (in_front, front) = watch::channel(in_front);
         let cancel = CancellationToken::new();
         let (tx, batches) = mpsc::unbounded_channel();
         let began = Instant::now();
-        tokio::spawn(forward_events(bus.subscribe(), seen, cancel.clone(), move |batch| {
+        tokio::spawn(forward_events(bus.subscribe(), seen, front, cancel.clone(), move |batch| {
             tx.send((began.elapsed(), read(&batch))).is_ok()
         }));
-        Setup { bus, shown, cancel, batches }
+        Setup { bus, shown, in_front, cancel, batches }
     }
 
     #[tokio::test(start_paused = true)]
     async fn the_first_event_is_quick_and_the_rest_follow_the_pace() {
-        for (shown, pace) in [(true, SHOWN_PACE), (false, HIDDEN_PACE)] {
-            let mut s = start(shown);
+        for (shown, in_front, pace) in
+            [(true, true, SHOWN_PACE), (true, false, BESIDE_PACE), (false, false, HIDDEN_PACE)]
+        {
+            let mut s = start(shown, in_front);
             for n in 0..200 {
                 s.bus.publish(text("a", StreamBlock::TextDelta(format!("{n},"))));
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -178,13 +190,16 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn coming_back_to_the_window_sends_what_was_held() {
-        let mut s = start(false);
+        let mut s = start(false, false);
         s.bus.publish(text("a", StreamBlock::TextDelta("one ".into())));
         s.batches.recv().await.unwrap();
         s.bus.publish(text("a", StreamBlock::TextDelta("two".into())));
         tokio::time::sleep(Duration::from_millis(60)).await;
         assert!(s.batches.try_recv().is_err(), "nothing is sent while hidden");
         s.shown.send(true).unwrap();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        s.batches.try_recv().expect_err("beside another app, 100 ms aren't over yet");
+        s.in_front.send(true).unwrap();
         tokio::time::sleep(Duration::from_millis(1)).await;
         assert_eq!(s.batches.try_recv().unwrap().1, ["a:two"]);
         s.cancel.cancel();

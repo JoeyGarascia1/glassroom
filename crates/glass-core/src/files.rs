@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 pub const MAX_FILES: usize = 20;
+/// So many are still read, to tell an agent which of them fit into one job together.
+const MAX_LISTED: usize = 5 * MAX_FILES;
 /// Per file, after cutting it to the requested lines. More than a local model's context holds.
 const MAX_TEXT_BYTES: usize = 1_000_000;
 /// How far into a file a range of lines may lie.
@@ -103,6 +105,14 @@ impl AttachedFile {
     /// Tokens for the lines around the text.
     pub fn wrapping(&self) -> u32 {
         wrapping(&self.path)
+    }
+
+    /// What an agent has to pass to get this again.
+    pub fn request(&self) -> Value {
+        match self.lines {
+            Some((from, to)) => json!({ "path": self.path, "start_line": from, "end_line": to }),
+            None => json!(self.path),
+        }
     }
 
     /// What to say if the text has characters nobody can read.
@@ -346,20 +356,8 @@ pub fn read_shared(
     folders: &[String],
     room: u32,
 ) -> Result<Vec<AttachedFile>> {
-    if wanted.len() > MAX_FILES {
-        let groups: Vec<String> = wanted
-            .chunks(MAX_FILES)
-            .enumerate()
-            .map(|(idx, chunk)| {
-                let names: Vec<&str> = chunk.iter().map(|f| f.path.as_str()).collect();
-                format!("Group {} ({} files): {}", idx + 1, chunk.len(), names.join(", "))
-            })
-            .collect();
-        bail!(
-            "Pass at most {MAX_FILES} files per job; this call has {}. Suggested groups: {}.",
-            wanted.len(),
-            groups.join("; ")
-        );
+    if wanted.len() > MAX_LISTED {
+        bail!("Pass at most {MAX_FILES} files per job; this call has {}.", wanted.len());
     }
     // Checked again on every call. A folder that was replaced by a link since the user added it
     // now leads somewhere they never agreed to, so it no longer counts.
@@ -814,7 +812,7 @@ mod tests {
         let parts = file(format!("one\ntwo\n{giant}\nfour")).suggest_parts(1_000).unwrap();
         assert!(parts.contains("ranges fits: 1-2, 4-4. Line 3 is too long"), "{parts}");
 
-        let many: Vec<FileRequest> = (0..=MAX_FILES).map(|_| want(&big)).collect();
+        let many: Vec<FileRequest> = (0..=MAX_LISTED).map(|_| want(&big)).collect();
         assert!(read_shared(&many, &folders, 40_000).is_err());
     }
 

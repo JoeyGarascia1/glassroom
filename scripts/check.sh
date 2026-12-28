@@ -1,6 +1,7 @@
 #!/bin/bash
 # Everything that has to pass before a version is installed. `--fast` only checks that both halves
-# compile; the pre-commit hook runs that.
+# compile; the pre-commit hook runs that. `--live` asks the real LM Studio and the real Hugging Face,
+# whose answers can change with any update.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
@@ -19,6 +20,21 @@ quietly() {
     exit 1
   }
 }
+
+# Loads the model named behind `--live`, or the smallest one here, and unloads it again
+if [ "${1:-}" = "--live" ]; then
+  unset GLASSROOM_TEST_USED_GB
+  [ -z "${2:-}" ] || export GLASSROOM_LIVE_MODEL="$2"
+  curl -fs -m 5 -o /dev/null http://127.0.0.1:1234/api/v1/models || {
+    echo "LM Studio's server is off. Turn it on in LM Studio, under Developer, and try again." >&2
+    exit 1
+  }
+  quietly cargo test -p glass-core --quiet --test live_lm_studio -- \
+    --ignored --nocapture --test-threads=1
+  quietly cargo test -p glass-core --quiet --lib -- --ignored --nocapture
+  echo "All live checks passed."
+  exit
+fi
 
 # The message box: what is typed for a chat must stay with it. Takes less than a second
 node --test --test-reporter=dot tests/window.test.mjs

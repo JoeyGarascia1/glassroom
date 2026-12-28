@@ -15,6 +15,12 @@ pub struct ContextLayout {
     pub read_bytes_per_token: u32,
     /// Freed memory the engine doesn't hand back while jobs run, see `INDEX_PILE`
     pub pile_bytes_per_token: u32,
+    /// Two jobs at once would fill the memory. So it is with models that keep only a small state in
+    /// most of their layers and have no index, such as Qwen3.5 to 3.8: MLX then copies the context
+    /// of every job for each new token. Small copies of Qwen3.8-27B left 1,700 bytes per token of
+    /// context, job and written token, so 33 GB after two jobs of 20,000 tokens wrote 512. One job
+    /// alone left nothing, and the real Qwen3.5-0.8B did the same on a smaller scale.
+    pub one_job: bool,
 }
 
 /// Qwen4's full layers keep a search index next to the context. MLX copies the whole index for each
@@ -181,6 +187,7 @@ fn parse(config: &Value) -> Option<ContextLayout> {
         fixed_bytes: sliding * per_layer * window.unwrap_or(0),
         read_bytes_per_token: u32::try_from(read).ok()?,
         pile_bytes_per_token: u32::try_from(full * index * INDEX_PILE).ok()?,
+        one_job: index == 0 && count(Kept::State) > 0,
     })
 }
 
@@ -204,6 +211,7 @@ mod tests {
             "layer_types": kinds(13, "sliding_attention", 39)}});
         let layout = parse(&glimmer).unwrap();
         assert_eq!((layout.bytes_per_token, layout.read_bytes_per_token), (13_312, 0));
+        assert!(!layout.one_job);
         let gb = (layout.bytes_per_token as u64 * 65_536 + layout.fixed_bytes) as f64 / 1024f64.powi(3);
         assert!((0.8..1.1).contains(&gb), "got {gb}");
 
@@ -216,6 +224,7 @@ mod tests {
         // The context itself, its index, and the index of blocks
         assert_eq!(layout.bytes_per_token, 20_480 + 2_560 + 640);
         assert_eq!((layout.fixed_bytes, layout.read_bytes_per_token), (0, 0));
+        assert!(!layout.one_job, "it has an index");
         let pile = |jobs: u64| {
             (jobs * (jobs + 1) * layout.pile_bytes_per_token as u64 * 48_000) as f64 / 1e9
         };
@@ -226,7 +235,8 @@ mod tests {
         // Only an interval instead of a list
         let next = json!({"head_dim": 256, "num_attention_heads": 16, "num_hidden_layers": 48,
             "num_key_value_heads": 2, "full_attention_interval": 4});
-        assert_eq!(parse(&next).unwrap().bytes_per_token, 12 * 2_048);
+        let layout = parse(&next).unwrap();
+        assert_eq!((layout.bytes_per_token, layout.one_job), (12 * 2_048, true));
 
         // The numbers of the layers with a window, and middle layers that run twice
         let looped = |times: u64| {
@@ -248,6 +258,7 @@ mod tests {
             fixed_bytes: 50 * 16_384 * 1024,
             read_bytes_per_token: 131_072,
             pile_bytes_per_token: 0,
+            one_job: false,
         };
         assert_eq!(parse(&gemma4), Some(expected));
 

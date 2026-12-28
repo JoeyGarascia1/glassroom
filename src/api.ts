@@ -79,10 +79,11 @@ export const api = {
     return invoke<MemoryBreakdown>("get_memory_breakdown");
   },
 
-  async searchModelShop(source: string, query?: string): Promise<ShopModelItem[]> {
+  async searchModelShop(source: string, query: string, newest: boolean): Promise<ShopModelItem[]> {
     return invoke<ShopModelItem[]>("search_model_shop", {
       source,
-      query: query?.trim() ? query.trim() : null,
+      query: query.trim() || null,
+      newest,
     });
   },
 
@@ -224,9 +225,10 @@ export const api = {
     await invoke("forget_dropped", { ids });
   },
 
-  async updateConfig(config: AppConfig): Promise<AppConfig> {
-    if (!isTauriRuntime()) return config;
-    return invoke<AppConfig>("update_config", { config });
+  /** Changes only the settings in `change`, so nobody else's are undone. */
+  async updateConfig(now: AppConfig, change: Partial<AppConfig>): Promise<AppConfig> {
+    if (!isTauriRuntime()) return { ...now, ...change };
+    return invoke<AppConfig>("update_config", { change });
   },
 
   /** `dropped` are the IDs of files the user dropped on the window. */

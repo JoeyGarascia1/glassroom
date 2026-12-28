@@ -1938,34 +1938,29 @@ select:focus-visible {
   background: var(--bg-subtle-hover);
 }
 
-/* Frameless Message Feed with True Apple Tahoe CSS mask-image Scroll-Edge Fade */
+/* The messages fade out behind the message box. `--taller` is what the box has grown by since its
+   first line, so the end of the chat stays above it */
 .pane-feed {
+  --taller: max(0px, var(--box-height, 0px) - 89px);
+  --fade: linear-gradient(
+    transparent,
+    #000 18px,
+    #000 calc(100% - 126px - var(--taller)),
+    transparent calc(100% - 78px - var(--taller))
+  );
   flex: 1;
   min-height: 0;
-  padding: 18px 28px 136px;
-  -webkit-mask-image: linear-gradient(
-    to bottom,
-    transparent 0px,
-    rgba(0, 0, 0, 1) 18px,
-    rgba(0, 0, 0, 1) calc(100% - 126px),
-    transparent calc(100% - 78px)
-  );
-  mask-image: linear-gradient(
-    to bottom,
-    transparent 0px,
-    rgba(0, 0, 0, 1) 18px,
-    rgba(0, 0, 0, 1) calc(100% - 126px),
-    transparent calc(100% - 78px)
-  );
+  padding: 18px 28px calc(136px + var(--taller));
+  -webkit-mask-image: var(--fade);
+  mask-image: var(--fade);
 }
 
 .stream-pane.split .pane-feed {
-  padding: 16px 16px 130px;
+  padding: 16px 16px calc(130px + var(--taller));
 }
 .split-pane-slot:has(.write-here) .pane-feed {
+  --fade: linear-gradient(transparent, #000 18px, #000 calc(100% - 60px), transparent);
   padding-bottom: 72px;
-  -webkit-mask-image: linear-gradient(transparent, #000 18px, #000 calc(100% - 60px), transparent);
-  mask-image: linear-gradient(transparent, #000 18px, #000 calc(100% - 60px), transparent);
 }
 
 .pane-feed-inner {
@@ -4046,6 +4041,9 @@ select:focus-visible {
   align-items: center;
   gap: 8px;
 }
+.role-leftover .kbd-chip {
+  flex-shrink: 0;
+}
 .stage-notice {
   display: flex;
   flex-wrap: wrap;
@@ -4348,7 +4346,7 @@ button:focus-visible,
 .jump-latest-pill {
   position: absolute;
   left: 50%;
-  bottom: 124px;
+  bottom: calc(var(--box-height, 38px) + 26px);
   transform: translateX(-50%);
   z-index: 12;
   display: inline-flex;
@@ -4356,9 +4354,9 @@ button:focus-visible,
   gap: 6px;
   padding: 5px 12px;
   border-radius: 999px;
-  border: 1px solid var(--border-subtle);
+  border: 1px solid var(--border-hairline);
   background: var(--bg-drawer);
-  color: var(--text-primary);
+  color: var(--ink-primary);
   font-size: 12px;
   font-weight: 500;
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.22);
@@ -4367,26 +4365,6 @@ button:focus-visible,
 
 .jump-latest-pill:hover {
   border-color: var(--border-strong);
-}
-
-/* On-disk RAM-fit badge in ComposerDock model picker */
-.composer-model-fit {
-  font-size: 11px;
-  font-weight: 500;
-  padding: 2px 6px;
-  border-radius: 6px;
-  white-space: nowrap;
-  margin-left: auto;
-}
-
-.composer-model-fit.fits {
-  color: var(--accent-sage);
-  background: color-mix(in srgb, var(--accent-sage) 14%, transparent);
-}
-
-.composer-model-fit.tight {
-  color: var(--accent-amber);
-  background: color-mix(in srgb, var(--accent-amber) 14%, transparent);
 }
 
 /* ── P1 Battery, Narrow 3-Window & Accessibility Polish ──────────────────── */

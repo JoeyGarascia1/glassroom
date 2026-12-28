@@ -210,14 +210,13 @@ export const App: React.FC = () => {
           }
         }
       }
-      if ((e.metaKey || e.ctrlKey) && e.key === ",") {
+      if (command && e.key === ",") {
         e.preventDefault();
-        useCockpitStore.getState().setActiveTab("settings");
+        store.setActiveTab("settings");
       }
-      if ((e.metaKey || e.ctrlKey) && e.key === "\\") {
+      if (command && e.key === "\\") {
         e.preventDefault();
-        const cur = useCockpitStore.getState();
-        setSidebarOpen(!cur.sidebarOpen);
+        setSidebarOpen(!store.sidebarOpen);
       }
       if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "d") {
         e.preventDefault();

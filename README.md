@@ -44,7 +44,7 @@ A frontier model reads a 40,000-token log at every step that follows. A local mo
 **For your models**
 - **Checked before loading.** What a model needs is worked out from its own `config.json`, for the context and the number of chats at once. What doesn't fit isn't loaded.
 - **Two roles, main and fast.** When you replace a model, no agent has to learn a new name.
-- **A test set from your own jobs.** Mark answers right or wrong, save a job as a test, and run it on a new model.
+- **A test set from your own jobs.** Mark answers right or wrong, save a job as a test, and run it on a new model. Once there are enough, GLASSROOM says which model is better.
 
 **For you**
 - **Two chats side by side,** and you can write the next message while an answer runs.
@@ -93,7 +93,9 @@ Then open **Agents** in the strip at the left edge. It has the setup for each cl
 | `⌘.` | Stop the visible chats |
 | `Esc` | Close what is open, cancel a recording or stop the answer, in this order |
 | `↑` in the empty message box | Take back the message that waits |
+| `⌘\` | Show or hide the list of chats in a narrow window |
 | `⌘+`, `⌘-`, `⌘0` | Larger, smaller and normal text |
+| `⌘,` | Settings |
 | `⌘/` | Show all keys |
 
 The first two can be changed in Settings.
@@ -110,10 +112,10 @@ This checks everything: it builds the interface, then runs the linter and all te
 scripts/check.sh
 ```
 
-Two tests need the real LM Studio and only run when asked. The first only reads the model list. Without its name at the end, the second one runs too, which asks a loaded model a question and needs about 2.4 GB:
+The tests use a stand-in for LM Studio. After an update of LM Studio, and for every new model, check against the real one. This loads the smallest model you have, or the one you name behind `--live`, and unloads it again. It also asks Hugging Face for the shop:
 
 ```bash
-cargo test -p glass-core --test live_lm_studio -- --ignored --nocapture the_model_list
+scripts/check.sh --live
 ```
 
 ```text
@@ -137,10 +139,10 @@ docs/                Setup for agents, and why things are the way they are
 | Log | `~/Library/Logs/GLASSROOM/`, 14 days, without prompts or answers |
 | Speech models (optional) | `~/Library/Application Support/glassroom/models/` and `~/.cache/k/` |
 
-**Rescuing a damaged file.** Try this before you go back to a backup, because a backup lacks everything that came after it. Quit GLASSROOM, move `glassroom.db` to another folder, together with `glassroom.db-wal` and `glassroom.db-shm` if they are there, and run this in that folder:
+**Rescuing a damaged file.** Try this before you go back to a backup, because a backup lacks everything that came after it. Quit GLASSROOM, move `glassroom.db` to another folder, together with `glassroom.db-wal` and `glassroom.db-shm` if they are there, and run this in that folder. It names macOS's own `sqlite3`, because others often lack `.recover`:
 
 ```bash
-sqlite3 glassroom.db .recover | sqlite3 rescued.db
+/usr/bin/sqlite3 glassroom.db .recover | /usr/bin/sqlite3 rescued.db
 ```
 
 Copy `rescued.db` to where `glassroom.db` was, under that name.

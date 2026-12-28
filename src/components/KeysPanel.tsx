@@ -28,7 +28,9 @@ const GROUPS: [string, Keys[]][] = [
     "Window",
     [
       ["⌃Space", "Talk, and again to send"],
+      ["⌘\\", "Show or hide the list of chats in a narrow window"],
       ["⌘+  ⌘−  ⌘0", "Text size"],
+      ["⌘,", "Settings"],
       ["⌘/", "This list"],
     ],
   ],

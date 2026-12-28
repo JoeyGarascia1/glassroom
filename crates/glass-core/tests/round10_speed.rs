@@ -1,5 +1,7 @@
 //! Chats appear without waiting for LM Studio, a model loads while the user
 //! types, and long texts say how long reading takes.
+mod common;
+
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -38,7 +40,7 @@ async fn list(State(f): State<Arc<Fake>>) -> Json<Value> {
         .unwrap()
         .iter()
         .map(|(id, gib, loaded)| {
-            let copies = if *loaded { json!([{"id": id, "config": {"context_length": 100_000}}]) } else { json!([]) };
+            let copies = if *loaded { json!([{"id": id, "config": {"context_length": 40_000}}]) } else { json!([]) };
             json!({"type": "llm", "key": id, "display_name": id, "architecture": "test",
                 "size_bytes": (gib << 30).max(1_000_000), "params_string": "270M", "format": "mlx",
                 "loaded_instances": copies, "max_context_length": 200_000})
@@ -104,7 +106,7 @@ impl Rig {
             .with_state(Arc::clone(&fake));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        tokio::spawn(async move { axum::serve(listener, common::both_addresses(app, addr)).await.unwrap() });
         let dir = std::env::temp_dir().join(format!("glassroom_r10_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut cfg = AppConfig {
@@ -115,7 +117,7 @@ impl Rig {
         let p = cfg.profiles.get_mut(PROFILE).unwrap();
         p.max_concurrent_models = at_once;
         p.auto_unload_on_switch = unloads;
-        p.default_context_length = 100_000;
+        p.default_context_length = 40_000;
         let core = GlassCore::with_paths(cfg, &dir.join("g.db")).await.unwrap();
         Self { core, fake, dir }
     }

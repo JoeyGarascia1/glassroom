@@ -320,6 +320,8 @@ pub struct StreamRunner {
     /// When GLASSROOM last loaded each model. A job that was sent before that has lost its engine,
     /// even if it only looks now that another job has loaded the model again
     loads: Arc<Mutex<HashMap<String, Instant>>>,
+    /// Memory set aside for the loaded models, to compare with what LM Studio really takes
+    set_aside_gb: Arc<Mutex<f64>>,
 }
 
 impl StreamRunner {
@@ -331,6 +333,7 @@ impl StreamRunner {
             jobs: Arc::new(RwLock::new(HashMap::new())),
             admission: Admission::new(max_concurrent_streams),
             loads: Arc::default(),
+            set_aside_gb: Arc::default(),
         }
     }
 
@@ -338,8 +341,19 @@ impl StreamRunner {
         self.admission.memory()
     }
 
-    pub fn has_room(&self) -> bool {
-        self.admission.has_room()
+    /// Whether a chat of the user's own could start on this model now.
+    pub fn has_room(&self, model_id: &str) -> bool {
+        self.admission.has_room(model_id)
+    }
+
+    /// Notes which models take one job at a time, and how much memory is set aside for the loaded
+    /// ones.
+    pub fn note_models(&self, models: &[ModelInfo]) {
+        let one_job = models.iter().filter(|m| m.one_job).map(|m| m.id.clone());
+        self.admission.set_one_job(one_job.collect());
+        let loaded = models.iter().filter(|m| m.state == ModelState::Loaded);
+        let set_aside: f64 = loaded.map(ModelInfo::loaded_total_gb).sum();
+        *self.set_aside_gb.lock().unwrap_or_else(|e| e.into_inner()) = set_aside;
     }
 
     /// Call when a model begins to load.
@@ -357,10 +371,10 @@ impl StreamRunner {
         self.admission.set_memory(memory);
     }
 
-    /// Reserves a slot, or for an agent's job a place in line. See `admission`.
-    pub fn admit(&self, chat_id: Option<&str>, origin: &str) -> Result<Permit> {
+    /// Reserves a slot or a place in line. See `admission`.
+    pub fn admit(&self, chat_id: Option<&str>, origin: &str, model_id: &str) -> Result<Permit> {
         self.admission
-            .admit(chat_id, is_delegated(&normalize_origin(origin)))
+            .admit(chat_id, is_delegated(&normalize_origin(origin)), model_id)
     }
 
     /// A renamed chat goes by its new name in the list of running jobs too.
@@ -461,7 +475,12 @@ impl StreamRunner {
         origin: &str,
         model_id: &str,
     ) -> Result<(AuxRun, oneshot::Receiver<CancelledBy>)> {
-        let permit = self.admit(Some(key), origin)?;
+        let permit = self.admit(Some(key), origin, model_id)?;
+        if permit.ticket().is_some() {
+            return Err(anyhow!(
+                "{model_id} takes one chat at a time and is busy with another one. Try again when that is done."
+            ));
+        }
         let (abort_tx, abort_rx) = oneshot::channel();
         let job_id = format!("aux_{}", &Uuid::new_v4().to_string()[..8]);
         self.active_runs.write().await.insert(
@@ -557,7 +576,7 @@ impl StreamRunner {
         req: StartTurnRequest,
         context_budget_tokens: u32,
     ) -> Result<(StartedTurn, oneshot::Receiver<CompletedRunOutput>)> {
-        let permit = self.admit(req.chat_id.as_deref(), &req.origin)?;
+        let permit = self.admit(req.chat_id.as_deref(), &req.origin, &req.model_id)?;
         self.start_turn_async_load(
             provider,
             req,
@@ -812,6 +831,7 @@ impl StreamRunner {
         let active_runs = Arc::clone(&self.active_runs);
         let jobs = Arc::clone(&self.jobs);
         let loads = Arc::clone(&self.loads);
+        let set_aside_gb = Arc::clone(&self.set_aside_gb);
         let chat_id = chat.id.clone();
         let model_id = chat.model_id.clone();
         let lm_response_id = chat.lm_response_id.clone();
@@ -1306,27 +1326,20 @@ impl StreamRunner {
                 )));
             }
 
-            // Log per-job engine memory footprint (zero prompt/answer content, per ADR-031) so
-            // Day-1 logs on 128 GB Macs show exact multi-job scaling headroom.
+            // For the log only, never with a word of the chat: whether the memory set aside was
+            // enough. The first days on a new Mac show that
             if !provider.is_mock() {
-                let active_count = active_runs.read().await.len();
+                let runs = active_runs.read().await.len();
                 let engine_gb = tokio::task::spawn_blocking(crate::telemetry::engine_memory_gb)
                     .await
                     .unwrap_or(0.0);
-                let (pt, ot) = final_stats
+                let set_aside = *set_aside_gb.lock().unwrap_or_else(|e| e.into_inner());
+                let (read, written) = final_stats
                     .as_ref()
                     .map(|s| (s.prompt_tokens, s.output_tokens))
-                    .unwrap_or((0, 0));
+                    .unwrap_or_default();
                 tracing::info!(
-                    "Job memory: job_id={} model={} status={} concurrent_runs={} prompt_tokens={} output_tokens={} engine_gb={:.2} elapsed_ms={}",
-                    job_id_bg,
-                    model_id,
-                    final_status,
-                    active_count,
-                    pt,
-                    ot,
-                    engine_gb,
-                    elapsed_ms
+                    "Job memory: job_id={job_id_bg} model={model_id} status={final_status} concurrent_runs={runs} prompt_tokens={read} output_tokens={written} engine_gb={engine_gb:.2} set_aside_gb={set_aside:.2} elapsed_ms={elapsed_ms}"
                 );
             }
 
