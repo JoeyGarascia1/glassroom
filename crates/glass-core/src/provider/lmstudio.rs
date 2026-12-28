@@ -650,6 +650,12 @@ impl InferenceProvider for LmStudioProvider {
         Ok(rx)
     }
 
+    fn thinking_level(&self, model_id: &str, wanted: Option<Reasoning>) -> Option<String> {
+        let support = self.reasoning_support(model_id);
+        let set = wanted.and_then(|wanted| support.setting(wanted));
+        set.map(ToString::to_string).or(support.default)
+    }
+
     async fn unload_model(&self, model_id: &str) -> Result<()> {
         let models = self.list_models().await.unwrap_or_default();
         let mut copies = models

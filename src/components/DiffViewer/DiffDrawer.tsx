@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { useGlassGlare } from "../../hooks/useGlassGlare";
+import { usePanelFocus } from "../../hooks/usePanelFocus";
 import { useCockpitStore } from "../../store/useCockpitStore";
 import { IconClose, IconRefresh } from "../Icons";
 import { BlockedSettings } from "./BlockedSettings";
@@ -12,6 +13,7 @@ export const DiffDrawer: React.FC = () => {
 
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const glare = useGlassGlare();
+  const panel = usePanelFocus(diff !== null);
 
   useEffect(() => {
     if (diff?.files.length) {
@@ -34,6 +36,8 @@ export const DiffDrawer: React.FC = () => {
         aria-hidden="true"
       />
       <aside
+        ref={panel}
+        tabIndex={-1}
         className="diff-drawer liquid-glass"
         onMouseMove={glare.onMouseMove}
         onMouseLeave={glare.onMouseLeave}
@@ -118,7 +122,13 @@ export const DiffDrawer: React.FC = () => {
                     {f.status}
                   </span>
                   <span className="diff-file-path" title={f.path}>
-                    {f.path}
+                    {f.path.slice(f.path.lastIndexOf("/") + 1)}
+                    {f.path.includes("/") && (
+                      <span className="diff-file-folder">
+                        {/* Cut at its start, because folders begin alike */}
+                        <bdi dir="ltr">{f.path.slice(0, f.path.lastIndexOf("/"))}</bdi>
+                      </span>
+                    )}
                   </span>
                   <span className="diff-file-counts">
                     <span className="diff-stat-add">+{f.additions}</span>

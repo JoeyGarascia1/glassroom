@@ -34,7 +34,32 @@ assert convert.check_instructions("../../crates/glass-core/src/runner/mod.rs")
 mine = {"id": "mine", "task_written_by": "me", "task": "Why?", "context": "Notes", "files": [{"name": "/a.log (lines 3-9)", "text": "x"}], "right_answer": "So.", "use_for": "training", "runs": rows[0]["runs"]}
 assert pairs([mine], "old", "new", r) == ([], [])
 assert convert.user_message(mine) == '<file path="/a.log" lines="3-9">\nx\n</file>\n\n<context>\nNotes\n</context>\n\nWhy?'
-(d / "t.jsonl").write_text("".join(json.dumps(x) + "\n" for x in [mine, {**mine, "id": "compare", "use_for": "comparing"}, {**mine, "id": "old", "use_for": None}]))
-done = subprocess.run([sys.executable, "convert.py", d / "t.jsonl", d / "examples"], capture_output=True, text=True).stdout
-assert done.startswith("1 to train, 0 to check on the way, 2 left out"), done
-print(done.splitlines()[0])
+def turn(rows, *more):
+    (d / "t.jsonl").write_text("".join(json.dumps(x) + "\n" for x in rows))
+    out = subprocess.run([sys.executable, "convert.py", d / "t.jsonl", d / "examples", *more], capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr
+    lines = [json.loads(x)["messages"] for x in (d / "examples/train.jsonl").read_text().splitlines()]
+    return out.stdout, lines, json.loads((d / "examples/train.json").read_text())
+low = ("--model", "qwen4", "--level", "low"); question = convert.user_message(mine)
+mine |= {"runs": [], "first_answer": {"model": "q", "text": "so.", "thinking": "Because x.", "thinking_level": "low"}}
+said, lines, how = turn([mine, {**mine, "id": "compare", "use_for": "comparing"}, {**mine, "id": "old", "use_for": None}], *low)
+assert said.startswith("1 to train, 0 to check on the way, 2 left out"), said
+assert lines == [[{"role": "user", "content": question}, {"role": "assistant", "content": "So.", "reasoning_content": "Because x."}]]
+assert how["dataset_config"] == {"chat_template_kwargs": {"reasoning_effort": "low"}} and how["train_on_completions"] and how["max_seq_length"] == 24000
+# Muse gets its level with every example
+_, lines, how = turn([mine], "--model", "muse", "--level", "low")
+assert lines[0][0] == {"role": "system", "content": "Reasoning strength: 8."} and lines[0][2]["reasoning_content"] and how["dataset_config"] == {}
+# The thinking behind a wrong answer never comes with the right one; a later answer that was right brings its own
+wrong = {**mine, "first_answer": {**mine["first_answer"], "text": "No."}}
+later = {"model_id": "q", "answer": "So it is.", "error": None, "mark": "right", "thinking": "x, so.", "thinking_level": "low"}
+assert "is missing" in turn([wrong], *low)[0]
+assert turn([wrong], "--model", "qwen4", "--level", "off")[1] == [[{"role": "user", "content": question}, {"role": "assistant", "content": "So."}]]
+for row in [{**wrong, "runs": [later]}, {**wrong, "right_answer": None, "runs": [{**later, "mark": "wrong", "thinking": "no"}, later]}]:
+    assert turn([row], *low)[1][0][1] == {"role": "assistant", "content": "So it is.", "reasoning_content": "x, so."}
+assert "thought at high, not at low" in turn([{**wrong, "runs": [{**later, "thinking_level": "high"}]}], *low)[0]
+assert "is missing" in turn([{**wrong, "runs": [later]}], *low, "--only-from", "another")[0]
+# Spoken tasks are the user's own, an agent's aren't
+said, lines, _ = turn([{**mine, "task_written_by": "voice"}, {**mine, "id": "agent", "task_written_by": "claude"}], *low)
+assert len(lines) == 1 and "its maker's rules apply" in said
+assert subprocess.run([sys.executable, "convert.py", d / "t.jsonl", d / "x", "--model", "muse", "--level", "off"], capture_output=True).returncode == 2
+print("examples keep the thinking that belongs to them")

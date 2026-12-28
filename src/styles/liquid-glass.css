@@ -2249,6 +2249,8 @@ select:focus-visible {
 .md-h2 { font-size: 17px; font-weight: 600; letter-spacing: -0.015em; }
 .md-h3 { font-size: 15.5px; font-weight: 600; }
 .md-p { color: var(--ink-primary); }
+/* A long path or checksum would push the whole chat sideways. Not in tables: their columns shrink */
+:is(.md-p, .md-list, .md-h1, .md-h2, .md-h3) { overflow-wrap: anywhere; }
 /* Easy to read at any width. Code and tables use all of the column */
 .md-output > :is(.md-h1, .md-h2, .md-h3, .md-p, .md-list, .md-quote) { max-width: var(--measure); }
 .md-list { padding-left: 18px; display: flex; flex-direction: column; gap: 4px; }
@@ -2953,6 +2955,19 @@ select:focus-visible {
   text-overflow: ellipsis;
 }
 
+.diff-file-folder {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--ink-muted);
+  direction: rtl;
+  text-align: left;
+}
+.inspector-drawer:focus,
+.diff-drawer:focus {
+  outline: none;
+}
+
 .diff-file-counts {
   display: flex;
   gap: 4px;
@@ -3182,6 +3197,7 @@ select:focus-visible {
 }
 
 .fe-thread-title {
+  overflow-wrap: anywhere;
   font-size: 13px;
   font-weight: 600;
   margin-bottom: 4px;
@@ -3216,6 +3232,10 @@ select:focus-visible {
   outline: none;
 }
 
+.fe-empty-card .setting-actions {
+  justify-content: center;
+  margin-top: 12px;
+}
 .fe-empty-card {
   padding: 28px 18px;
   border-radius: 14px;

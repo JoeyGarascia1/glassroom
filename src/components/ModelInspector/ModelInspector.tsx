@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { useGlassGlare } from "../../hooks/useGlassGlare";
+import { usePanelFocus } from "../../hooks/usePanelFocus";
 import { defaultContext, neededGb } from "../../lib/memory";
 import { api } from "../../api";
 import { useCockpitStore } from "../../store/useCockpitStore";
@@ -71,6 +72,7 @@ export const ModelInspector: React.FC = () => {
 
   const glare = useGlassGlare();
   const model = models.find((m) => m.id === inspectedModelId) ?? null;
+  const panel = usePanelFocus(model !== null);
   const [ctxDraft, setCtxDraft] = useState<number>(32768);
 
   useEffect(() => {
@@ -93,6 +95,8 @@ export const ModelInspector: React.FC = () => {
         aria-hidden="true"
       />
       <aside
+        ref={panel}
+        tabIndex={-1}
         className="inspector-drawer liquid-glass"
         onMouseMove={glare.onMouseMove}
         onMouseLeave={glare.onMouseLeave}

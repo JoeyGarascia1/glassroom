@@ -32,7 +32,7 @@ import {
   IconVolumeOff,
 } from "../Icons";
 import { onActivate } from "../../lib/keys";
-import { shortModelName } from "../../lib/names";
+import { modelName } from "../../lib/names";
 import { RenameField } from "../RenameField";
 import { InferenceStrip } from "./InferenceStrip";
 import { MemoryPopover } from "./MemoryPopover";
@@ -408,8 +408,7 @@ export const Sidebar: React.FC = () => {
               <>
                 <span>›</span>
                 <span className="chat-row-model">
-                  {models.find((m) => m.id === c.model_id)?.display_name ??
-                    shortModelName(c.model_id)}
+                  {modelName(models, c.model_id)}
                 </span>
               </>
             )}
@@ -427,6 +426,7 @@ export const Sidebar: React.FC = () => {
               if (e.key === "Escape") {
                 e.stopPropagation();
                 setConfirmDeleteId(null);
+                e.currentTarget.closest<HTMLElement>(".chat-row")?.focus();
               }
             }}
           >
@@ -434,14 +434,26 @@ export const Sidebar: React.FC = () => {
               type="button"
               className="danger"
               title="Deletes the chat and all its messages. This can't be undone."
-              onClick={() => {
+              onClick={(e) => {
+                const row = e.currentTarget.closest(".chat-row");
+                const next = [row?.nextElementSibling, row?.previousElementSibling].find((r) =>
+                  r?.classList.contains("chat-row")
+                );
                 setConfirmDeleteId(null);
                 void deleteChat(c.id);
+                (next as HTMLElement | undefined)?.focus();
               }}
             >
               {busy ? "Stop and delete" : "Delete"}
             </button>
-            <button type="button" autoFocus onClick={() => setConfirmDeleteId(null)}>
+            <button
+              type="button"
+              autoFocus
+              onClick={(e) => {
+                setConfirmDeleteId(null);
+                e.currentTarget.closest<HTMLElement>(".chat-row")?.focus();
+              }}
+            >
               Keep
             </button>
           </div>

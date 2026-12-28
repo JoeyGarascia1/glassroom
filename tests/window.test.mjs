@@ -72,6 +72,7 @@ const { useCockpitStore: startingAlone } = await import(`${pathToFileURL(out)}?a
 const { useCockpitStore: startingInChat } = await import(`${pathToFileURL(out)}?chat`);
 const { isEarlier, withoutEarlier } = await helper("versions");
 const { explainFailure } = await helper("failure");
+const { modelName } = await helper("names");
 const { elapsed } = await helper("time");
 const { codePieces } = await helper("codePieces");
 const { verdict, winsNeeded } = await helper("verdict");
@@ -988,4 +989,14 @@ test("a folder can have any name", () => {
   assert.deepEqual(folders.map((f) => f.name), ["Work", "Büro", "日本", "中国", "🎨", "🚀", "C++", "C#"]);
   assert.equal(new Set(folders.map((f) => f.id)).size, 8);
   assert.deepEqual(folders.slice(0, 3).map((f) => f.id), ["work", "büro", "日本"]);
+});
+
+test("models keep their names while LM Studio is closed", () => {
+  const id = "qwen/qwen4-35b-a3b-mlx";
+  assert.equal(modelName([{ id, display_name: "Qwen4 35B" }], id), "Qwen4 35B");
+  assert.equal(modelName([], id), "Qwen4 35B");
+  // A new name counts, and one it never named is made readable or gets the words it was given
+  assert.equal(modelName([{ id, display_name: "Qwen4 35B A3B" }], id), "Qwen4 35B A3B");
+  assert.equal(modelName([], "someone/other-model-mlx"), "Other Model");
+  assert.equal(modelName([], "someone/other-model-mlx", "The model"), "The model");
 });

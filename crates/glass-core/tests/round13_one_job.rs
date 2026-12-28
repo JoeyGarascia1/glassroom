@@ -36,7 +36,8 @@ async fn models(State(f): State<Arc<Fake>>) -> Json<Value> {
                 .map(|l| json!({"id": id, "config": {"context_length": l["context_length"], "parallel": l["parallel"]}}))
                 .collect();
             json!({"type": "llm", "key": id, "display_name": id, "architecture": "test", "size_bytes": SIZE,
-                "params_string": "270M", "format": "mlx", "max_context_length": 8192, "loaded_instances": loaded})
+                "params_string": "270M", "format": "mlx", "max_context_length": 8192, "loaded_instances": loaded,
+                "capabilities": {"reasoning": {"allowed_options": ["low", "high"], "default": "high"}}})
         })
         .collect();
     Json(json!({ "models": rows }))
@@ -52,7 +53,7 @@ async fn chat(State(f): State<Arc<Fake>>, Json(b): Json<Value>) -> Response {
     // An agent's task comes behind the instructions
     f.asked.lock().unwrap().push(text.lines().last().unwrap().to_string());
     f.end.acquire().await.unwrap().forget();
-    let sse = json!({"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]});
+    let sse = json!({"choices": [{"delta": {"reasoning_content": "Easy.", "content": "ok"}, "finish_reason": "stop"}]});
     ([("content-type", "text/event-stream")], format!("data: {sse}\n\ndata: [DONE]\n\n")).into_response()
 }
 
@@ -123,6 +124,29 @@ async fn such_a_model_takes_one_job_at_a_time() {
     let loads = fake.loads.lock().unwrap().clone();
     let of = |model: &str| loads.iter().find(|l| l["model"] == model).unwrap()["parallel"].clone();
     assert_eq!((of("next"), of("plain")), (json!(1), Value::Null), "LM Studio is told, too");
+
+    // The test set counts as the user, so agents who came earlier wait as well
+    core.import_tests("{\"task\":\"the test\"}").await.unwrap();
+    let (_, runs) = ask("claude", "next", "agent 1").await;
+    let (_, waits) = ask("claude", "next", "agent 2").await;
+    core.run_tests("next", None, None).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    fake.end.add_permits(3);
+    for job in [runs, waits] {
+        assert_eq!(job.await.unwrap().status, "completed");
+    }
+    assert_eq!(asked()[4..], ["agent 1", "the test", "agent 2"]);
+    // Its answer remembers which version gave it, what that thought, and how much it was set to
+    let run = core.db.list_tests().await.unwrap().remove(0).runs.remove(0);
+    let version = core.list_models().await.unwrap().iter().find(|m| m.id == "next").unwrap().weights.clone();
+    assert!(version.is_some());
+    assert_eq!(run.weights, version);
+    assert_eq!((run.thinking.as_deref(), run.thinking_level.as_deref(), run.reasoning), (Some("Easy."), Some("high"), None));
+    let answer = core.db.get_chat_detail(&second_job.chat.id).await.unwrap().unwrap().messages.remove(1);
+    core.save_test(&answer.id).await.unwrap();
+    let saved = core.db.list_tests().await.unwrap().into_iter().find(|c| c.id == answer.id).unwrap();
+    assert_eq!(saved.thinking_level.as_deref(), Some("high"), "nobody asked for one, and it is known all the same");
+
     core.shutdown().await;
     let _ = std::fs::remove_dir_all(&home);
 }

@@ -123,6 +123,24 @@ fn remember_models(last: &mut Vec<ModelInfo>, listed: Result<Vec<ModelInfo>>) ->
     last.clone()
 }
 
+/// As long as this is there, nobody starts on the model.
+struct Leaving<'a> {
+    core: &'a GlassCore,
+    model_id: String,
+}
+
+impl Drop for Leaving<'_> {
+    fn drop(&mut self) {
+        let mut leaving = self.core.leaving();
+        if let Some(times) = leaving.get_mut(&self.model_id) {
+            *times -= 1;
+            if *times == 0 {
+                leaving.remove(&self.model_id);
+            }
+        }
+    }
+}
+
 pub struct GlassCore {
     pub config: RwLock<AppConfig>,
     pub db: Arc<Database>,
@@ -156,6 +174,8 @@ pub struct GlassCore {
     /// Loaded because the user began to type, and not used since. Nobody asked for it, so it makes
     /// way for any other model
     warmed: Mutex<Option<String>>,
+    /// Models that are being unloaded, and how many times at once
+    leaving: std::sync::Mutex<HashMap<String, usize>>,
     /// Kept beside the database, so a test or second instance never writes the user's real settings.
     config_path: PathBuf,
     /// Asks the app to bring its window to the front, for example at a second start.
@@ -252,6 +272,7 @@ impl GlassCore {
             downloads: Mutex::new(HashSet::new()),
             fetching: Default::default(),
             warmed: Mutex::new(None),
+            leaving: Default::default(),
             config_path: db_path.with_file_name("config.json"),
             focus: Notify::new(),
             window_on_screen: AtomicBool::new(true),
@@ -264,6 +285,11 @@ impl GlassCore {
         if let Ok(ui) = core.db.get_all_ui_state().await {
             if ui.get("voiceMuted").and_then(|v| v.as_bool()) == Some(true) {
                 core.voice.restore_muted();
+            }
+            // The app ended in the middle of a test, whose chat would stay in the list
+            if let Some(chat) = ui.get(test_set::TEST_CHAT_KEY).and_then(|v| v.as_str()) {
+                core.db.delete_chat(chat).await?;
+                core.db.forget_ui_state(test_set::TEST_CHAT_KEY).await?;
             }
         }
 
@@ -691,6 +717,7 @@ impl GlassCore {
     /// quick chat never waits behind a 60 GB load.
     async fn load_if_needed(&self, model_id: &str, cancel: &CancellationToken) -> Result<u32> {
         self.warmed.lock().await.take_if(|id| id.as_str() == model_id);
+        self.until_it_is_gone(model_id, cancel).await;
         let models = self.list_models_waking().await?;
         if let Some(m) = loaded(&models, model_id) {
             return Ok(m.active_context_length.max(1024));
@@ -702,6 +729,7 @@ impl GlassCore {
         }
         // Another request may have loaded it while this one waited, or the user's typing did
         self.warmed.lock().await.take_if(|id| id.as_str() == model_id);
+        self.until_it_is_gone(model_id, cancel).await;
         let models = self.list_models().await?;
         if let Some(m) = loaded(&models, model_id) {
             return Ok(m.active_context_length.max(1024));
@@ -810,12 +838,13 @@ impl GlassCore {
                 {
                     let Some(next) = idle.pop() else { break };
                     // A chat may have started on it while the previous one was unloading
-                    if self.busy_models().await.contains(&next.id) {
-                        continue;
-                    }
-                    if let Err(err) = self.unload_model(&next.id).await {
-                        tracing::warn!("Could not unload idle model {}: {err}", next.id);
-                        continue;
+                    match self.unload_if_idle(&next.id).await {
+                        Ok(true) => {}
+                        Ok(false) => continue,
+                        Err(err) => {
+                            tracing::warn!("Could not unload idle model {}: {err}", next.id);
+                            continue;
+                        }
                     }
                     (others, snap) = self.other_loaded(cfg, target).await?;
                     // macOS can take a moment to hand the memory back
@@ -1178,6 +1207,8 @@ impl GlassCore {
 
     /// Goes on with the download this app was told to follow earlier, or starts one.
     async fn live_download(&self, cfg: &AppConfig, item: &shop::ShopModelItem) -> Result<u64> {
+        // Starts LM Studio if it is closed. An earlier download would be looked for a minute long
+        self.list_models_waking().await?;
         let base = cfg.lm_studio_base_url.trim_end_matches('/');
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(30))
@@ -1444,6 +1475,7 @@ impl GlassCore {
     /// Unloads a model because the user said so. What runs on it or waits for it stops first:
     /// an agent's job would take the missing model for a crash and load it again.
     pub async fn unload_for_user(&self, model_id: &str) -> Result<Vec<ModelInfo>> {
+        let _leaving = self.let_go(model_id);
         let stopped = self.runner.cancel_model(model_id, CancelledBy::User).await;
         if stopped > 0 {
             let what = if stopped == 1 { "One job".to_string() } else { format!("{stopped} jobs") };
@@ -1454,7 +1486,35 @@ impl GlassCore {
         self.unload_model(model_id).await
     }
 
+    /// False if a job runs on it or waits for it.
+    pub async fn unload_if_idle(&self, model_id: &str) -> Result<bool> {
+        // First this, then the look: a job that comes in between sees one or is seen by the other
+        let _leaving = self.let_go(model_id);
+        if self.busy_models().await.contains(model_id) {
+            return Ok(false);
+        }
+        self.unload_model(model_id).await?;
+        Ok(true)
+    }
+
+    fn leaving(&self) -> std::sync::MutexGuard<'_, HashMap<String, usize>> {
+        self.leaving.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn let_go(&self, model_id: &str) -> Leaving<'_> {
+        *self.leaving().entry(model_id.to_string()).or_default() += 1;
+        Leaving { core: self, model_id: model_id.to_string() }
+    }
+
+    /// LM Studio lists a model as loaded until it is gone, and breaks off what comes meanwhile.
+    async fn until_it_is_gone(&self, model_id: &str, cancel: &CancellationToken) {
+        while !cancel.is_cancelled() && self.leaving().contains_key(model_id) {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
     pub async fn unload_model(&self, model_id: &str) -> Result<Vec<ModelInfo>> {
+        let _leaving = self.let_go(model_id);
         let provider = self.active_provider().await;
         provider.unload_model(model_id).await?;
         self.known_context_lengths

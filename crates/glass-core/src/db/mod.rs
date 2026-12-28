@@ -19,7 +19,7 @@ use tokio::task::AbortHandle;
 const SCHEMA_SQL: &str = include_str!("schema.sql");
 
 /// Raise this with every migration, so a backup is made first.
-const SCHEMA_VERSION: i64 = 11;
+const SCHEMA_VERSION: i64 = 12;
 
 /// What an answer says that was cut off because the app stopped.
 pub const INTERRUPTED: &str = "GLASSROOM closed before this answer was finished.";
@@ -382,6 +382,14 @@ impl Database {
                 add_column(&pool, table, "thinking").await?;
             }
             sqlx::query("PRAGMA user_version = 11").execute(&pool).await?;
+        }
+
+        if user_version < 12 {
+            // At which level it thought
+            for table in ["test_cases", "test_runs"] {
+                add_column(&pool, table, "thinking_level").await?;
+            }
+            sqlx::query("PRAGMA user_version = 12").execute(&pool).await?;
         }
 
         // Clean up any legacy FTS5 triggers/tables left by an earlier v9 dev build so they never

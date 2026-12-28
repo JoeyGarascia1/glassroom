@@ -505,7 +505,7 @@ async fn the_chats_are_backed_up_daily_and_before_an_upgrade() {
     let kept: Vec<PathBuf> = std::fs::read_dir(dir.join("backups"))
         .unwrap()
         .map(|e| e.unwrap().path())
-        .filter(|p| p.to_string_lossy().ends_with("-before-v11.db"))
+        .filter(|p| p.to_string_lossy().ends_with("-before-v12.db"))
         .collect();
     assert_eq!(kept.len(), 1);
     let mut conn = sqlx::SqliteConnection::connect(&format!("sqlite://{}", kept[0].display()))
@@ -522,7 +522,7 @@ async fn the_chats_are_backed_up_daily_and_before_an_upgrade() {
     let shown = err.downcast_ref::<glass_core::db::backup::ChatsUnreadable>().unwrap();
     assert_eq!(shown.newest_backup.as_ref(), Some(&kept[0]));
     let err = err.to_string();
-    assert!(err.contains("can't be opened") && err.contains("-before-v11.db"), "{err}");
+    assert!(err.contains("can't be opened") && err.contains("-before-v12.db"), "{err}");
     assert!(err.contains("the file is damaged") && err.contains("came after it"), "{err}");
     assert!(err.contains("glassroom.db-wal"), "{err}");
     assert_eq!(std::fs::read(&path).unwrap(), vec![7u8; 9000]);
@@ -534,7 +534,7 @@ async fn the_chats_are_backed_up_daily_and_before_an_upgrade() {
             std::fs::write(&path, "").unwrap();
         }
         let err = GlassCore::with_paths(cfg.clone(), &path).await.err().unwrap().to_string();
-        assert!(err.contains("missing or empty") && err.contains("-before-v11.db"), "{err}");
+        assert!(err.contains("missing or empty") && err.contains("-before-v12.db"), "{err}");
         assert!(!err.contains("glassroom.db-wal"), "nothing to move away: {err}");
         assert_eq!(std::fs::metadata(&path).map_or(0, |m| m.len()), 0);
     }

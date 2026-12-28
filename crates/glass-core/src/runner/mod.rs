@@ -345,8 +345,8 @@ impl StreamRunner {
     }
 
     /// Whether a chat of the user's own could start on this model now.
-    pub fn has_room(&self, model_id: &str) -> bool {
-        self.admission.has_room(model_id)
+    pub fn has_room(&self) -> bool {
+        self.admission.has_room()
     }
 
     /// Notes which models take one job at a time, and how much memory is set aside for the loaded
@@ -1229,12 +1229,14 @@ impl StreamRunner {
                 update_phase(&db, &events, &active_runs, &jobs, &job_id_bg, &chat_id, "loading", None).await;
             }
 
-            // The model couldn't be loaded again, or the second try was stopped before its answer
-            if text_block.is_none() && first_try.1.is_some() && (run_error.is_some() || cancelled_by.is_some()) {
-                if thought_block.is_some() {
+            // The model couldn't be loaded again, or the second try ended early as well. The longer
+            // text stays
+            let length = |b: &Option<MessageBlockRecord>| b.as_ref().map_or(0, |b| b.content.len());
+            if length(&text_block) < length(&first_try.1) && (run_error.is_some() || cancelled_by.is_some()) {
+                if thought_block.is_some() || text_block.is_some() {
                     saver.forget();
                     if let Err(err) = db.delete_blocks(&assistant_msg_bg).await {
-                        tracing::warn!("The second try's thoughts are still there: {err}");
+                        tracing::warn!("What the second try wrote is still there: {err}");
                     }
                     events.publish(AppEvent::MessagesRemoved {
                         chat_id: chat_id.clone(),
@@ -1258,6 +1260,11 @@ impl StreamRunner {
                 if let Some(cut_off) = text_block.as_mut().or(thought_block.as_mut()) {
                     set_meta(cut_off, "truncated", json!(true));
                 }
+            }
+
+            // Can't be found out later, and an example for training needs it
+            if let (Some(text), Some(level)) = (&mut text_block, provider.thinking_level(&model_id, reasoning)) {
+                set_meta(text, "thinking_level", json!(level));
             }
 
             // Final flush of accumulated thought & text blocks

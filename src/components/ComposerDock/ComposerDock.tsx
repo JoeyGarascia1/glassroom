@@ -1,6 +1,7 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { defaultContext } from "../../lib/memory";
+import { modelName } from "../../lib/names";
 import { reasoningChoices, reasoningLabel } from "../../lib/reasoning";
 import { composerTarget, isAgents, isBusyStatus, isSplitView, useCockpitStore } from "../../store/useCockpitStore";
 import {
@@ -353,12 +354,16 @@ export const ComposerDock: React.FC<{ inPage?: boolean }> = ({ inPage }) => {
                 </button>
               </span>
             ))}
-            <span className={`composer-files-sum ${roomFor && fileTokens > roomFor ? "over" : ""}`}>
-              {roomFor
-                ? `about ${fileTokens.toLocaleString()} of ${roomFor.toLocaleString()} tokens`
-                : `about ${fileTokens.toLocaleString()} tokens`}
-              {roomFor && fileTokens > roomFor ? ", too long for this model" : ""}
-            </span>
+          </div>
+        )}
+        {/* Not in the box above, which scrolls */}
+        {files.length > 0 && (
+          <div className={`composer-files-sum ${roomFor && fileTokens > roomFor ? "over" : ""}`}>
+            {files.length > 1 && `${files.length} files, `}
+            {roomFor
+              ? `about ${fileTokens.toLocaleString()} of ${roomFor.toLocaleString()} tokens`
+              : `about ${fileTokens.toLocaleString()} tokens`}
+            {roomFor && fileTokens > roomFor ? ", too long for this model" : ""}
           </div>
         )}
         <div className="composer-input-row">
@@ -456,7 +461,7 @@ export const ComposerDock: React.FC<{ inPage?: boolean }> = ({ inPage }) => {
               className={`composer-tool-btn model ${modelPickerOpen ? "active" : ""} ${chatModel ? "differs" : ""}`}
               title={
                 chatModel
-                  ? `This chat was last answered by ${models.find((m) => m.id === chatModel)?.display_name ?? chatModel}. Your next message goes to the model shown here.`
+                  ? `This chat was last answered by ${modelName(models, chatModel)}. Your next message goes to the model shown here.`
                   : "Choose the model that answers"
               }
               aria-haspopup="menu"
@@ -464,7 +469,7 @@ export const ComposerDock: React.FC<{ inPage?: boolean }> = ({ inPage }) => {
               onClick={() => setModelPickerOpen((v) => !v)}
             >
               <IconSliders size={14} />
-              <span>{activeModel?.display_name ?? (selectedModelId || noModelLabel)}</span>
+              <span>{selectedModelId ? modelName(models, selectedModelId) : noModelLabel}</span>
             </button>
 
             {targetId && !composerEdit && (

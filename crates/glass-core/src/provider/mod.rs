@@ -364,6 +364,11 @@ pub trait InferenceProvider: Send + Sync {
     async fn load_model(&self, model_id: &str, context_length: u32) -> Result<ProgressStream>;
     async fn unload_model(&self, model_id: &str) -> Result<()>;
     async fn stream_chat(&self, req: ChatStreamRequest) -> Result<StreamBlockReceiver>;
+    /// The level a model really thinks at when `wanted` is asked of it, in its own words. None if
+    /// that isn't known.
+    fn thinking_level(&self, _model_id: &str, _wanted: Option<Reasoning>) -> Option<String> {
+        None
+    }
     /// True when replies are invented for testing rather than produced by a model.
     fn is_mock(&self) -> bool {
         false

@@ -33,6 +33,9 @@ pub struct TestProgress {
     pub waits_for: Option<&'static str>,
 }
 
+/// Where the chat of the test that runs is noted, in case the app doesn't get to delete it
+pub(crate) const TEST_CHAT_KEY: &str = "testChat";
+
 pub(crate) struct Testing {
     stop: CancellationToken,
     progress: TestProgress,
@@ -86,6 +89,7 @@ fn case_from(chat: &ChatDetail, answer_id: &str) -> Result<TestCase> {
     }
     let thoughts = answer.blocks.iter().filter(|b| b.block_type == "thought").map(|b| b.content.trim());
     let thinking = thoughts.collect::<Vec<_>>().join("\n");
+    let level = answer.blocks.iter().find_map(|b| meta(b)["thinking_level"].as_str().map(Into::into));
     let notes = question.blocks.iter().find_map(split_notes);
     Ok(TestCase {
         id: answer.id.clone(),
@@ -103,6 +107,7 @@ fn case_from(chat: &ChatDetail, answer_id: &str) -> Result<TestCase> {
         expected: (answer.mark.as_deref() == Some("right")).then(|| said.clone()),
         answer: said,
         thinking: Some(thinking).filter(|t| !t.is_empty()),
+        thinking_level: level,
         for_training: false,
         runs: Vec::new(),
     })
@@ -131,11 +136,12 @@ struct RowFile {
     text: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct RowAnswer {
     model: Option<String>,
     text: String,
     thinking: Option<String>,
+    thinking_level: Option<String>,
 }
 
 /// `at` keeps the rows of a file without dates in their order.
@@ -152,8 +158,7 @@ fn case_from_row(row: Row, at: chrono::DateTime<Utc>) -> Result<TestCase> {
             AttachedFile { path, lines, tokens: estimate_tokens(&file.text), text: file.text }
         })
         .collect();
-    let (model_id, answer, thinking) =
-        row.first_answer.map_or((None, String::new(), None), |a| (a.model, a.text, a.thinking));
+    let first = row.first_answer.unwrap_or_default();
     Ok(TestCase {
         id: filled(row.id).unwrap_or_else(|| Uuid::new_v4().to_string()),
         created_at: filled(row.saved_at).unwrap_or_else(|| at.to_rfc3339()),
@@ -162,10 +167,11 @@ fn case_from_row(row: Row, at: chrono::DateTime<Utc>) -> Result<TestCase> {
         context: filled(row.context),
         file_labels: files.iter().map(AttachedFile::label).collect(),
         files,
-        model_id,
+        model_id: first.model,
         reasoning: Reasoning::read(row.thinking_asked_for),
-        answer,
-        thinking: filled(thinking),
+        answer: first.text,
+        thinking: filled(first.thinking),
+        thinking_level: filled(first.thinking_level),
         expected: filled(row.right_answer),
         for_training: row.use_for.as_deref() == Some("training"),
         runs: Vec::new(),
@@ -310,7 +316,7 @@ impl GlassCore {
     ) -> Result<Ran> {
         while !stop.is_cancelled() {
             let waits_for = match self.runner.memory() {
-                MemoryState::Enough if self.runner.has_room(&picked.model.id) => None,
+                MemoryState::Enough if self.runner.has_room() => None,
                 MemoryState::Enough => Some("slot"),
                 _ => Some("memory"),
             };
@@ -344,6 +350,7 @@ impl GlassCore {
                 ..Default::default()
             })
             .await?;
+        self.db.set_ui_state(TEST_CHAT_KEY, &json!(job.chat.id)).await?;
         let out = tokio::select! {
             out = &mut done => out,
             _ = stop.cancelled() => {
@@ -352,6 +359,7 @@ impl GlassCore {
             }
         };
         self.delete_chat(&job.chat.id).await?;
+        self.db.forget_ui_state(TEST_CHAT_KEY).await?;
         let out = out.context("the job ended without a result")?;
         if out.status == "cancelled" {
             return Ok(Ran::Stopped);
@@ -376,6 +384,7 @@ impl GlassCore {
                 reasoning: reasoning.and_then(|r| picked.model.closest(r)).map(|r| r.as_str().to_string()),
                 answer: out.output_text.trim().to_string(),
                 thinking: Some(out.thought_text.trim().to_string()).filter(|t| !t.is_empty()),
+                thinking_level: self.active_provider().await.thinking_level(&picked.model.id, reasoning),
                 error: out.error,
                 total_ms: took,
                 mark: right.then_some(Mark::Right),
@@ -416,6 +425,7 @@ impl GlassCore {
                 .map(|run| {
                     let mut row = json!(run);
                     row["thinking"] = json!(run.thinking);
+                    row["thinking_level"] = json!(run.thinking_level);
                     row
                 })
                 .collect();
@@ -427,7 +437,8 @@ impl GlassCore {
                 "context": case.context,
                 "files": files,
                 "thinking_asked_for": case.reasoning,
-                "first_answer": { "model": case.model_id, "text": case.answer, "thinking": case.thinking },
+                "first_answer": { "model": case.model_id, "text": case.answer,
+                    "thinking": case.thinking, "thinking_level": case.thinking_level },
                 "right_answer": case.expected,
                 "use_for": if case.for_training { "training" } else { "comparing" },
                 "runs": runs,

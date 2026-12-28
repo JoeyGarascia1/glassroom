@@ -812,13 +812,9 @@ impl GlassMcpHandler {
             Ok(picked) => picked.model.id,
             Err(err) => return failed(err),
         };
-        if self.core.busy_models().await.contains(&id) {
-            return failed(format!(
-                "`{id}` is in use. Wait for its run to finish or cancel it."
-            ));
-        }
-        match self.core.unload_model(&id).await {
-            Ok(_) => ok_json(json!({ "model": id, "status": "unloaded" })),
+        match self.core.unload_if_idle(&id).await {
+            Ok(true) => ok_json(json!({ "model": id, "status": "unloaded" })),
+            Ok(false) => failed(format!("`{id}` is in use. Wait for its run to finish or cancel it.")),
             Err(err) => failed(err),
         }
     }

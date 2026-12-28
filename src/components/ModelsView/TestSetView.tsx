@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { api } from "../../api";
+import { modelName } from "../../lib/names";
 import { reasoningChoices, reasoningLabel } from "../../lib/reasoning";
 import { verdict } from "../../lib/verdict";
 import { isEarlier, withoutEarlier } from "../../lib/versions";
@@ -110,7 +111,7 @@ export const TestSetView: React.FC = () => {
   const place = (c: TestCase) => (toJudge.current.has(c.id) ? first.indexOf(c.id) : first.length);
   const ordered = [...tests.cases].sort((a, b) => place(a) - place(b));
   const nameOf = (id: string | null) =>
-    models.find((m) => m.id === id)?.display_name ?? id ?? "Unknown model";
+    id ? modelName(models, id, id) : "Unknown model";
 
   const cantSet = (id: string) => {
     const m = models.find((m) => m.id === id);
@@ -338,7 +339,11 @@ const RightAnswer: React.FC<{ test: TestCase; onSave: (text: string) => void }> 
         className="setting-input"
         rows={3}
         value={text}
-        placeholder="What a good answer says"
+        placeholder={
+          test.for_training
+            ? "The whole answer, word for word as a model should give it"
+            : "What a good answer says"
+        }
         onChange={(e) => setText(e.target.value)}
         onBlur={() => {
           unsaved.current?.();

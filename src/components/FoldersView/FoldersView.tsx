@@ -8,7 +8,7 @@ import {
   statusLabel,
   useCockpitStore,
 } from "../../store/useCockpitStore";
-import { shortModelName } from "../../lib/names";
+import { modelName } from "../../lib/names";
 import { IconFolders, IconPlus, IconRefresh, IconSplit } from "../Icons";
 import { BlockedSettings } from "../DiffViewer/BlockedSettings";
 import { formatSenderBadge } from "../Sidebar/Sidebar";
@@ -350,8 +350,7 @@ export const FoldersView: React.FC = () => {
                           <span className={`caller-tag ${sender.cls}`}>{sender.label}</span>
                           <span>·</span>
                           <span>
-                            {models.find((m) => m.id === c.model_id)?.display_name ??
-                              shortModelName(c.model_id)}
+                            {modelName(models, c.model_id)}
                           </span>
                           {telling && (
                             <span

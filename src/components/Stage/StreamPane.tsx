@@ -24,6 +24,7 @@ import {
 } from "../Icons";
 import { api } from "../../api";
 import { explainFailure } from "../../lib/failure";
+import { modelName as nameOfModel } from "../../lib/names";
 import { readingPlace, readingPlaces, scrollToPlace } from "../../lib/readingPlace";
 import { Clock } from "../Clock";
 import { CopyButton } from "../CopyButton";
@@ -421,8 +422,8 @@ const AssistantMessageView: React.FC<{
               <span className="mock-chip">Cut off</span>
               {/* "Go on" doesn't work: the question would no longer fit beside the answer */}
               <span className="cut-off-hint">
-                The model ran out of room. Send less in a new chat, or raise “How much a chat can
-                hold” in Settings.
+                The model ran out of room. Send less in a new chat, or load the model with a longer
+                context: under Models, click it and move the slider.
               </span>
             </>
           )}
@@ -468,7 +469,7 @@ const RetryButton: React.FC<{
     const own = s.chats.find((c) => c.id === chatId)?.model_id ?? "";
     const next = nextModel(s, chatId, own);
     if (!next || next === answeredBy) return null;
-    return s.models.find((m) => m.id === next)?.display_name ?? next;
+    return nameOfModel(s.models, next);
   });
   return (
     <button
@@ -520,9 +521,7 @@ const AnsweredBy: React.FC<{ modelId: string | null; stopped: boolean; speed?: s
   stopped,
   speed,
 }) => {
-  const name = useCockpitStore(
-    (s) => s.models.find((m) => m.id === modelId)?.display_name ?? modelId
-  );
+  const name = useCockpitStore((s) => modelId && nameOfModel(s.models, modelId));
   return (
     <span className="answered-by" title={speed}>
       {[name, stopped && "Stopped"].filter(Boolean).join(" · ")}
@@ -536,6 +535,7 @@ export const StreamPane: React.FC<StreamPaneProps> = React.memo(({ chatId, isSpl
   const modelId = chatSummary?.model_id ?? detail?.chat.model_id;
   // Narrow selector: never re-render active StreamPanes on unrelated background model_load_progress ticks
   const model = useCockpitStore((s) => (modelId ? s.models.find((m) => m.id === modelId) : undefined));
+  const modelName = useCockpitStore((s) => (modelId ? nameOfModel(s.models, modelId) : ""));
   const telemetry = useCockpitStore((s) => s.liveTelemetry[chatId]);
   const ensureChatLoaded = useCockpitStore((s) => s.ensureChatLoaded);
   const pinToSplit = useCockpitStore((s) => s.pinToSplit);
@@ -552,6 +552,7 @@ export const StreamPane: React.FC<StreamPaneProps> = React.memo(({ chatId, isSpl
   const takeBack = useCockpitStore((s) => s.takeBack);
   const writingHere = useCockpitStore((s) => boxChat(s) === chatId);
   const [renaming, setRenaming] = useState(false);
+  const renamedByKey = useRef(false);
   const editedId = useCockpitStore((s) => s.composerEdit?.messageId);
 
   const feedRef = useRef<HTMLDivElement | null>(null);
@@ -668,7 +669,6 @@ export const StreamPane: React.FC<StreamPaneProps> = React.memo(({ chatId, isSpl
     .slice()
     .reverse()
     .find((m) => m.role === "assistant");
-  const modelName = model?.display_name ?? chat.model_id;
   // The status stays "loading" until the first token; the run's own phase says more
   const reading = telemetry?.phase === "prefill";
   const waitingLabel = reading
@@ -699,10 +699,22 @@ export const StreamPane: React.FC<StreamPaneProps> = React.memo(({ chatId, isSpl
           </span>
           <span className="pane-header-sep">/</span>
           {renaming ? (
-            <RenameField chatId={chatId} title={chat.title} onDone={() => setRenaming(false)} />
+            <RenameField
+              chatId={chatId}
+              title={chat.title}
+              onDone={(byKey) => {
+                renamedByKey.current = byKey;
+                setRenaming(false);
+              }}
+            />
           ) : (
             <h2 className="pane-title">
-              <button type="button" title={`${chat.title}\nClick to rename`} onClick={() => setRenaming(true)}>
+              <button
+                type="button"
+                autoFocus={renamedByKey.current}
+                title={`${chat.title}\nClick to rename`}
+                onClick={() => setRenaming(true)}
+              >
                 <span>{chat.title}</span>
                 <IconPencil size={11} />
               </button>
@@ -816,7 +828,7 @@ export const StreamPane: React.FC<StreamPaneProps> = React.memo(({ chatId, isSpl
                     {msg.role === "orchestrator" && (
                       <>
                         <span className="prompt-origin-sep">→</span>
-                        <span>{model?.display_name ?? chat.model_id}</span>
+                        <span>{modelName}</span>
                       </>
                     )}
                     <span className="prompt-actions">

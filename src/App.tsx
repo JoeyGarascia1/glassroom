@@ -162,6 +162,10 @@ export const App: React.FC = () => {
       if (e.ctrlKey && !e.metaKey && !e.altKey && e.key === "Tab") {
         e.preventDefault();
         store.stepChat(e.shiftKey ? -1 : 1);
+        // Only here: after a click the list would jump under the mouse pointer
+        requestAnimationFrame(() =>
+          document.querySelector(".chat-row.active")?.scrollIntoView({ block: "nearest" })
+        );
       }
       // Escape also ends a character in Japanese or Chinese input
       if (e.key === "Escape" && !e.isComposing && !e.defaultPrevented) {

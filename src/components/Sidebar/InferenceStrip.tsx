@@ -1,6 +1,6 @@
 import React from "react";
 import { useShallow } from "zustand/react/shallow";
-import { shortModelName } from "../../lib/names";
+import { modelName } from "../../lib/names";
 import {
   isLiveStatus,
   statusLabel,
@@ -72,7 +72,7 @@ export const InferenceStrip: React.FC = React.memo(() => {
       <div className="inference-strip-top">
         <span className="inference-dot live" />
         <span className="inference-model-name">
-          {model?.display_name ?? shortModelName(chat.model_id)}
+          {modelName(models, chat.model_id)}
           {running.length > 1 && ` and ${running.length - 1} more`}
         </span>
         <button

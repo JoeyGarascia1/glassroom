@@ -14,6 +14,8 @@ function formatDownloads(n: number): string {
 }
 
 export const ModelsView: React.FC = () => {
+  const wakeEngine = useCockpitStore((s) => s.wakeEngine);
+  const [waking, setWaking] = useState(false);
   const {
     config,
     models,
@@ -147,7 +149,22 @@ export const ModelsView: React.FC = () => {
                   No model is installed yet. Get one in the <strong>Model Shop</strong> above.
                 </>
               ) : (
-                "LM Studio isn't running, so GLASSROOM can't see its models."
+                <>
+                  LM Studio isn't running, so GLASSROOM can't see its models.
+                  <div className="setting-actions">
+                    <button
+                      type="button"
+                      className="pane-action-btn"
+                      disabled={waking || engineHealth === "waking_engine"}
+                      onClick={() => {
+                        setWaking(true);
+                        void wakeEngine().finally(() => setWaking(false));
+                      }}
+                    >
+                      {waking || engineHealth === "waking_engine" ? "Starting..." : "Start LM Studio"}
+                    </button>
+                  </div>
+                </>
               )}
             </div>
           ) : (

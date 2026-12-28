@@ -1,12 +1,14 @@
 import React, { useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { useGlassGlare } from "../../hooks/useGlassGlare";
+import { modelName } from "../../lib/names";
 import { useCockpitStore } from "../../store/useCockpitStore";
 import { IconArrowUp, IconClose, IconMic } from "../Icons";
 
 export const VoicePopover: React.FC = () => {
   const {
     voice,
+    models,
     voicePopoverOpen,
     setVoicePopoverOpen,
     voiceTogglePushToTalk,
@@ -17,6 +19,7 @@ export const VoicePopover: React.FC = () => {
   } = useCockpitStore(
     useShallow((s) => ({
       voice: s.voice,
+      models: s.models,
       voicePopoverOpen: s.voicePopoverOpen,
       setVoicePopoverOpen: s.setVoicePopoverOpen,
       voiceTogglePushToTalk: s.voiceTogglePushToTalk,
@@ -173,7 +176,7 @@ export const VoicePopover: React.FC = () => {
                 </span>
                 {item.model_id && (
                   <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>
-                    {item.model_id}
+                    {modelName(models, item.model_id)}
                   </span>
                 )}
               </div>

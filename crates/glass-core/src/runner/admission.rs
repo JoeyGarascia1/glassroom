@@ -260,10 +260,11 @@ impl Admission {
         self.lock().one_job = models;
     }
 
-    /// Whether a chat of the user's own could start now.
-    pub fn has_room(&self, model_id: &str) -> bool {
+    /// Whether a chat of the user's own would be taken now. On a model that takes one job at a time
+    /// it may have to wait, but in front of all agents.
+    pub fn has_room(&self) -> bool {
         let s = self.lock();
-        s.running < s.max && !s.taken.contains(model_id)
+        s.running < s.max
     }
 
     /// Reserves a slot and the chat before any model is loaded or unloaded. An agent's job gets a
@@ -535,7 +536,7 @@ mod tests {
         assert!(other.ticket().is_none());
 
         // The person waits as well, but ahead of the agents
-        assert!(a.has_room("m") && !a.has_room("one"));
+        assert!(a.has_room(), "a slot is free, so the test set may stand in line here");
         let mut mine = a.admit(Some("mine"), false, "one").unwrap();
         assert_eq!(a.position(mine.ticket().unwrap()), Some(1));
         assert_eq!(a.position(second.ticket().unwrap()), Some(2));

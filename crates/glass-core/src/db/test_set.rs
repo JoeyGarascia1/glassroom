@@ -64,6 +64,9 @@ pub struct TestCase {
     /// without it teaches a model not to think. Like the files only in the export
     #[serde(skip)]
     pub thinking: Option<String>,
+    /// How much it was set to think, in the model's own words
+    #[serde(skip)]
+    pub thinking_level: Option<String>,
     /// The right answer, once the user confirmed or wrote it
     pub expected: Option<String>,
     /// An example for training. A model that has seen the answer can't be compared by it any more,
@@ -83,6 +86,9 @@ pub struct TestRun {
     pub answer: String,
     #[serde(skip)]
     pub thinking: Option<String>,
+    /// Also there if nobody asked for one, unlike `reasoning`
+    #[serde(skip)]
+    pub thinking_level: Option<String>,
     pub error: Option<String>,
     pub total_ms: i64,
     pub mark: Option<Mark>,
@@ -127,8 +133,8 @@ impl Database {
     pub async fn add_test(&self, case: &TestCase) -> Result<bool> {
         let done = sqlx::query(
             r#"
-            INSERT INTO test_cases (id, created_at, origin, task, files_json, model_id, reasoning, answer, expected, context, use_for, thinking)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING
+            INSERT INTO test_cases (id, created_at, origin, task, files_json, model_id, reasoning, answer, expected, context, use_for, thinking, thinking_level)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING
             "#,
         )
         .bind(&case.id)
@@ -143,6 +149,7 @@ impl Database {
         .bind(&case.context)
         .bind(case.for_training.then_some(TRAINING))
         .bind(&case.thinking)
+        .bind(&case.thinking_level)
         .execute(&self.pool)
         .await?;
         Ok(done.rows_affected() > 0)
@@ -162,6 +169,7 @@ impl Database {
                 reasoning: r.get("reasoning"),
                 answer: r.get("answer"),
                 thinking: r.get("thinking"),
+                thinking_level: r.get("thinking_level"),
                 error: r.get("error"),
                 total_ms: r.get("total_ms"),
                 mark: Mark::read(r.get("mark")),
@@ -189,6 +197,7 @@ impl Database {
                     reasoning: Reasoning::read(r.get("reasoning")),
                     answer: r.get("answer"),
                     thinking: r.get("thinking"),
+                    thinking_level: r.get("thinking_level"),
                     expected: r.get("expected"),
                     context: r.get("context"),
                     for_training: r.get::<Option<&str>, _>("use_for") == Some(TRAINING),
@@ -278,8 +287,8 @@ impl Database {
             .await?;
         sqlx::query(
             r#"
-            INSERT INTO test_runs (id, case_id, created_at, model_id, reasoning, answer, error, total_ms, mark, weights, thinking)
-            SELECT ?, id, ?, ?, ?, ?, ?, ?, ?, ?, ? FROM test_cases WHERE id = ?
+            INSERT INTO test_runs (id, case_id, created_at, model_id, reasoning, answer, error, total_ms, mark, weights, thinking, thinking_level)
+            SELECT ?, id, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? FROM test_cases WHERE id = ?
             "#,
         )
         .bind(&run.id)
@@ -292,6 +301,7 @@ impl Database {
         .bind(mark.map(Mark::as_str))
         .bind(&run.weights)
         .bind(&run.thinking)
+        .bind(&run.thinking_level)
         .bind(&run.case_id)
         .execute(&mut *tx)
         .await?;
@@ -329,6 +339,7 @@ mod tests {
             reasoning: None,
             answer: "Paris".into(),
             thinking: None,
+            thinking_level: None,
             expected: None,
             for_training: false,
             runs: Vec::new(),
@@ -343,6 +354,7 @@ mod tests {
             reasoning: None,
             answer: if error.is_some() { "" } else { "It is Paris" }.into(),
             thinking: None,
+            thinking_level: None,
             error: error.map(Into::into),
             total_ms: 1,
             mark: None,
