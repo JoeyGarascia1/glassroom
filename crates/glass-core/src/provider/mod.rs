@@ -60,6 +60,9 @@ pub struct ModelInfo {
     /// The reasoning settings LM Studio offers for this model, such as "off" and "on", or levels.
     #[serde(default)]
     pub reasoning_options: Vec<String>,
+    /// The one it uses when nobody chooses, in LM Studio's words
+    #[serde(default)]
+    pub reasoning_default: Option<String>,
     /// The model has such a setting, but LM Studio doesn't offer it. Its API then refuses any level,
     /// and its older address ignores it (tried with 0.4.32), so the model thinks as it likes
     #[serde(default)]
@@ -118,9 +121,25 @@ impl ModelInfo {
         let names: &[&str] = match level {
             Reasoning::Off => &["off", "none"],
             Reasoning::Low => &["low"],
+            Reasoning::Medium => &["medium"],
             Reasoning::High => &["high", "on"],
         };
         self.reasoning_options.iter().any(|o| names.contains(&o.as_str()))
+    }
+
+    /// What becomes of a wish for this level, as in `ReasoningSupport::setting`: the closest one the
+    /// model has, or none if it then works as it always does.
+    pub fn closest(&self, wanted: Reasoning) -> Option<Reasoning> {
+        let has_low = self.offers(Reasoning::Low);
+        match wanted {
+            level if self.offers(level) => Some(level),
+            Reasoning::Off if has_low => Some(Reasoning::Low),
+            // Only a switch, and it is on
+            Reasoning::Low | Reasoning::Medium if !has_low && self.offers(Reasoning::High) => {
+                Some(Reasoning::High)
+            }
+            _ => None,
+        }
     }
 
     /// Estimates the derived sizing fields from the model's name, size and quantization.
@@ -244,6 +263,7 @@ pub struct LoadProgressUpdate {
 pub enum Reasoning {
     Off,
     Low,
+    Medium,
     High,
 }
 
@@ -252,6 +272,7 @@ impl Reasoning {
         match self {
             Reasoning::Off => "off",
             Reasoning::Low => "low",
+            Reasoning::Medium => "medium",
             Reasoning::High => "high",
         }
     }

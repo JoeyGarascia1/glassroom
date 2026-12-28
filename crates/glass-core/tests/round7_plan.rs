@@ -731,7 +731,7 @@ async fn a_test_set_can_be_imported_and_compared_fairly() {
 
     // Out and in again: the same jobs
     db.use_test_for_training("start-1-02", true).await.unwrap();
-    let part = "{\"id\": \"part\", \"task\": \"Why?\", \"context\": \"Notes\", \"files\": [{\"name\": \"/a (b)/c.log (lines 3-9)\", \"text\": \"x\"}]}";
+    let part = "{\"id\": \"part\", \"task\": \"Why?\", \"thinking_asked_for\": \"low\", \"first_answer\": {\"text\": \"So.\", \"thinking\": \"Hm\"}, \"context\": \"Notes\", \"files\": [{\"name\": \"/a (b)/c.log (lines 3-9)\", \"text\": \"x\"}]}";
     r.core.import_tests(part).await.unwrap();
     let exported = std::fs::read_to_string(r.core.export_tests(&r.dir).await.unwrap()).unwrap();
     for case in db.list_tests().await.unwrap() {
@@ -740,6 +740,7 @@ async fn a_test_set_can_be_imported_and_compared_fairly() {
     r.core.import_tests(&exported).await.unwrap();
     let twice = std::fs::read_to_string(r.core.export_tests(&r.dir).await.unwrap()).unwrap();
     assert_eq!(exported, twice);
+    assert!(exported.contains("\"thinking\":\"Hm\""), "training needs what the model thought");
     let part = db.list_tests().await.unwrap().remove(0);
     assert_eq!((part.files[0].path.as_str(), part.files[0].lines), ("/a (b)/c.log", Some((3, 9))));
 
@@ -765,4 +766,39 @@ async fn a_test_set_can_be_imported_and_compared_fairly() {
     let runs = |id: &str| cases.iter().find(|c| c.id == id).unwrap().runs.clone();
     assert_eq!(runs("part")[0].reasoning.as_deref(), Some("high"));
     assert!(runs("start-1-02").is_empty());
+
+    // What the model thought before its answer is kept with the job, for training
+    db.create_chat("c", "c", "me", None, None, "echo", "completed").await.unwrap();
+    for (id, role) in [("q", "user"), ("a", "assistant")] {
+        db.insert_message(id, "c", role).await.unwrap();
+    }
+    for (n, message, kind, text) in [(0, "q", "text", "Two and two?"), (0, "a", "thought", "Add them."), (1, "a", "text", "Four")] {
+        db.upsert_block(&glass_core::db::MessageBlockRecord {
+            id: format!("{message}{n}"),
+            message_id: message.into(),
+            seq_index: n,
+            block_type: kind.into(),
+            content: text.into(),
+            metadata_json: "{}".into(),
+        })
+        .await
+        .unwrap();
+    }
+    db.set_outcome("a", "completed").await.unwrap();
+    r.core.save_test("a").await.unwrap();
+    let kept = db.list_tests().await.unwrap().into_iter().find(|c| c.id == "a").unwrap();
+    assert_eq!((kept.answer.as_str(), kept.thinking.as_deref()), ("Four", Some("Add them.")));
+
+    // Each run says what the model was given, not what the job asked for
+    for (model, given) in [("echo", None), ("switch", Some("high")), ("levels", Some("low"))] {
+        r.core.run_tests(model, Some("part".into()), None).await.unwrap();
+        let begun = Instant::now();
+        while r.core.tests_running().await.is_some() {
+            assert!(begun.elapsed() < Duration::from_secs(10));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let case = db.list_tests().await.unwrap().into_iter().find(|c| c.id == "part").unwrap();
+        let run = case.runs.iter().find(|r| r.model_id == model).unwrap();
+        assert_eq!(run.reasoning.as_deref(), given, "{model}");
+    }
 }

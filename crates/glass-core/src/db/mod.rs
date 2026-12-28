@@ -19,10 +19,12 @@ use tokio::task::AbortHandle;
 const SCHEMA_SQL: &str = include_str!("schema.sql");
 
 /// Raise this with every migration, so a backup is made first.
-const SCHEMA_VERSION: i64 = 10;
+const SCHEMA_VERSION: i64 = 11;
 
 /// What an answer says that was cut off because the app stopped.
 pub const INTERRUPTED: &str = "GLASSROOM closed before this answer was finished.";
+/// The same for a job that was still waiting in line.
+pub const NEVER_BEGAN: &str = "GLASSROOM closed before this job began. Send it again if you still need it.";
 
 /// Shorter texts are read in no time, and starting up takes most of it.
 const READING_MIN_TOKENS: u32 = 2000;
@@ -246,6 +248,8 @@ impl Database {
             .foreign_keys(true)
             .busy_timeout(std::time::Duration::from_secs(5))
             .pragma("cache_size", "-32000")
+            // macOS only promises the order of writes this way, should the whole Mac crash
+            .pragma("checkpoint_fullfsync", "1")
             .pragma("temp_store", "MEMORY");
 
         let pool = SqlitePoolOptions::new()
@@ -372,6 +376,14 @@ impl Database {
             sqlx::query("PRAGMA user_version = 10").execute(&pool).await?;
         }
 
+        if user_version < 11 {
+            // What a model thought before its answer
+            for table in ["test_cases", "test_runs"] {
+                add_column(&pool, table, "thinking").await?;
+            }
+            sqlx::query("PRAGMA user_version = 11").execute(&pool).await?;
+        }
+
         // Clean up any legacy FTS5 triggers/tables left by an earlier v9 dev build so they never
         // slow down streaming writes or risk locking out chats on shadow-table corruption.
         for stmt in [
@@ -438,7 +450,7 @@ impl Database {
             INSERT INTO message_blocks (id, message_id, seq_index, block_type, content, metadata_json)
             SELECT lower(hex(randomblob(16))), m.id,
                    (SELECT COALESCE(MAX(seq_index) + 1, 0) FROM message_blocks WHERE message_id = m.id),
-                   'text', ?, '{"error":true}'
+                   'text', CASE c.status WHEN 'queued' THEN ? ELSE ? END, '{"error":true}'
             FROM chats c
             JOIN messages m ON m.id = (
                 SELECT id FROM messages WHERE chat_id = c.id ORDER BY created_at DESC, rowid DESC LIMIT 1
@@ -447,6 +459,7 @@ impl Database {
               AND c.status IN ('queued', 'loading', 'thinking', 'tool_running', 'streaming')
             "#,
         )
+        .bind(format!("**Error:** {NEVER_BEGAN}"))
         .bind(format!("**Error:** {INTERRUPTED}"))
         .execute(&mut *tx)
         .await?;
@@ -725,13 +738,18 @@ impl Database {
         role: &str,
         model_id: Option<&str>,
     ) -> Result<()> {
+        // Never before the last one, or the chat gets mixed up when the Mac's clock is set back
         sqlx::query(
-            "INSERT INTO messages (id, chat_id, role, created_at, model_id) VALUES (?, ?, ?, ?, ?)",
+            r#"
+            INSERT INTO messages (id, chat_id, role, created_at, model_id)
+            SELECT ?, ?, ?, MAX(?, COALESCE((SELECT MAX(created_at) FROM messages WHERE chat_id = ?), '')), ?
+            "#,
         )
         .bind(id)
         .bind(chat_id)
         .bind(role)
         .bind(Utc::now().to_rfc3339())
+        .bind(chat_id)
         .bind(model_id)
         .execute(&self.pool)
         .await?;
@@ -912,7 +930,7 @@ impl Database {
         };
 
         let msg_rows = sqlx::query(
-            "SELECT id, chat_id, role, created_at, tok_per_sec, ttft_ms, prompt_tokens, output_tokens, model_id, outcome, mark FROM messages WHERE chat_id = ? ORDER BY created_at ASC",
+            "SELECT id, chat_id, role, created_at, tok_per_sec, ttft_ms, prompt_tokens, output_tokens, model_id, outcome, mark FROM messages WHERE chat_id = ? ORDER BY created_at ASC, rowid ASC",
         )
         .bind(chat_id)
         .fetch_all(&self.pool)

@@ -25,9 +25,9 @@ use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
 const CONTEXT: u32 = 4096;
-const MODELS: [&str; 10] = [
+const MODELS: [&str; 11] = [
     "echo", "picky", "strict", "cut", "breaks", "crashes", "silent", "slow", "too-big",
-    "old-fields",
+    "old-fields", "stays-down",
 ];
 /// Everything the documentation lists for a request
 const FIELDS: [&str; 15] = [
@@ -69,9 +69,10 @@ impl Fake {
         self.native.lock().unwrap().len() + self.compat.lock().unwrap().len()
     }
 
-    /// "crashes" takes its engine down on the first request only
+    /// "crashes" takes its engine down on the first request only, and so does "stays-down", which
+    /// can't be loaded again
     fn crash(&self, model: &str) -> bool {
-        let first = model == "crashes" && self.read.lock().unwrap().len() == 1;
+        let first = matches!(model, "crashes" | "stays-down") && self.read.lock().unwrap().len() == 1;
         if first {
             self.loaded.lock().unwrap().retain(|l| l != model);
         }
@@ -123,7 +124,8 @@ async fn load(State(f): State<Arc<Fake>>, Json(b): Json<Value>) -> Response {
     let id = b["model"].as_str().unwrap().to_string();
     let context = b["context_length"].clone();
     f.loads.lock().unwrap().push(b);
-    if id == "too-big" {
+    let again = f.loads.lock().unwrap().iter().filter(|l| l["model"] == id.as_str()).count() > 1;
+    if id == "too-big" || (id == "stays-down" && again) {
         return refusal(StatusCode::BAD_REQUEST, "insufficient system resources");
     }
     if id == "old-fields" && f.loads.lock().unwrap().last().unwrap()["flash_attention"] == true {
@@ -377,6 +379,19 @@ async fn an_agents_job_starts_over_after_a_crash() {
     let (job, out) = r.turn(ask("crashes", "claude", "Tell me all.")).await;
     assert_eq!((out.status.as_str(), out.output_text.as_str()), ("completed", "answer 2"));
     assert!(r.core.get_job_status(&job.job_id).await.unwrap().started_over);
+}
+
+/// Then the first try is all there is, for the agent and in the chat.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_an_agents_job_wrote_stays_if_the_model_does_not_come_back() {
+    let r = Rig::new().await;
+    let (job, out) = r.turn(ask("stays-down", "claude", "Tell me all.")).await;
+    let (_, before) = r.turn(ask("breaks", "me", "Tell me all.")).await;
+    assert_eq!((out.status.as_str(), out.output_text.as_str()), ("failed", before.output_text.as_str()));
+    assert!(!out.output_text.is_empty() && out.error.is_some_and(|e| e.contains("could not be started again")));
+    let chat = r.core.get_chat_detail(&job.chat.id).await.unwrap().unwrap();
+    let blocks: Vec<&str> = chat.messages[1].blocks.iter().map(|b| b.content.as_str()).collect();
+    assert_eq!((blocks.len(), blocks[0]), (2, out.output_text.as_str()), "the text, then what went wrong");
 }
 
 #[tokio::test(flavor = "multi_thread")]

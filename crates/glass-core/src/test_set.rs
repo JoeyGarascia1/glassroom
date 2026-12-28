@@ -84,6 +84,8 @@ fn case_from(chat: &ChatDetail, answer_id: &str) -> Result<TestCase> {
     if said.is_empty() {
         bail!("There is no answer to compare with.");
     }
+    let thoughts = answer.blocks.iter().filter(|b| b.block_type == "thought").map(|b| b.content.trim());
+    let thinking = thoughts.collect::<Vec<_>>().join("\n");
     let notes = question.blocks.iter().find_map(split_notes);
     Ok(TestCase {
         id: answer.id.clone(),
@@ -100,6 +102,7 @@ fn case_from(chat: &ChatDetail, answer_id: &str) -> Result<TestCase> {
             .find_map(|b| Reasoning::read(meta(b)["reasoning"].as_str().map(ToString::to_string))),
         expected: (answer.mark.as_deref() == Some("right")).then(|| said.clone()),
         answer: said,
+        thinking: Some(thinking).filter(|t| !t.is_empty()),
         for_training: false,
         runs: Vec::new(),
     })
@@ -132,6 +135,7 @@ struct RowFile {
 struct RowAnswer {
     model: Option<String>,
     text: String,
+    thinking: Option<String>,
 }
 
 /// `at` keeps the rows of a file without dates in their order.
@@ -148,7 +152,8 @@ fn case_from_row(row: Row, at: chrono::DateTime<Utc>) -> Result<TestCase> {
             AttachedFile { path, lines, tokens: estimate_tokens(&file.text), text: file.text }
         })
         .collect();
-    let (model_id, answer) = row.first_answer.map_or((None, String::new()), |a| (a.model, a.text));
+    let (model_id, answer, thinking) =
+        row.first_answer.map_or((None, String::new(), None), |a| (a.model, a.text, a.thinking));
     Ok(TestCase {
         id: filled(row.id).unwrap_or_else(|| Uuid::new_v4().to_string()),
         created_at: filled(row.saved_at).unwrap_or_else(|| at.to_rfc3339()),
@@ -160,6 +165,7 @@ fn case_from_row(row: Row, at: chrono::DateTime<Utc>) -> Result<TestCase> {
         model_id,
         reasoning: Reasoning::read(row.thinking_asked_for),
         answer,
+        thinking: filled(thinking),
         expected: filled(row.right_answer),
         for_training: row.use_for.as_deref() == Some("training"),
         runs: Vec::new(),
@@ -366,8 +372,10 @@ impl GlassCore {
                 case_id: case.id.clone(),
                 created_at: String::new(),
                 model_id: picked.model.id.clone(),
-                reasoning: reasoning.map(|r| r.as_str().to_string()),
+                // What it was given, which can be less than what was asked for
+                reasoning: reasoning.and_then(|r| picked.model.closest(r)).map(|r| r.as_str().to_string()),
                 answer: out.output_text.trim().to_string(),
+                thinking: Some(out.thought_text.trim().to_string()).filter(|t| !t.is_empty()),
                 error: out.error,
                 total_ms: took,
                 mark: right.then_some(Mark::Right),
@@ -402,6 +410,15 @@ impl GlassCore {
                 .iter()
                 .map(|f| json!({ "name": f.label(), "text": f.text }))
                 .collect();
+            let runs: Vec<Value> = case
+                .runs
+                .iter()
+                .map(|run| {
+                    let mut row = json!(run);
+                    row["thinking"] = json!(run.thinking);
+                    row
+                })
+                .collect();
             let row = json!({
                 "id": case.id,
                 "saved_at": case.created_at,
@@ -410,10 +427,10 @@ impl GlassCore {
                 "context": case.context,
                 "files": files,
                 "thinking_asked_for": case.reasoning,
-                "first_answer": { "model": case.model_id, "text": case.answer },
+                "first_answer": { "model": case.model_id, "text": case.answer, "thinking": case.thinking },
                 "right_answer": case.expected,
                 "use_for": if case.for_training { "training" } else { "comparing" },
-                "runs": case.runs,
+                "runs": runs,
             });
             lines.push_str(&row.to_string());
             lines.push('\n');

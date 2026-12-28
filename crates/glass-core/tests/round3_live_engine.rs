@@ -445,3 +445,31 @@ async fn losing_the_engine_is_noticed_while_running() {
     );
     let _ = std::fs::remove_dir_all(&r.dir);
 }
+
+/// Something else than LM Studio answers on its port, with a page and status 200.
+#[tokio::test]
+async fn a_page_instead_of_a_download_state_is_not_asked_without_a_pause() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let r = rig(1, true).await;
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&asked);
+    let app = Router::new().fallback(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+        async { "<html>not LM Studio</html>" }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let other = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut cfg = r.core.config.read().await.clone();
+    cfg.lm_studio_base_url = format!("http://{addr}");
+    *r.core.config.write().await = cfg;
+    let kept = json!({ "item": new_model(), "job": "job_1" });
+    r.core.db.set_ui_state("download:lmstudio-community/New-Model", &kept).await.unwrap();
+    r.core.resume_downloads().await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let n = asked.load(Ordering::SeqCst);
+    assert!(n < 10, "asked {n} times in 3 seconds");
+    other.abort();
+    r.server.abort();
+    let _ = std::fs::remove_dir_all(&r.dir);
+}

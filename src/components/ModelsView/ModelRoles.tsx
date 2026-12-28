@@ -28,6 +28,7 @@ const ROLES = [
 const LEVELS: Record<Reasoning, string> = {
   off: "Doesn't think first",
   low: "Thinks a little",
+  medium: "Thinks a fair amount",
   high: "Thinks hard",
 };
 
@@ -37,9 +38,10 @@ function automaticHint(role: (typeof ROLES)[number]["key"], model: ModelInfo | u
   if (role === "bulk_model") {
     return has("low") ? "Agents' jobs then think a little." : "Agents' jobs then don't think first.";
   }
-  return has("low") && !has("off")
-    ? "This model always thinks, so agents' jobs get the least it can do."
-    : "The model then decides for itself.";
+  if (!has("low") || has("off") || has("none")) return "The model then decides for itself.";
+  return has("medium")
+    ? "This model always thinks, very long if nobody says so. Agents' jobs get its middle level."
+    : "This model always thinks, so agents' jobs get the least it can do.";
 }
 
 /** Which model does what, so a newer one can take over in one place. */

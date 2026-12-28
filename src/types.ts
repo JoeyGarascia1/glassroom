@@ -90,6 +90,8 @@ export interface ModelInfo {
   supports_reasoning: boolean;
   /** What LM Studio lets you choose for this model, such as "off" and "on", or levels */
   reasoning_options: string[];
+  /** The one it uses when nobody chooses */
+  reasoning_default?: string | null;
   /** The model has such a setting, but LM Studio doesn't offer it */
   thinking_hidden?: boolean;
   /** Tells versions under the same name apart, if known */
@@ -371,7 +373,7 @@ export type StreamBlock =
   | { kind: "error"; data: string };
 
 /** How much a model should think first. For a model with a plain switch, "high" means on. */
-export type Reasoning = "off" | "low" | "high";
+export type Reasoning = "off" | "low" | "medium" | "high";
 
 export interface StartTurnRequest {
   chat_id: string | null;

@@ -10,7 +10,7 @@ use axum::{Json, Router};
 use glass_core::GlassCore;
 use glass_core::config::{AppConfig, ProviderMode};
 use glass_core::db::test_set::Mark;
-use glass_core::db::{Database, INTERRUPTED, MessageBlockRecord};
+use glass_core::db::{Database, INTERRUPTED, MessageBlockRecord, NEVER_BEGAN};
 use glass_core::events::{AppEvent, EngineHealth, EventBus};
 use glass_core::provider::{
     ChatMessageInput, ChatStreamRequest, InferenceProvider, ModelInfo, ModelState, ProgressStream,
@@ -400,6 +400,24 @@ async fn an_answer_that_just_stops_is_a_failure_and_never_blocks_the_chat() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The Mac's clock was ahead when a chat began, and is put right before the next question.
+#[tokio::test]
+async fn a_chat_keeps_its_order_when_the_clock_is_set_back() {
+    let dir = tmp();
+    let path = dir.join("g.db");
+    let db = Database::connect(&path).await.unwrap();
+    db.create_chat("c", "c", "me", None, None, "m", "completed").await.unwrap();
+    db.insert_message("q1", "c", "user").await.unwrap();
+    sql(&path, "UPDATE messages SET created_at = '2099-01-01T00:00:00.000000+00:00'").await;
+    for (id, role) in [("a1", "assistant"), ("q2", "user"), ("a2", "assistant")] {
+        db.insert_message(id, "c", role).await.unwrap();
+    }
+    let detail = db.get_chat_detail("c").await.unwrap().unwrap();
+    assert_eq!(detail.messages.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["q1", "a1", "q2", "a2"]);
+    db.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[tokio::test]
 async fn an_interrupted_chat_says_why() {
     let dir = tmp();
@@ -428,15 +446,15 @@ async fn an_interrupted_chat_says_why() {
 
     let cfg = AppConfig { provider_mode: ProviderMode::Mock, ..Default::default() };
     let core = GlassCore::with_paths(cfg.clone(), &path).await.unwrap();
-    for (id, blocks) in [("cut", 2), ("waiting", 1)] {
+    for (id, blocks, why) in [("cut", 2, INTERRUPTED), ("waiting", 1, NEVER_BEGAN)] {
         let detail = core.get_chat_detail(id).await.unwrap().unwrap();
         assert_eq!(detail.chat.status, "failed");
         let answer = &detail.messages[1].blocks;
         assert_eq!(answer.len(), blocks);
-        assert_eq!(answer[blocks - 1].content, format!("**Error:** {INTERRUPTED}"));
+        assert_eq!(answer[blocks - 1].content, format!("**Error:** {why}"));
         // What an agent reads about its lost job
         let job = core.runner.find_delegated_job(Some(id), None).await.unwrap().unwrap();
-        assert_eq!((job.phase.as_str(), job.error.as_deref()), ("failed", Some(INTERRUPTED)));
+        assert_eq!((job.phase.as_str(), job.error.as_deref()), ("failed", Some(why)));
     }
     assert_eq!(core.get_chat_detail("fine").await.unwrap().unwrap().messages[1].blocks.len(), 1);
     drop(core);
@@ -487,7 +505,7 @@ async fn the_chats_are_backed_up_daily_and_before_an_upgrade() {
     let kept: Vec<PathBuf> = std::fs::read_dir(dir.join("backups"))
         .unwrap()
         .map(|e| e.unwrap().path())
-        .filter(|p| p.to_string_lossy().ends_with("-before-v10.db"))
+        .filter(|p| p.to_string_lossy().ends_with("-before-v11.db"))
         .collect();
     assert_eq!(kept.len(), 1);
     let mut conn = sqlx::SqliteConnection::connect(&format!("sqlite://{}", kept[0].display()))
@@ -504,7 +522,7 @@ async fn the_chats_are_backed_up_daily_and_before_an_upgrade() {
     let shown = err.downcast_ref::<glass_core::db::backup::ChatsUnreadable>().unwrap();
     assert_eq!(shown.newest_backup.as_ref(), Some(&kept[0]));
     let err = err.to_string();
-    assert!(err.contains("can't be opened") && err.contains("-before-v10.db"), "{err}");
+    assert!(err.contains("can't be opened") && err.contains("-before-v11.db"), "{err}");
     assert!(err.contains("the file is damaged") && err.contains("came after it"), "{err}");
     assert!(err.contains("glassroom.db-wal"), "{err}");
     assert_eq!(std::fs::read(&path).unwrap(), vec![7u8; 9000]);
@@ -516,7 +534,7 @@ async fn the_chats_are_backed_up_daily_and_before_an_upgrade() {
             std::fs::write(&path, "").unwrap();
         }
         let err = GlassCore::with_paths(cfg.clone(), &path).await.err().unwrap().to_string();
-        assert!(err.contains("missing or empty") && err.contains("-before-v10.db"), "{err}");
+        assert!(err.contains("missing or empty") && err.contains("-before-v11.db"), "{err}");
         assert!(!err.contains("glassroom.db-wal"), "nothing to move away: {err}");
         assert_eq!(std::fs::metadata(&path).map_or(0, |m| m.len()), 0);
     }

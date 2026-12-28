@@ -50,7 +50,7 @@ http://127.0.0.1:8420/mcp
 ### Models and thinking
 
 - **`model` is optional.** Without it, GLASSROOM uses the **main model** from Models > Installed, or whatever is loaded. With `bulk` it uses the **fast model** set there, for simple work on a lot of material. When you replace a model there, no agent has to learn a new name. An unknown ID returns an error that lists the real IDs.
-- **`reasoning`** sets how much a thinking model thinks first: `off`, `low` or `high`. A model that can't stop thinking, like Muse Glimmer, gets `low` for `off`, and also when neither the agent nor you chose a level. Jobs for the fast model then think a little too, or not at all if the model only knows on and off. A model that doesn't offer the choice works as usual, and the `note` says so.
+- **`reasoning`** sets how much a thinking model thinks first: `off`, `low`, `medium` or `high`. A model that can't stop thinking, like Muse Glimmer, gets `low` for `off`. When neither the agent nor you chose a level, it gets `medium` as your main model. Jobs for the fast model then think a little too, or not at all if the model only knows on and off. A model that doesn't offer the choice works as usual, and the `note` says so.
 - **A model that is gone is named.** If a role or an old chat points to a model you deleted, the job runs on another one and its `note` says which and why.
 - **Too long for the model's context:** a task may fill three quarters of it, so there is room for the answer. A longer one is refused before anything loads, with the size of each file, and with ready-made line ranges or groups of files that fit. In a long chat the oldest messages are left out: `history_trimmed` says how many, and the `note` names files that went with them.
 

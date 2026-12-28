@@ -83,7 +83,23 @@ fn plain(text: &str) -> String {
             c => c,
         })
         .collect();
-    same.replace("**", "").split_whitespace().collect::<Vec<_>>().join(" ")
+    without_bold(&same).split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Takes `**` away, but not from `2**10` and `f(x)**n`: there it is part of the code.
+fn without_bold(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut parts = text.split("**").peekable();
+    while let Some(part) = parts.next() {
+        out.push_str(part);
+        let Some(next) = parts.peek() else { break };
+        let before = out.chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric() || c == ')');
+        let after = next.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '(');
+        if before && after {
+            out.push_str("**");
+        }
+    }
+    out
 }
 
 /// One file as a single line of text, with the place where each of its lines starts.
@@ -520,6 +536,16 @@ fn add<T>(list: &mut Vec<T>, item: T, limit: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_power_is_not_bold() {
+        let file = |text: &str| Material { path: "/p/limits.py".into(), first_line: 1, text: text.into() };
+        let found = |quote: &str, text: &str| !check(quote, &[file(text)], "").unwrap().in_file.is_empty();
+        assert!(!found("> limit = 210 entries per page", "limit = 2**10 entries per page"));
+        assert!(found("> limit = 2**10 entries per page", "limit = 2**10 entries per page"));
+        assert!(found("> The limit is ten entries", "The **limit is** ten **entries**"));
+        assert!(found("> **The limit** is ten entries", "The limit is ten entries"));
+    }
 
     fn log() -> Vec<Material> {
         let text = "2026-08-01 INFO  main listening on port 22829\n\n\tError: request timed out after 60s\nshared state is `poisoned` — giving up\nwrote 115 ms late\nDone.";

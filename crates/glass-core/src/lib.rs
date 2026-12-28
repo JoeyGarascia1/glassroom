@@ -1264,24 +1264,26 @@ impl GlassCore {
                 .get(format!("{base}/api/v1/models/download/status/{job}"))
                 .send()
                 .await;
-            match polled {
-                Ok(r) if r.status().is_success() => {
-                    misses = 0;
-                    state = r.json().await.unwrap_or_default();
-                }
-                Ok(r) if r.status() == reqwest::StatusCode::NOT_FOUND => {
-                    self.db.forget_ui_state(&key).await?;
-                    return Ok(None);
-                }
-                _ => {
-                    misses += 1;
-                    if misses > 30 {
-                        return Err(anyhow!("Lost contact with LM Studio during the download"));
-                    }
-                    if state.is_null() {
-                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                    }
-                }
+            if polled.as_ref().is_ok_and(|r| r.status() == reqwest::StatusCode::NOT_FOUND) {
+                self.db.forget_ui_state(&key).await?;
+                return Ok(None);
+            }
+            let said = match polled {
+                Ok(r) if r.status().is_success() => r.json::<serde_json::Value>().await.ok(),
+                _ => None,
+            };
+            // Another program may answer on this port, with a page of its own
+            if let Some(said) = said.filter(|said| said["status"].is_string()) {
+                misses = 0;
+                state = said;
+                continue;
+            }
+            misses += 1;
+            if misses > 30 {
+                return Err(anyhow!("Lost contact with LM Studio during the download"));
+            }
+            if state.is_null() {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
             }
         }
     }
@@ -1314,7 +1316,7 @@ impl GlassCore {
                 let bytes = item.size_is_exact.then_some((item.estimated_size_gb * 1024f64.powi(3)) as u64);
                 let ended = match ended {
                     Ok(Some(total)) => Ok(total),
-                    Ok(None) if provider::layout::is_installed(&item.id, bytes) => Ok(0),
+                    Ok(None) if provider::layout::is_installed(&item.id, bytes, item.gguf_file.as_deref()) => Ok(0),
                     Ok(None) => Err(anyhow!(
                         "LM Studio no longer knows this download. Start it again in the Model Shop"
                     )),
@@ -1828,7 +1830,7 @@ fn size_up(item: &mut shop::ShopModelItem, cfg: &AppConfig) {
     // The size is rounded to 0.1 GB, which is a lot for a very small model
     let bytes = ((item.estimated_size_gb - 0.05).max(0.0) * 1024f64.powi(3)) as u64;
     item.installed = cfg.provider_mode == ProviderMode::Live
-        && provider::layout::is_installed(&item.id, item.size_is_exact.then_some(bytes));
+        && provider::layout::is_installed(&item.id, item.size_is_exact.then_some(bytes), item.gguf_file.as_deref());
 }
 
 fn loaded<'a>(models: &'a [ModelInfo], id: &str) -> Option<&'a ModelInfo> {

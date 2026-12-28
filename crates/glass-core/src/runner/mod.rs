@@ -898,6 +898,8 @@ impl StreamRunner {
 
             // A second time at most: once an agent's job has lost its engine
             let mut started_over = false;
+            // What the first try had written, in case the second writes nothing
+            let mut first_try = (None, None, 0);
             loop {
                 let mut sent_at = Instant::now();
                 // Phase A: Run memory guardrail + model pre-load INSIDE the background job (cancellable!)
@@ -1221,9 +1223,34 @@ impl StreamRunner {
                     chat_id: chat_id.clone(),
                     message_ids: vec![assistant_msg_bg.clone()],
                 });
-                (thought_block, thought_started, text_block) = (None, None, None);
+                first_try = (thought_block.take(), text_block.take(), seq_counter);
+                thought_started = None;
                 (final_stats, seq_counter, output_tokens) = (None, 0, 0);
                 update_phase(&db, &events, &active_runs, &jobs, &job_id_bg, &chat_id, "loading", None).await;
+            }
+
+            // The model couldn't be loaded again, or the second try was stopped before its answer
+            if text_block.is_none() && first_try.1.is_some() && (run_error.is_some() || cancelled_by.is_some()) {
+                if thought_block.is_some() {
+                    saver.forget();
+                    if let Err(err) = db.delete_blocks(&assistant_msg_bg).await {
+                        tracing::warn!("The second try's thoughts are still there: {err}");
+                    }
+                    events.publish(AppEvent::MessagesRemoved {
+                        chat_id: chat_id.clone(),
+                        message_ids: vec![assistant_msg_bg.clone()],
+                    });
+                }
+                (thought_block, text_block, seq_counter) = first_try;
+                let thought = thought_block.iter().map(|b| StreamBlock::ThoughtDelta(b.content.clone()));
+                let text = text_block.iter().map(|b| StreamBlock::TextDelta(b.content.clone()));
+                for block in thought.chain(text).collect::<Vec<_>>() {
+                    events.publish(AppEvent::StreamBlockReceived {
+                        chat_id: chat_id.clone(),
+                        message_id: assistant_msg_bg.clone(),
+                        block,
+                    });
+                }
             }
 
             let truncated = final_stats.as_ref().is_some_and(|s| s.truncated);

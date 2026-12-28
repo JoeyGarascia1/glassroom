@@ -9,7 +9,10 @@ import type { Mark, Reasoning, TestCase, TestRun, TestSet } from "../../types";
 
 /** Far more than any set of jobs, and still quick to read */
 const LARGEST_IMPORT = 20_000_000;
-const LEVELS: Reasoning[] = ["off", "low", "high"];
+const LEVELS: Reasoning[] = ["off", "low", "medium", "high"];
+/** With 20 jobs, a model that gets 85% right instead of 70% is recognised in 1 of 10 sets, with 40
+ *  in 1 of 3 (ADR-052) */
+const ENOUGH_JOBS = 40;
 
 /** The user's own jobs, to see what a new model makes of them. */
 export const TestSetView: React.FC = () => {
@@ -61,8 +64,9 @@ export const TestSetView: React.FC = () => {
     return (
       <div className="fe-empty-card">
         Your own jobs are the best test for a new model. Under the first answer in a chat, choose{" "}
-        <strong>Right</strong> or <strong>Wrong</strong>, then <strong>Save as test</strong>. 20
-        are enough to compare two models, if there are hard ones among them. They stay on this Mac.
+        <strong>Right</strong> or <strong>Wrong</strong>, then <strong>Save as test</strong>. Aim
+        for {ENOUGH_JOBS} or more, most of them hard: with fewer, even a clearly better model often
+        gets no verdict. They stay on this Mac.
         <div className="setting-actions">{importButton}</div>
       </div>
     );
@@ -108,9 +112,12 @@ export const TestSetView: React.FC = () => {
   const nameOf = (id: string | null) =>
     models.find((m) => m.id === id)?.display_name ?? id ?? "Unknown model";
 
-  const said =
-    model &&
-    verdict(comparing, model.id, [config?.main_model.now?.model, config?.bulk_model.now?.model], nameOf);
+  const cantSet = (id: string) => {
+    const m = models.find((m) => m.id === id);
+    return !!m?.supports_reasoning && reasoningChoices(m).length === 0;
+  };
+  const roles = [config?.main_model.now?.model, config?.bulk_model.now?.model];
+  const said = model && !running && verdict(comparing, model.id, roles, nameOf, cantSet);
 
   return (
     <div className="test-set">
@@ -177,13 +184,20 @@ export const TestSetView: React.FC = () => {
             </strong>
           )}
           {!running && cantThink
-            ? `${model.display_name} doesn't offer this amount of thinking. Choose one that both models have.`
+            ? cantSet(model.id)
+              ? `How much ${model.display_name} thinks can't be set. Choose "as each job asks".`
+              : `${model.display_name} doesn't offer this amount of thinking. Choose one that both models have.`
             : !running
             ? "One job after the other. An answer with the same words as the right one counts by itself; you judge the rest."
             : running.waits_for
               ? `${running.waits_for === "memory" ? "Waiting until more memory is free" : "Waiting until another chat is done"}. ${running.at - 1} of ${running.total} done on ${nameOf(running.model_id)}.`
               : `Test ${running.at} of ${running.total} on ${nameOf(running.model_id)}`}
         </span>
+        {comparing.length < ENOUGH_JOBS && (
+          <span className="setting-hint">
+            With fewer than {ENOUGH_JOBS} jobs, even a clearly better model often gets no verdict.
+          </span>
+        )}
         {earlier > 0 && (
           <span className="setting-hint">
             {earlier === 1 ? "1 answer is" : `${earlier} answers are`} from an earlier version of a

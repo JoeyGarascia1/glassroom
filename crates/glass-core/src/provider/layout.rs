@@ -56,7 +56,13 @@ pub struct Installed {
 impl Installed {
     /// Finds a model by its LM Studio key and its size on disk.
     pub fn find(key: &str, size_bytes: u64) -> Option<Self> {
-        Some(Self::read(find_folder(&models_dir()?, key, size_bytes)?))
+        let (folder, sure) = find_folder(&models_dir()?, key, size_bytes)?;
+        let mut files = Self::read(folder);
+        if !sure {
+            // Models of the same name and size are built alike, but not trained alike
+            files.weights = None;
+        }
+        Some(files)
     }
 
     fn read(folder: PathBuf) -> Self {
@@ -119,15 +125,15 @@ fn fingerprint(folder: &Path) -> Option<String> {
 /// Where a model's files are, or else the folder with all models.
 pub fn folder_to_show(key: &str, size_gb: f64) -> Option<PathBuf> {
     let models = models_dir()?;
-    let name = simple(key.rsplit('/').next()?.split('@').next()?);
     let size_bytes = (size_gb * 1024f64.powi(3)) as u64;
-    let found = find_folder(&models, key, size_bytes).or_else(|| {
+    let found = match find_folder(&models, key, size_bytes) {
+        Some((folder, sure)) => sure.then_some(folder),
         // GGUF models have no config.json, and their folder can hold several sizes
-        let mut named = model_folders(&models).into_iter().filter(|dir| {
-            simple(&dir.file_name().unwrap_or_default().to_string_lossy()).contains(&name)
-        });
-        named.next().filter(|_| named.next().is_none())
-    });
+        None => match named(&model_folders(&models), key).as_slice() {
+            [only] => Some(only.clone()),
+            _ => None,
+        },
+    };
     Some(found.unwrap_or(models)).filter(|folder| folder.is_dir())
 }
 
@@ -155,8 +161,8 @@ pub fn of_config(config: &Value) -> (Option<ContextLayout>, Option<u32>) {
 /// Whether LM Studio has all files of a repository on Hugging Face. It lists a model under a name
 /// of its own, but keeps the files in `<author>/<repository>`. `size_bytes` is what the weights
 /// should take, if that is known.
-pub fn is_installed(repository: &str, size_bytes: Option<u64>) -> bool {
-    models_dir().is_some_and(|models| has_files(&models, repository, size_bytes))
+pub fn is_installed(repository: &str, size_bytes: Option<u64>, quantization: Option<&str>) -> bool {
+    models_dir().is_some_and(|models| has_files(&models, repository, size_bytes, quantization))
 }
 
 /// `model-00001-of-00002.gguf` is a part of `model`, which has two.
@@ -178,7 +184,13 @@ pub fn free_disk_gb() -> Option<f64> {
     Some(disk.f_bavail as f64 * disk.f_bsize as f64 / 1024f64.powi(3))
 }
 
-fn has_files(models: &Path, repository: &str, size_bytes: Option<u64>) -> bool {
+fn has_files(
+    models: &Path,
+    repository: &str,
+    size_bytes: Option<u64>,
+    quantization: Option<&str>,
+) -> bool {
+    let quantization = quantization.unwrap_or_default().to_lowercase();
     let files = std::fs::read_dir(models.join(repository)).into_iter().flatten().flatten();
     let (mut mlx, mut gguf) = (0, false);
     // How many parts of each model are there, and how many it should have
@@ -188,7 +200,7 @@ fn has_files(models: &Path, repository: &str, size_bytes: Option<u64>) -> bool {
         if name.ends_with(".safetensors") {
             mlx += std::fs::metadata(file.path()).map_or(0, |m| m.len());
         }
-        if name.ends_with(".gguf") && !name.contains("mmproj") {
+        if name.ends_with(".gguf") && !name.contains("mmproj") && name.contains(&quantization) {
             match gguf_part(&name) {
                 Some((model, of)) => parts.entry(model.to_string()).or_insert((0, of)).0 += 1,
                 None => gguf = true,
@@ -227,32 +239,60 @@ pub(crate) fn lm_home() -> Option<PathBuf> {
     Some(pointer.map_or_else(|_| home.join(".lmstudio"), |p| PathBuf::from(p.trim())))
 }
 
-/// The key can name another publisher than the folder
-/// does, so the folder has to match in name and in size. Quantizations of one model differ in size.
-fn find_folder(models: &Path, key: &str, size_bytes: u64) -> Option<PathBuf> {
-    let tail = key.rsplit('/').next()?;
-    let name = simple(tail.split('@').next()?);
-    let off_by = |dir: &PathBuf| {
-        let files = std::fs::read_dir(dir).into_iter().flatten().flatten();
-        let on_disk: u64 = files
-            .filter_map(|f| std::fs::metadata(f.path()).ok())
-            .map(|m| m.len())
-            .sum();
-        on_disk.abs_diff(size_bytes)
+/// A model's name without what only says how it is stored, as in "MLX-4bit". LM Studio leaves that
+/// out of the keys of its catalogue.
+fn bare(name: &str) -> String {
+    let storage = |part: &str| {
+        let part = part.to_ascii_lowercase();
+        matches!(part.as_str(), "mlx" | "gguf" | "bf16" | "fp16" | "dwq")
+            || part.strip_suffix("bit").is_some_and(|n| n.parse::<u8>().is_ok())
     };
-    let (named, others): (Vec<_>, Vec<_>) = model_folders(models)
-        .into_iter()
-        .filter(|dir| dir.join("config.json").is_file())
-        .partition(|dir| {
-            simple(&dir.file_name().unwrap_or_default().to_string_lossy()).contains(&name)
-        });
+    let kept: Vec<_> = name.split(['-', '_', ' ']).filter(|part| !storage(part)).collect();
+    simple(&kept.join("-"))
+}
+
+/// The folders that fit a key best, by name: the same name, else the same apart from how it is
+/// stored, else one that contains it. A fine-tune is often named after the model it was made from.
+fn named(folders: &[PathBuf], key: &str) -> Vec<PathBuf> {
+    let Some(tail) = key.rsplit('/').next().and_then(|tail| tail.split('@').next()) else {
+        return Vec::new();
+    };
+    let steps: [&dyn Fn(&str) -> bool; 3] = [
+        &|folder| simple(folder) == simple(tail),
+        &|folder| bare(folder) == bare(tail),
+        &|folder| simple(folder).contains(&simple(tail)),
+    ];
+    let fitting = |step: &dyn Fn(&str) -> bool| -> Vec<PathBuf> {
+        let fits = |dir: &&PathBuf| step(&dir.file_name().unwrap_or_default().to_string_lossy());
+        folders.iter().filter(fits).cloned().collect()
+    };
+    steps.into_iter().map(fitting).find(|found| !found.is_empty()).unwrap_or_default()
+}
+
+/// A model's folder, and whether it can be no other. The key can name another publisher than the
+/// folder does, so the folder has to match in name and in size. Quantizations of one model differ
+/// in size, but a fine-tune is as large as the model it was made from.
+fn find_folder(models: &Path, key: &str, size_bytes: u64) -> Option<(PathBuf, bool)> {
+    let within = |share: u64| {
+        let fits = move |dir: &PathBuf| {
+            let files = std::fs::read_dir(dir).into_iter().flatten().flatten();
+            let on_disk: u64 =
+                files.filter_map(|f| std::fs::metadata(f.path()).ok()).map(|m| m.len()).sum();
+            on_disk.abs_diff(size_bytes) <= size_bytes / share
+        };
+        let all = model_folders(models).into_iter().filter(|dir| dir.join("config.json").is_file());
+        all.filter(fits).collect::<Vec<_>>()
+    };
     // LM Studio also counts a few small files kept elsewhere
-    if let Some(dir) = named.into_iter().find(|dir| off_by(dir) <= size_bytes / 50) {
-        return Some(dir);
+    let found = named(&within(50), key);
+    if let Some(first) = found.first() {
+        return Some((first.clone(), found.len() == 1));
     }
     // A model of one's own can have any folder name. Its size alone will do if no other has it
-    let mut same_size = others.into_iter().filter(|dir| off_by(dir) <= size_bytes / 200);
-    same_size.next().filter(|_| same_size.next().is_none())
+    match within(200).as_slice() {
+        [only] => Some((only.clone(), true)),
+        _ => None,
+    }
 }
 
 /// What a layer keeps of the context.
@@ -271,6 +311,17 @@ fn parse(config: &Value) -> Option<ContextLayout> {
     let n = |key: &str| c.get(key).and_then(Value::as_u64).filter(|n| *n > 0);
     // DeepSeek stores a compressed form, and engines differ in how much of it they keep
     if n("kv_lora_rank").is_some() {
+        return None;
+    }
+    // Files from the internet can say anything. Layers are counted one by one, and the products of
+    // these numbers have to stay within 64 bits
+    let absurd = |keys: &[&str], most: u64| keys.iter().any(|key| n(key).is_some_and(|n| n > most));
+    let passes_too_often = c.pointer("/loop_config/num_passes").and_then(Value::as_u64) > Some(100);
+    if absurd(&["num_hidden_layers", "num_attention_heads", "num_key_value_heads", "num_global_key_value_heads", "indexer_kv_heads"], 10_000)
+        || absurd(&["head_dim", "hidden_size", "global_head_dim", "indexer_head_dim"], 1_000_000)
+        || absurd(&["sliding_window", "sliding_window_size"], 10_000_000)
+        || passes_too_often
+    {
         return None;
     }
     let layers = n("num_hidden_layers")?;
@@ -332,7 +383,7 @@ fn parse(config: &Value) -> Option<ContextLayout> {
     }
     Some(ContextLayout {
         bytes_per_token: u32::try_from(full * (per_full_layer + index + index_blocks)).ok()?,
-        fixed_bytes: sliding * per_layer * window.unwrap_or(0),
+        fixed_bytes: (sliding * per_layer).checked_mul(window.unwrap_or(0))?,
         read_bytes_per_token: u32::try_from(read).ok()?,
         pile_bytes_per_token: u32::try_from(full * index * INDEX_PILE).ok()?,
         one_job: index == 0 && count(Kept::State) > 0,
@@ -343,6 +394,10 @@ fn parse(config: &Value) -> Option<ContextLayout> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn has_files(models: &Path, repository: &str, size_bytes: Option<u64>) -> bool {
+        super::has_files(models, repository, size_bytes, None)
+    }
 
     fn kinds(full: usize, other: &str, others: usize) -> Vec<String> {
         let mut all = vec!["full_attention".to_string(); full];
@@ -497,6 +552,8 @@ mod tests {
         assert!(!has_files(&root, "someone/Model-GGUF", Some(10_000)), "only its eyes");
         std::fs::write(gguf.join("Model-Q4_K_M.gguf"), "x").unwrap();
         assert!(has_files(&root, "someone/Model-GGUF", Some(10_000)));
+        let one = |quantization| super::has_files(&root, "someone/Model-GGUF", None, Some(quantization));
+        assert!(one("Q4_K_M") && !one("Q8_0"), "another file of the same repository");
 
         let large = root.join("someone/Large-GGUF");
         std::fs::create_dir_all(&large).unwrap();
@@ -517,7 +574,7 @@ mod tests {
             std::fs::write(dir.join("model.safetensors"), vec![0; size]).unwrap();
         }
         let find = |key: &str, size| {
-            find_folder(&root, key, size).map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+            find_folder(&root, key, size).map(|(p, _)| p.file_name().unwrap().to_string_lossy().to_string())
         };
         assert_eq!(find("qwen/qwen4-35b-a3b", 9_050).as_deref(), Some("Qwen4-35B-A3B-MLX-8bit"));
         assert_eq!(find("qwen4-35b-a3b@4bit", 5_002).as_deref(), Some("Qwen4-35B-A3B-MLX-4bit"));
@@ -530,6 +587,50 @@ mod tests {
         std::fs::write(twin.join("config.json"), "{}").unwrap();
         std::fs::write(twin.join("model.safetensors"), vec![0; 5_000]).unwrap();
         assert_eq!(find("my-tuned-model", 5_002), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_config_with_absurd_numbers_is_refused_at_once() {
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let config = json!({"num_hidden_layers": u64::MAX, "num_attention_heads": 8, "head_dim": 64,
+                "full_attention_interval": 4});
+            let _ = done.send(parse(&config).is_none());
+        });
+        let refused = wait.recv_timeout(std::time::Duration::from_secs(5));
+        assert_eq!(refused.ok(), Some(true), "it counts every layer one by one, or accepts them");
+        let wide = json!({"num_hidden_layers": 9_000, "num_attention_heads": 9_000, "head_dim": 900_000,
+            "sliding_window": 9_000_000, "layer_types": vec!["sliding_attention"; 9_000]});
+        assert_eq!(parse(&wide), None);
+    }
+
+    #[test]
+    fn a_tune_is_not_taken_for_the_model_it_was_made_from() {
+        let root = std::env::temp_dir().join(format!("glassroom_{}", uuid::Uuid::new_v4()));
+        let all = [
+            ("lmstudio-community/Muse-Glimmer-1.5-30B-MLX-4bit", "meta/muse-glimmer-1.5-30b"),
+            ("me/Muse-Glimmer-1.5-30B-notes-MLX-4bit", "muse-glimmer-1.5-30b-notes-mlx"),
+            ("me/glimmer-notes-v1", "glimmer-notes-v1"),
+            ("me/glimmer-notes-v10", "glimmer-notes-v10"),
+        ];
+        for (n, (folder, _)) in all.iter().enumerate() {
+            let dir = root.join(folder);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("config.json"), "{}").unwrap();
+            // Two pairs: a tune is as large as what it was made from
+            std::fs::write(dir.join("model.safetensors"), vec![0; if n < 2 { 5_000 } else { 9_000 }]).unwrap();
+        }
+        for (folder, key) in all {
+            let size = if folder.contains("Muse") { 5_002 } else { 9_002 };
+            assert_eq!(find_folder(&root, key, size), Some((root.join(folder), true)), "{key}");
+        }
+        // Two copies of one model: either says how it is built, neither is surely the one
+        let twin = root.join("me/Muse-Glimmer-1.5-30B-4bit");
+        std::fs::create_dir_all(&twin).unwrap();
+        std::fs::write(twin.join("config.json"), "{}").unwrap();
+        std::fs::write(twin.join("model.safetensors"), vec![0; 5_000]).unwrap();
+        assert!(find_folder(&root, "meta/muse-glimmer-1.5-30b", 5_002).is_some_and(|(_, sure)| !sure));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

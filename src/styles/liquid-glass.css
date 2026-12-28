@@ -2255,6 +2255,7 @@ select:focus-visible {
 .md-ol { list-style: decimal; }
 .md-list .md-list { margin-top: 4px; }
 .md-quote {
+  overflow-wrap: anywhere;
   padding: 2px 0 2px 12px;
   border-left: 2px solid var(--border-strong);
   color: var(--ink-secondary);

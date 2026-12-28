@@ -826,12 +826,17 @@ test("a winner needs more than luck", () => {
     Array.from({ length: many }, () => ({ runs: [run("a", a), run("b", b, level)] }));
   const say = (cases, others = ["a"]) => verdict(cases, "b", others, (id) => id.toUpperCase());
   assert.equal(say([]), null);
-  assert.equal(say(jobs(9, "right", null)), null, "one of them isn't judged");
+  assert.equal(
+    say([...jobs(8, "right", "right"), ...jobs(1, "right", null)]),
+    "first judge the answer that is left, then B and A can be compared."
+  );
+  const oneOnly = Array.from({ length: 9 }, () => ({ runs: [run("a", "right")] }));
+  assert.equal(say(oneOnly), null, "the other hasn't answered");
   assert.equal(
     say([...jobs(3, "wrong", "right"), ...jobs(2, "right", "wrong"), ...jobs(5, "right", "right")]),
-    "no clear winner yet between B and A: 3 jobs to 2, and 5 the same."
+    "no clear winner yet between B and A: 3 jobs to 2, and 5 the same. Two equally good models get this far apart in 100 of 100 sets."
   );
-  assert.equal(say(jobs(5, "wrong", "right")), "no clear winner yet between B and A: 5 jobs to 0.");
+  assert.equal(say(jobs(5, "wrong", "right")), "no clear winner yet between B and A: 5 jobs to 0. Two equally good models get this far apart in 6 of 100 sets.");
   assert.equal(
     say([...jobs(9, "wrong", "right"), ...jobs(1, "right", "wrong")]),
     "B is better than A: 9 jobs to 1."
@@ -839,6 +844,10 @@ test("a winner needs more than luck", () => {
   assert.equal(say(jobs(6, "right", "wrong")), "A is better than B: 6 jobs to 0.");
   assert.match(say(jobs(9, "wrong", "right", "high")), /thought different amounts/);
   assert.match(say(jobs(6, "right", "wrong"), ["never tested", undefined]), /^A is better/);
+  assert.equal(
+    verdict(jobs(9, "wrong", "right", "high"), "b", ["a"], (id) => id, (id) => id === "a"),
+    "b is better than a: 9 jobs to 0. How much a thinks can't be set, so that may differ."
+  );
 });
 
 test("who fails jobs the other can do isn't better", () => {
@@ -868,6 +877,10 @@ test("who fails jobs the other can do isn't better", () => {
 
 test("answers keep their quotes together and their formulas whole", () => {
   const html = (content) => renderToStaticMarkup(createElement(MarkdownBlock, { content }));
+  // A model that is stuck on ">" doesn't freeze the window
+  const stuck = html(">".repeat(20_000) + " end");
+  assert.equal(stuck.match(/<blockquote/g).length, 8);
+  assert.ok(stuck.includes("&gt;&gt;") && stuck.includes("end"));
   const quote = html("> first line\n> second *line*\n>\n> - a point\n\nafter");
   assert.equal(quote.match(/<blockquote/g).length, 1, quote);
   assert.match(quote, /<em>line<\/em>.*<li.*a point.*<\/blockquote>.*after/s);

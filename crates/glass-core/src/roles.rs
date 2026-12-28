@@ -186,15 +186,17 @@ pub fn pick(
 
 /// How much an agent's job thinks when neither it nor the user says so. Bulk work gets a little: a
 /// model such as Qwen4 thinks hard by default, which is long for simple work. Some models, such as
-/// Muse Glimmer, can't stop thinking, so they get the least they can do in any role.
+/// Muse Glimmer, can't stop thinking and use their highest level by default. For the main model
+/// that becomes "medium": in Meta's own tests most of what more thinking gains comes with it.
 fn usual_level(model: &ModelInfo, bulk: bool) -> Option<Reasoning> {
-    let offers = |level: &str| model.reasoning_options.iter().any(|o| o == level);
-    let can_stop = offers("off") || offers("none");
-    if offers("low") {
-        (bulk || !can_stop).then_some(Reasoning::Low)
-    } else {
+    let can_stop = model.offers(Reasoning::Off);
+    let has = |level| model.offers(level).then_some(level);
+    match (bulk, can_stop) {
         // Only a switch, so there is no "a little"
-        (bulk && can_stop).then_some(Reasoning::Off)
+        (true, true) => has(Reasoning::Low).or(Some(Reasoning::Off)),
+        (true, false) => has(Reasoning::Low),
+        (false, true) => None,
+        (false, false) => has(Reasoning::Low).and(has(Reasoning::Medium).or(Some(Reasoning::Low))),
     }
 }
 

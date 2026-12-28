@@ -15,13 +15,27 @@ export function winsNeeded(jobs: number): number | null {
   return needed;
 }
 
+/** How often two equally good models get at least this far apart, from 0 to 1. */
+function byChance(wins: number, jobs: number): number {
+  let ways = 1;
+  let atLeast = 0;
+  for (let n = jobs; n >= wins; n--) {
+    atLeast += ways;
+    ways = (ways * n) / (jobs - n + 1);
+  }
+  return Math.min(1, (2 * atLeast) / 2 ** jobs);
+}
+
 /** What the marks of the test set say about a model and another one: the first of `others` that has
- *  judged answers, or else the one with the most. Failures only count if nobody has any. Null without anything to compare. */
+ *  judged answers, or else the one with the most. Failures only count if nobody has any. Null without
+ *  anything to compare. A model for which `cantSet` is true always thinks as it does, so it is
+ *  compared whatever its level. */
 export function verdict(
   cases: TestCase[],
   model: string,
   others: (string | undefined)[],
-  nameOf: (id: string) => string
+  nameOf: (id: string) => string,
+  cantSet: (id: string) => boolean = () => false
 ): string | null {
   const pick = (counts: (run: TestCase["runs"][number]) => unknown) => {
     const found = new Map<string, number>();
@@ -35,21 +49,28 @@ export function verdict(
   const other = pick((run) => run.mark) ?? pick((run) => run.error);
   if (!other) return null;
 
-  let [won, lost, same, unlike, mineFailed, theirsFailed] = [0, 0, 0, 0, 0, 0];
+  const fixed = [model, other].filter(cantSet);
+  let [won, lost, same, unlike, mineFailed, theirsFailed, open] = [0, 0, 0, 0, 0, 0, 0];
   for (const { runs } of cases) {
     const failed = (id: string) => runs.some((r) => r.model_id === id && r.error && !r.mark);
     const right = (id: string) => runs.some((r) => r.model_id === id && r.mark === "right");
     if (failed(model) && right(other)) mineFailed += 1;
     if (failed(other) && right(model)) theirsFailed += 1;
+    const both = [model, other].map((id) => runs.find((r) => r.model_id === id));
+    if (both.every(Boolean)) open += both.filter((r) => !r?.error && !r?.mark).length;
     const [mine, theirs] = [model, other].map((id) => runs.find((r) => r.model_id === id && r.mark));
     if (!mine || !theirs) continue;
-    if (mine.reasoning !== theirs.reasoning) unlike += 1;
+    if (fixed.length === 0 && mine.reasoning !== theirs.reasoning) unlike += 1;
     else if (mine.mark === theirs.mark) same += 1;
     else if (mine.mark === "right") won += 1;
     else lost += 1;
   }
   const [a, b] = [nameOf(model), nameOf(other)];
   const count = (n: number) => `${n} ${n === 1 ? "job" : "jobs"}`;
+  // Whoever looks after every mark finds a winner by chance twice as often
+  if (open > 0) {
+    return `first judge the ${open === 1 ? "answer that is" : `${open} answers that are`} left, then ${a} and ${b} can be compared.`;
+  }
   const failures = [
     mineFailed > 0 && `${a} failed ${count(mineFailed)} that ${b} got right.`,
     theirsFailed > 0 && `${b} failed ${count(theirsFailed)} that ${a} got right.`,
@@ -71,10 +92,15 @@ export function verdict(
       : enough(lost, won + theirsFailed)
         ? `${b} is better than ${a}: ${jobs(lost, won)}`
         : `no clear winner yet between ${a} and ${b}: ${jobs(won, lost)}`;
+  const ahead = Math.max(won, lost);
+  const luck = Math.round(100 * byChance(ahead, won + lost));
+  const unclear = said.startsWith("no clear") && won !== lost && mineFailed + theirsFailed === 0;
   return [
     `${said}${same > 0 ? `, and ${same} the same` : ""}.`,
+    unclear && `Two equally good models get this far apart in ${luck} of 100 sets.`,
     ...failures,
     unlike > 0 && `${count(unlike)} left out, because the two thought different amounts.`,
+    fixed.length > 0 && `How much ${fixed.map(nameOf).join(" and ")} thinks can't be set, so that may differ.`,
   ]
     .filter(Boolean)
     .join(" ");

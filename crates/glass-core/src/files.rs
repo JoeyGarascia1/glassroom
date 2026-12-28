@@ -26,7 +26,7 @@ const MAX_TEXT_BYTES: usize = 1_000_000;
 const MAX_SCAN_BYTES: u64 = 100_000_000;
 
 const SECRET_FOLDERS: [&str; 6] = [".ssh", ".aws", ".gnupg", ".git", ".kube", ".docker"];
-const SECRET_NAMES: [&str; 13] = [
+const SECRET_NAMES: [&str; 17] = [
     ".env",
     ".envrc",
     ".netrc",
@@ -40,9 +40,13 @@ const SECRET_NAMES: [&str; 13] = [
     "secrets.json",
     "secrets.yaml",
     "secrets.yml",
+    "secrets.toml",
+    ".credentials.json",
+    "credentials.toml",
+    "auth.json",
 ];
-const SECRET_STARTS: [&str; 5] = [".env.", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"];
-const SECRET_ENDS: [&str; 7] = [
+const SECRET_STARTS: [&str; 8] = [".env.", ".env-", ".env_", ".env~", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"];
+const SECRET_ENDS: [&str; 14] = [
     ".env",
     ".pem",
     ".key",
@@ -50,6 +54,13 @@ const SECRET_ENDS: [&str; 7] = [
     ".pfx",
     ".kdbx",
     ".keychain-db",
+    ".p8",
+    ".jks",
+    ".keystore",
+    ".ppk",
+    ".tfvars",
+    ".tfstate",
+    ".tfstate.backup",
 ];
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -509,7 +520,9 @@ fn secret_part(path: &Path) -> Option<String> {
     let name = names.last()?;
     let secret = SECRET_NAMES.contains(&name.as_str())
         || SECRET_STARTS.iter().any(|s| name.starts_with(s))
-        || SECRET_ENDS.iter().any(|s| name.ends_with(s));
+        || SECRET_ENDS.iter().any(|s| name.ends_with(s))
+        // Google's key files
+        || (name.ends_with(".json") && name.replace('_', "-").starts_with("service-account"));
     secret.then(|| name.clone())
 }
 
@@ -702,7 +715,7 @@ mod tests {
         refused(&shared.join("no-such-file"), "not found");
 
         // Likely secrets inside, however they are written or linked
-        for name in [".env", ".ENV", ".env.local", "prod.env", "server.PEM", "id_rsa", "credentials.json"] {
+        for name in [".env", ".ENV", ".env.local", "prod.env", "server.PEM", "id_rsa", "credentials.json", ".env-prod", ".credentials.json", "main.tfstate", "service_account-1.json"] {
             refused(&put(&format!("shared/sub/{name}"), b"hunter2"), "secrets");
         }
         refused(&put("shared/.git/config", b"hunter2"), "secrets");

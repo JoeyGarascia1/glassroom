@@ -255,9 +255,10 @@ impl ReasoningSupport {
             Reasoning::Off if self.has("off") => Some("off"),
             // The least it can do
             Reasoning::Off | Reasoning::Low if self.has("low") => Some("low"),
+            Reasoning::Medium if self.has("medium") => Some("medium"),
             Reasoning::High if self.has("high") => Some("high"),
             // Only on or off: "on" is the default for nearly all of them
-            Reasoning::Low | Reasoning::High
+            Reasoning::Low | Reasoning::Medium | Reasoning::High
                 if self.has("on") && self.default.as_deref() == Some("off") =>
             {
                 Some("on")
@@ -507,6 +508,7 @@ impl InferenceProvider for LmStudioProvider {
 
             let reasoning = ReasoningSupport::parse(item);
             let reasoning_options = reasoning.options.clone();
+            let reasoning_default = reasoning.default.clone();
             let can_think = reasoning.supported || model_starts_in_think(&id);
             if let Ok(mut known) = self.reasoning.lock() {
                 known.insert(id.clone(), reasoning);
@@ -554,6 +556,7 @@ impl InferenceProvider for LmStudioProvider {
                     supports_tools,
                     supports_reasoning: can_think || thinking_hidden,
                     reasoning_options,
+                    reasoning_default,
                     thinking_hidden,
                     weights: files.as_ref().and_then(|f| f.weights.clone()),
                     instance_ids,
@@ -833,14 +836,17 @@ mod tests {
             ReasoningSupport::parse(&json!({"capabilities": {"reasoning": {
                 "allowed_options": options, "default": default}}}))
         };
-        let settings = |m: ReasoningSupport| [Off, Low, High].map(|r| m.setting(r));
-        assert_eq!(settings(model(&["off", "on"], "on")), [Some("off"), None, None]);
-        assert_eq!(settings(model(&["off", "on"], "off")), [Some("off"), Some("on"), Some("on")]);
+        let settings = |m: ReasoningSupport| [Off, Low, Medium, High].map(|r| m.setting(r));
+        assert_eq!(settings(model(&["off", "on"], "on")), [Some("off"), None, None, None]);
+        assert_eq!(
+            settings(model(&["off", "on"], "off")),
+            [Some("off"), Some("on"), Some("on"), Some("on")]
+        );
         assert_eq!(
             settings(model(&["low", "medium", "high"], "medium")),
-            [Some("low"), Some("low"), Some("high")]
+            [Some("low"), Some("low"), Some("medium"), Some("high")]
         );
-        assert_eq!(settings(model(&["on"], "on")), [None, None, None]);
-        assert_eq!(settings(ReasoningSupport::default()), [None, None, None]);
+        assert_eq!(settings(model(&["on"], "on")), [None; 4]);
+        assert_eq!(settings(ReasoningSupport::default()), [None; 4]);
     }
 }

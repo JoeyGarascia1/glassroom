@@ -276,7 +276,10 @@ export const MarkdownBlock: React.FC<MarkdownBlockProps> = React.memo(({ content
   </div>
 ));
 
-export const MarkdownPiece: React.FC<MarkdownBlockProps> = React.memo(({ content }) => {
+/** Quotes inside quotes beyond this stay as written. A model that is stuck on ">" writes thousands */
+const DEEPEST_QUOTE = 8;
+
+export const MarkdownPiece: React.FC<MarkdownBlockProps & { depth?: number }> = React.memo(({ content, depth = 0 }) => {
   const parts: React.ReactNode[] = [];
   let key = 0;
 
@@ -373,13 +376,13 @@ export const MarkdownPiece: React.FC<MarkdownBlockProps> = React.memo(({ content
             {renderInline(heading[2])}
           </Tag>
         );
-      } else if (line.startsWith(">")) {
+      } else if (line.startsWith(">") && depth < DEEPEST_QUOTE) {
         const quote: string[] = [];
         for (; lines[i]?.startsWith(">"); i++) quote.push(lines[i].replace(/^>\s?/, ""));
         i--;
         parts.push(
           <blockquote key={key++} className="md-quote">
-            <MarkdownPiece content={quote.join("\n")} />
+            <MarkdownPiece content={quote.join("\n")} depth={depth + 1} />
           </blockquote>
         );
       } else {

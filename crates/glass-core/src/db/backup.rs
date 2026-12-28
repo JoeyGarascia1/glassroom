@@ -97,7 +97,9 @@ fn list(dir: &Path) -> Vec<(NaiveDate, bool, PathBuf)> {
 fn remove_unfinished(dir: &Path) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with("glassroom-") && name.ends_with(".partial") {
+        // SQLite writes a journal beside it
+        let unfinished = name.trim_end_matches("-journal").ends_with(".partial");
+        if name.starts_with("glassroom-") && unfinished {
             if let Err(err) = std::fs::remove_file(entry.path()) {
                 tracing::warn!("Could not remove the unfinished backup {name}: {err}");
             }
