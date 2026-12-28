@@ -68,6 +68,9 @@ const helper = async (name) => {
 };
 /** The store as a newly opened window has it, for the test of the start */
 const { useCockpitStore: opened } = await import(`${pathToFileURL(out)}?opened`);
+const { useCockpitStore: startingAlone } = await import(`${pathToFileURL(out)}?alone`);
+const { useCockpitStore: startingInChat } = await import(`${pathToFileURL(out)}?chat`);
+const { isEarlier, withoutEarlier } = await helper("versions");
 const { explainFailure } = await helper("failure");
 const { elapsed } = await helper("time");
 const { codePieces } = await helper("codePieces");
@@ -854,6 +857,11 @@ test("who fails jobs the other can do isn't better", () => {
   );
   // A failure is no point for the other one
   assert.match(say([...jobs(5, right("a"), wrong("b")), ...jobs(9, right("a"), failed("b"))]), /^no clear/);
+  assert.equal(say(jobs(14, right("a"), failed("b"))), "B and A can't be compared yet. B failed 14 jobs that A got right.");
+  assert.equal(
+    verdict(jobs(3, right("a"), failed("b")), "a", ["b"], (id) => id),
+    "a and b can't be compared yet. b failed 3 jobs that a got right."
+  );
   const high = { ...right("b"), reasoning: "high" };
   assert.match(say([...jobs(6, wrong("a"), right("b")), ...jobs(2, right("a"), high)]), /2 jobs left out/);
 });
@@ -868,6 +876,15 @@ test("answers keep their quotes together and their formulas whole", () => {
     const shown = html(`So ${formula} are best`);
     assert.ok(shown.includes(`So ${formula} are best`), shown);
   }
+  for (const formula of ["$$\nx^*+y^*\n- c^*\n> 0\n$$", "\\[\na^* b^*\n\\]", "$$\nstill being w^* written^*"]) {
+    const shown = html(`So:\n${formula}`);
+    assert.ok(shown.includes(formula.replace(">", "&gt;")) && !/<em>|<li|<blockquote/.test(shown), shown);
+  }
+  assert.match(html("- a point\n  $$\n  x^*+y^*\n  $$\n- next"), /<li>.*x\^\*\+y\^\*.*<\/li>.*<li>next/s);
+  assert.match(html("$$\n\nand *this*"), /<em>this/);
+  assert.match(html('It costs $3. Set `KEY="$TOKEN"` now'), /<code[^>]*>KEY=/);
+  assert.match(html("Use $HOME, see [docs](https://a.b/c) and ($PATH)"), /<a /);
+  assert.match(html('$HOME is **not** "$PWD" and *not* $5'), /<strong>not<\/strong>.*<em>not<\/em>/);
   assert.match(html("\\*args and *this*"), /\*args and <em>this<\/em>/);
   assert.match(html("from $5 to $10, *not* more"), /from \$5 to \$10, <em>not<\/em> more/);
   assert.match(html("`a\\*b` and **bold**"), /<code[^>]*>a\\\*b<\/code> and <strong>bold/);
@@ -902,6 +919,22 @@ test("text that wasn't sent is back after a restart, and nothing goes out by its
   assert.equal(sent().length, 0);
 });
 
+test("what is typed while the app starts joins what was kept", async () => {
+  for (const [primary, starting] of [[null, startingAlone], ["B", startingInChat]]) {
+    answers.getBootstrapState = () => ({
+      models: [], chats: [chat("B")], config: { profiles: {} },
+      ui_state: { primaryChatId: primary, unsent: { "": "kept", B: "for B" } },
+    });
+    const start = starting.getState().bootstrap();
+    starting.getState().setComposerDraft("typed");
+    await start;
+    await settled();
+    const { composerDraft, parkedBoxes } = starting.getState();
+    assert.equal(primary ? parkedBoxes[""].draft : composerDraft, "kept\n\ntyped");
+    assert.equal(primary ? composerDraft : parkedBoxes.B.draft, "for B");
+  }
+});
+
 test("a refused model stays explained, and a search asks again after a while", async () => {
   answers.loadModel = () => Promise.reject("It would fit with 2 chats.");
   answers.listModels = () => s().models;
@@ -923,6 +956,17 @@ test("a refused model stays explained, and a search asks again after a while", a
   Date.now = now;
   assert.equal(asked(), 2);
   s().setSearchQuery("");
+});
+
+test("answers of an earlier version of a model don't count", () => {
+  const run = (id, weights) => ({ model_id: id, weights, mark: "right", error: null, reasoning: null });
+  const models = [{ id: "tune", weights: "v2" }, { id: "gguf", weights: null }];
+  assert.equal(isEarlier(run("tune", "v1"), models), true);
+  for (const [id, weights] of [["tune", "v2"], ["tune", null], ["gguf", "v1"], ["gone", "v1"]]) {
+    assert.equal(isEarlier(run(id, weights), models), false, `${id} ${weights}`);
+  }
+  const cases = [{ id: "1", runs: [run("tune", "v1"), run("gguf", null)] }];
+  assert.deepEqual(withoutEarlier(cases, models)[0].runs.map((r) => r.model_id), ["gguf"]);
 });
 
 test("a folder can have any name", () => {

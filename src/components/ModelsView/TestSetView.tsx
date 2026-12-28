@@ -3,6 +3,7 @@ import { useShallow } from "zustand/react/shallow";
 import { api } from "../../api";
 import { reasoningChoices, reasoningLabel } from "../../lib/reasoning";
 import { verdict } from "../../lib/verdict";
+import { isEarlier, withoutEarlier } from "../../lib/versions";
 import { useCockpitStore } from "../../store/useCockpitStore";
 import type { Mark, Reasoning, TestCase, TestRun, TestSet } from "../../types";
 
@@ -69,14 +70,15 @@ export const TestSetView: React.FC = () => {
 
   const model = models.find((m) => m.id === (chosen || selectedModelId)) ?? models[0];
   const { running } = tests;
-  const comparing = tests.cases.filter((c) => !c.for_training);
+  const comparing = withoutEarlier(tests.cases, models).filter((c) => !c.for_training);
+  const earlier = tests.cases.flatMap((c) => c.runs).filter((r) => isEarlier(r, models)).length;
   const cantThink = !!model && level !== null && !reasoningChoices(model).includes(level);
   /** Runs all tests or one. Answers the user has judged are only replaced on a second press. */
   const runButton = (caseId: string | null, label: string) => {
     const key = `run ${caseId ?? "all"}`;
     const judged = (caseId === null ? comparing : tests.cases.filter((c) => c.id === caseId))
       .flatMap((c) => c.runs)
-      .filter((r) => r.model_id === model?.id && r.mark).length;
+      .filter((r) => r.model_id === model?.id && r.mark && !isEarlier(r, models)).length;
     return (
       <button
         type="button"
@@ -182,6 +184,12 @@ export const TestSetView: React.FC = () => {
               ? `${running.waits_for === "memory" ? "Waiting until more memory is free" : "Waiting until another chat is done"}. ${running.at - 1} of ${running.total} done on ${nameOf(running.model_id)}.`
               : `Test ${running.at} of ${running.total} on ${nameOf(running.model_id)}`}
         </span>
+        {earlier > 0 && (
+          <span className="setting-hint">
+            {earlier === 1 ? "1 answer is" : `${earlier} answers are`} from an earlier version of a
+            model and {earlier === 1 ? "doesn't" : "don't"} count any more. Run the tests again.
+          </span>
+        )}
         {scores(comparing).map(({ id, right, wrong, open, failed, levels }) => (
           <div key={id} className="test-score">
             <strong>{nameOf(id)}</strong>
@@ -213,7 +221,7 @@ export const TestSetView: React.FC = () => {
             <Answer
               key={r.id}
               model={nameOf(r.model_id)}
-              label={`${nameOf(r.model_id)}, ${(r.total_ms / 1000).toFixed(1)} s${r.reasoning ? `, thinking ${r.reasoning}` : ""}`}
+              label={`${nameOf(r.model_id)}, ${(r.total_ms / 1000).toFixed(1)} s${r.reasoning ? `, thinking ${r.reasoning}` : ""}${isEarlier(r, models) ? ", an earlier version" : ""}`}
               text={r.answer}
               run={r}
               onMark={(mark) => void act(api.markTestRun(r.id, mark))}

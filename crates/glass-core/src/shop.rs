@@ -283,6 +283,8 @@ pub fn shop_item_to_model_info(item: &ShopModelItem) -> ModelInfo {
         supports_tools: true,
         supports_reasoning: true,
         reasoning_options: Vec::new(),
+        thinking_hidden: false,
+        weights: None,
         instance_ids: Vec::new(),
         kv_bytes_per_token: 0,
         kv_fixed_bytes: 0,

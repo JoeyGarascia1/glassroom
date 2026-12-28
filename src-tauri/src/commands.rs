@@ -1073,6 +1073,13 @@ pub async fn run_tests(
 }
 
 #[tauri::command]
+pub async fn show_model_in_finder(state: State<'_, TauriAppState>, model_id: String) -> Result<(), String> {
+    let folder = state.core.model_folder(&model_id).await.map_err(|e| e.to_string())?;
+    let shown = tokio::process::Command::new("/usr/bin/open").arg("-R").arg(&folder).status().await;
+    shown.map(|_| ()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub async fn stop_tests(state: State<'_, TauriAppState>) -> Result<(), String> {
     state.core.stop_tests().await;
     Ok(())

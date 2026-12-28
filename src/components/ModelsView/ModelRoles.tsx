@@ -132,7 +132,9 @@ export const ModelRoles: React.FC = () => {
               )}
               {now && model && levels.length === 0 && (
                 <span className="setting-hint">
-                  Thinking setting isn&apos;t reported for this model — check its LM Studio template if it thinks aloud.
+                  {model.thinking_hidden
+                    ? "LM Studio doesn't offer this model's thinking setting, so it may think long about simple jobs. The version from LM Studio's own catalogue should have it. A model of your own needs a model.yaml file."
+                    : "This model has no thinking setting that LM Studio knows of."}
                 </span>
               )}
               {now && model && (

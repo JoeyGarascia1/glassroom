@@ -1,4 +1,4 @@
-//! Keeps the Mac from falling asleep while a job runs. The display may still turn off, and closing
+//! Keeps the Mac from falling asleep while a job or a model's download runs. The display may still turn off, and closing
 //! the lid still sleeps.
 use std::process::{Child, Command, Stdio};
 
@@ -23,7 +23,7 @@ impl KeepAwake {
                 .spawn();
             match started {
                 Ok(child) => self.0 = Some(child),
-                Err(err) => tracing::warn!("The Mac may fall asleep during this job: {err}"),
+                Err(err) => tracing::warn!("The Mac may fall asleep meanwhile: {err}"),
             }
         }
     }

@@ -4,8 +4,11 @@
 //! `sizing` are far off for models that keep only some of their layers in full. MLX models have the
 //! file next to their weights; a GGUF model has none and keeps the size class.
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 /// Context memory of one job: what every token adds, and what is there however long it gets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,11 +40,108 @@ const READ_STEP: u64 = 2048;
 /// token against each earlier one, two bytes per head. Measured with MLX 0.32.5.
 const FAST_HEAD_SIZES: [u64; 5] = [64, 72, 80, 96, 128];
 
-/// The layout of an installed model, found by its LM Studio key and its size on disk.
-pub fn of_installed(key: &str, size_bytes: u64) -> Option<ContextLayout> {
-    parse(&read_json(
-        &find_folder(&models_dir()?, key, size_bytes)?.join("config.json"),
-    )?)
+/// What the files of an installed MLX model say about it.
+#[derive(Debug, Clone)]
+pub struct Installed {
+    folder: PathBuf,
+    /// Size and date of the weights, to notice when others take their place
+    state: Option<(u64, SystemTime)>,
+    pub layout: Option<ContextLayout>,
+    /// Its template knows a setting for how much it thinks
+    pub thinking_switch: bool,
+    /// Tells two versions under the same name apart
+    pub weights: Option<String>,
+}
+
+impl Installed {
+    /// Finds a model by its LM Studio key and its size on disk.
+    pub fn find(key: &str, size_bytes: u64) -> Option<Self> {
+        Some(Self::read(find_folder(&models_dir()?, key, size_bytes)?))
+    }
+
+    fn read(folder: PathBuf) -> Self {
+        let text = |name: &str| std::fs::read_to_string(folder.join(name)).unwrap_or_default();
+        let template = text("chat_template.jinja") + &text("tokenizer_config.json");
+        Self {
+            state: weights_state(&folder),
+            layout: read_json(&folder.join("config.json")).and_then(|config| parse(&config)),
+            thinking_switch: ["enable_thinking", "reasoning_effort"].iter().any(|s| template.contains(s)),
+            weights: fingerprint(&folder),
+            folder,
+        }
+    }
+
+    pub fn is_current(&self) -> bool {
+        weights_state(&self.folder) == self.state
+    }
+}
+
+fn weight_files(folder: &Path) -> Vec<PathBuf> {
+    let files = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|f| f.path());
+    let mut files: Vec<_> = files.filter(|f| f.extension().is_some_and(|e| e == "safetensors")).collect();
+    files.sort();
+    files
+}
+
+fn weights_state(folder: &Path) -> Option<(u64, SystemTime)> {
+    let files = weight_files(folder).into_iter().filter_map(|f| std::fs::metadata(f).ok());
+    let known: Vec<_> = files.filter_map(|m| Some((m.len(), m.modified().ok()?))).collect();
+    let newest = known.iter().map(|(_, date)| *date).max()?;
+    Some((known.iter().map(|(size, _)| size).sum(), newest))
+}
+
+/// A hash of small samples from all over the weights. Reading tens of gigabytes would take too
+/// long, and a date also changes when the same model is fetched again. Training changes whole
+/// layers, so some of the samples differ.
+fn fingerprint(folder: &Path) -> Option<String> {
+    const SAMPLES: u64 = 256;
+    const LENGTH: usize = 4096;
+    let files = weight_files(folder);
+    let mut hash = Sha256::new();
+    for path in &files {
+        let mut file = std::fs::File::open(path).ok()?;
+        let size = file.metadata().ok()?.len();
+        hash.update(size.to_le_bytes());
+        let samples = (SAMPLES / files.len() as u64).max(16);
+        for n in 0..samples {
+            // Spread out, but not in step with rows of the same size
+            let step = size / samples;
+            file.seek(SeekFrom::Start(n * step + (n * 7919) % step.max(1))).ok()?;
+            let mut sample = Vec::with_capacity(LENGTH);
+            Read::by_ref(&mut file).take(LENGTH as u64).read_to_end(&mut sample).ok()?;
+            hash.update(&sample);
+        }
+    }
+    let hash = hash.finalize();
+    (!files.is_empty()).then(|| hash.iter().take(8).map(|b| format!("{b:02x}")).collect())
+}
+
+/// Where a model's files are, or else the folder with all models.
+pub fn folder_to_show(key: &str, size_gb: f64) -> Option<PathBuf> {
+    let models = models_dir()?;
+    let name = simple(key.rsplit('/').next()?.split('@').next()?);
+    let size_bytes = (size_gb * 1024f64.powi(3)) as u64;
+    let found = find_folder(&models, key, size_bytes).or_else(|| {
+        // GGUF models have no config.json, and their folder can hold several sizes
+        let mut named = model_folders(&models).into_iter().filter(|dir| {
+            simple(&dir.file_name().unwrap_or_default().to_string_lossy()).contains(&name)
+        });
+        named.next().filter(|_| named.next().is_none())
+    });
+    Some(found.unwrap_or(models)).filter(|folder| folder.is_dir())
+}
+
+fn simple(name: &str) -> String {
+    name.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect()
+}
+
+/// Models sit in `<publisher>/<repository>`.
+fn model_folders(models: &Path) -> Vec<PathBuf> {
+    let folders = |dir: &Path| {
+        let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+        entries.map(|e| e.path()).filter(|p| p.is_dir()).collect::<Vec<_>>()
+    };
+    folders(models).iter().flat_map(|publisher| folders(publisher)).collect()
 }
 
 /// The layout of a model that isn't installed, from its published `config.json`, and the longest
@@ -127,21 +227,11 @@ pub(crate) fn lm_home() -> Option<PathBuf> {
     Some(pointer.map_or_else(|_| home.join(".lmstudio"), |p| PathBuf::from(p.trim())))
 }
 
-/// Models sit in `<publisher>/<repository>`. The key can name another publisher than the folder
+/// The key can name another publisher than the folder
 /// does, so the folder has to match in name and in size. Quantizations of one model differ in size.
 fn find_folder(models: &Path, key: &str, size_bytes: u64) -> Option<PathBuf> {
-    let plain = |s: &str| -> String {
-        s.chars()
-            .filter(char::is_ascii_alphanumeric)
-            .map(|c| c.to_ascii_lowercase())
-            .collect()
-    };
     let tail = key.rsplit('/').next()?;
-    let name = plain(tail.split('@').next()?);
-    let folders = |dir: &Path| {
-        let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
-        entries.map(|e| e.path()).filter(|p| p.is_dir())
-    };
+    let name = simple(tail.split('@').next()?);
     let off_by = |dir: &PathBuf| {
         let files = std::fs::read_dir(dir).into_iter().flatten().flatten();
         let on_disk: u64 = files
@@ -150,11 +240,11 @@ fn find_folder(models: &Path, key: &str, size_bytes: u64) -> Option<PathBuf> {
             .sum();
         on_disk.abs_diff(size_bytes)
     };
-    let (named, others): (Vec<_>, Vec<_>) = folders(models)
-        .flat_map(|publisher| folders(&publisher))
+    let (named, others): (Vec<_>, Vec<_>) = model_folders(models)
+        .into_iter()
         .filter(|dir| dir.join("config.json").is_file())
         .partition(|dir| {
-            plain(&dir.file_name().unwrap_or_default().to_string_lossy()).contains(&name)
+            simple(&dir.file_name().unwrap_or_default().to_string_lossy()).contains(&name)
         });
     // LM Studio also counts a few small files kept elsewhere
     if let Some(dir) = named.into_iter().find(|dir| off_by(dir) <= size_bytes / 50) {
@@ -261,6 +351,33 @@ mod tests {
     }
 
     /// Fields copied from the published configs.
+    #[test]
+    fn a_new_version_of_a_model_is_noticed() {
+        let folder = std::env::temp_dir().join(format!("glassroom_weights_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let weights = folder.join("model.safetensors");
+        let mut bytes: Vec<u8> = (0..3_000_000u32).map(|n| (n * 31 % 251) as u8).collect();
+        std::fs::write(&weights, &bytes).unwrap();
+        std::fs::write(folder.join("chat_template.jinja"), "{% if enable_thinking %}").unwrap();
+        let first = Installed::read(folder.clone());
+        assert!(first.thinking_switch && first.is_current() && first.weights.is_some());
+
+        // The same files fetched again are the same version
+        let date = SystemTime::now() + std::time::Duration::from_secs(60);
+        std::fs::File::options().write(true).open(&weights).unwrap().set_modified(date).unwrap();
+        assert!(!first.is_current());
+        assert_eq!(Installed::read(folder.clone()).weights, first.weights);
+
+        // A tune has the same size, and only some of its layers changed
+        bytes[1_000_000..1_400_000].iter_mut().for_each(|b| *b ^= 1);
+        std::fs::write(&weights, &bytes).unwrap();
+        std::fs::write(folder.join("chat_template.jinja"), "{{ messages }}").unwrap();
+        let second = Installed::read(folder.clone());
+        assert!(!first.is_current() && !second.thinking_switch);
+        assert_ne!(second.weights, first.weights);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
     #[test]
     fn published_configs_give_their_real_context_memory() {
         let glimmer = json!({"model_type": "muse_glimmer", "text_config": {

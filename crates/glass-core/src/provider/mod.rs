@@ -60,6 +60,13 @@ pub struct ModelInfo {
     /// The reasoning settings LM Studio offers for this model, such as "off" and "on", or levels.
     #[serde(default)]
     pub reasoning_options: Vec<String>,
+    /// The model has such a setting, but LM Studio doesn't offer it. Its API then refuses any level,
+    /// and its older address ignores it (tried with 0.4.32), so the model thinks as it likes
+    #[serde(default)]
+    pub thinking_hidden: bool,
+    /// Tells versions under the same name apart. Only known for MLX models
+    #[serde(default)]
+    pub weights: Option<String>,
     /// One per copy LM Studio holds in memory
     #[serde(default)]
     pub instance_ids: Vec<String>,

@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { useGlassGlare } from "../../hooks/useGlassGlare";
 import { defaultContext, neededGb } from "../../lib/memory";
+import { api } from "../../api";
 import { useCockpitStore } from "../../store/useCockpitStore";
 import { IconClose, IconStream } from "../Icons";
 
@@ -242,6 +243,17 @@ export const ModelInspector: React.FC = () => {
             <Sparkline values={model.ttft_history_ms} color="var(--accent-amber)" unit=" ms" />
           </div>
         </div>
+
+        {config?.provider_mode !== "mock" && (
+          <button
+            type="button"
+            className="kbd-chip"
+            title="To delete the model, move its folder to the Trash"
+            onClick={() => void api.showModelInFinder(model.id).catch((err) => showToast(String(err)))}
+          >
+            Show in Finder
+          </button>
+        )}
 
         {/* Primary CTA */}
         <button

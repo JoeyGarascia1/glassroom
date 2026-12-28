@@ -371,6 +371,7 @@ impl GlassCore {
                 error: out.error,
                 total_ms: took,
                 mark: right.then_some(Mark::Right),
+                weights: picked.model.weights.clone(),
             })
             .await?;
         Ok(if saved { Ran::Saved } else { Ran::EarlierStays })

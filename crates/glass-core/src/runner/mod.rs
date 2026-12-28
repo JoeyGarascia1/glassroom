@@ -1,5 +1,5 @@
 pub mod admission;
-mod awake;
+pub(crate) mod awake;
 mod saver;
 
 use crate::db::{ChatDetail, ChatRecord, Database, INTERRUPTED, MessageBlockRecord, MessageRecord};

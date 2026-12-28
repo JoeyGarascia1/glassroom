@@ -30,6 +30,7 @@ use provider::{
 };
 use roles::Picked;
 use runner::admission::MemoryState;
+use runner::awake::KeepAwake;
 use runner::{
     ActiveRunSummary, CancelledBy, CompletedRunOutput, JobStatusSnapshot, StartTurnRequest, StartedTurn,
     StreamRunner,
@@ -67,6 +68,38 @@ pub struct BootstrapState {
     pub agent_calls: mcp::calls::AgentCalls,
     pub voice: VoiceDirectorSnapshot,
     pub ui_state: HashMap<String, serde_json::Value>,
+}
+
+const DOWNLOAD_KEY: &str = "download:";
+
+fn download_key(id: &str) -> String {
+    format!("{DOWNLOAD_KEY}{id}")
+}
+
+/// A model LM Studio is fetching, so that the app finds it again after a restart.
+#[derive(Serialize, Deserialize)]
+struct SavedDownload {
+    item: shop::ShopModelItem,
+    job: String,
+}
+
+/// The models LM Studio is fetching, and whether each one moves or is paused.
+#[derive(Default)]
+struct Fetching {
+    models: HashMap<String, bool>,
+    awake: KeepAwake,
+}
+
+impl Fetching {
+    fn set(&mut self, id: &str, moves: bool) {
+        self.models.insert(id.to_string(), moves);
+        self.awake.set(self.models.values().any(|moves| *moves));
+    }
+
+    fn end(&mut self, id: &str) {
+        self.models.remove(id);
+        self.awake.set(self.models.values().any(|moves| *moves));
+    }
 }
 
 /// What the background sampler remembers from one round to the next.
@@ -119,6 +152,7 @@ pub struct GlassCore {
     owned_models: Mutex<HashMap<String, Option<String>>>,
     stats_cache: Mutex<Option<(u64, HashMap<String, ModelTelemetrySummary>)>>,
     downloads: Mutex<HashSet<String>>,
+    fetching: std::sync::Mutex<Fetching>,
     /// Loaded because the user began to type, and not used since. Nobody asked for it, so it makes
     /// way for any other model
     warmed: Mutex<Option<String>>,
@@ -216,6 +250,7 @@ impl GlassCore {
             testing: Mutex::new(None),
             agent_calls: Default::default(),
             downloads: Mutex::new(HashSet::new()),
+            fetching: Default::default(),
             warmed: Mutex::new(None),
             config_path: db_path.with_file_name("config.json"),
             focus: Notify::new(),
@@ -327,6 +362,8 @@ impl GlassCore {
             let snap = sample_memory_async(cfg.clone(), models, false).await;
             self.events.publish(AppEvent::MemoryUpdated(snap));
         }
+
+        self.resume_downloads().await;
 
         // Start the memory watch strictly once. It looks every 5 s while there is something to watch,
         // and less often while nothing runs and the user is elsewhere. `start_chat_turn` wakes it.
@@ -1093,26 +1130,12 @@ impl GlassCore {
         }
         self.publish_download(&item, DownloadStatus::Downloading, 0, 0, None);
         tokio::spawn(async move {
+            let before = core.model_ids().await;
             let result = match cfg.provider_mode {
                 ProviderMode::Mock => core.mock_download(&item).await,
                 ProviderMode::Live => core.live_download(&cfg, &item).await,
             };
-            core.downloads.lock().await.remove(&item.id);
-            match result {
-                Ok(total) => {
-                    if let Ok(models) = core.list_models().await {
-                        core.events.publish(AppEvent::ModelsUpdated(models));
-                    }
-                    core.publish_download(&item, DownloadStatus::Completed, total, total, None);
-                }
-                Err(err) => core.publish_download(
-                    &item,
-                    DownloadStatus::Failed,
-                    0,
-                    0,
-                    Some(err.to_string()),
-                ),
-            }
+            core.end_download(&item, result, before).await;
         });
         Ok(())
     }
@@ -1153,11 +1176,18 @@ impl GlassCore {
         Ok(total)
     }
 
+    /// Goes on with the download this app was told to follow earlier, or starts one.
     async fn live_download(&self, cfg: &AppConfig, item: &shop::ShopModelItem) -> Result<u64> {
         let base = cfg.lm_studio_base_url.trim_end_matches('/');
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(30))
             .build()?;
+        let saved = self.saved_downloads().await.into_iter().find(|saved| saved.item.id == item.id);
+        if let Some(saved) = saved
+            && let Some(total) = self.follow_download(&client, base, item, saved.job, Default::default()).await?
+        {
+            return Ok(total);
+        }
         // The API takes a catalog ID or a full Hugging Face link; shop items are Hugging Face repos
         let mut request = serde_json::json!({ "model": item.url });
         if let Some(file) = &item.gguf_file {
@@ -1170,50 +1200,167 @@ impl GlassCore {
             .await
             .map_err(|e| anyhow!("LM Studio is not reachable: {e}"))?;
         let http = resp.status();
-        let mut job: serde_json::Value = resp.json().await.unwrap_or_default();
+        let state: serde_json::Value = resp.json().await.unwrap_or_default();
         if !http.is_success() {
             return Err(anyhow!(
                 "LM Studio refused the download: {}",
-                api_error(&job, http)
+                api_error(&state, http)
             ));
         }
-        let job_id = job["job_id"].as_str().unwrap_or_default().to_string();
+        let job = state["job_id"].as_str().unwrap_or_default().to_string();
+        if !job.is_empty() {
+            let saved = serde_json::to_value(SavedDownload { item: item.clone(), job: job.clone() })?;
+            if let Err(err) = self.db.set_ui_state(&download_key(&item.id), &saved).await {
+                tracing::warn!("A download will be forgotten when the app closes: {err}");
+            }
+        }
+        self.follow_download(&client, base, item, job, state)
+            .await?
+            .ok_or_else(|| anyhow!("LM Studio no longer knows this download (was it restarted?)"))
+    }
+
+    /// Follows a download in LM Studio to its end. None if LM Studio doesn't know it. `state` is
+    /// what it said last, if anything.
+    async fn follow_download(
+        &self,
+        client: &reqwest::Client,
+        base: &str,
+        item: &shop::ShopModelItem,
+        job: String,
+        mut state: serde_json::Value,
+    ) -> Result<Option<u64>> {
+        let key = download_key(&item.id);
         let mut misses = 0;
         loop {
-            let total = job["total_size_bytes"].as_u64().unwrap_or(0);
-            let done = job["downloaded_bytes"].as_u64().unwrap_or(0);
-            match job["status"].as_str().unwrap_or_default() {
-                "completed" | "already_downloaded" => return Ok(total),
-                "failed" => return Err(anyhow!("LM Studio reported that the download failed")),
-                "paused" => self.publish_download(item, DownloadStatus::Paused, done, total, None),
-                _ => self.publish_download(item, DownloadStatus::Downloading, done, total, None),
+            let total = state["total_size_bytes"].as_u64().unwrap_or(0);
+            let done = state["downloaded_bytes"].as_u64().unwrap_or(0);
+            match state["status"].as_str().unwrap_or_default() {
+                "completed" | "already_downloaded" => {
+                    self.db.forget_ui_state(&key).await?;
+                    return Ok(Some(total));
+                }
+                "failed" => {
+                    self.db.forget_ui_state(&key).await?;
+                    return Err(anyhow!("LM Studio reported that the download failed"));
+                }
+                "paused" => {
+                    self.fetching().set(&item.id, false);
+                    self.publish_download(item, DownloadStatus::Paused, done, total, None);
+                }
+                // Asked for the first time after a start
+                "" => {}
+                _ => {
+                    self.fetching().set(&item.id, true);
+                    self.publish_download(item, DownloadStatus::Downloading, done, total, None);
+                }
             }
-            if job_id.is_empty() {
+            if job.is_empty() {
                 return Err(anyhow!("LM Studio returned no download job"));
             }
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            if !state.is_null() {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
             let polled = client
-                .get(format!("{base}/api/v1/models/download/status/{job_id}"))
+                .get(format!("{base}/api/v1/models/download/status/{job}"))
                 .send()
                 .await;
             match polled {
                 Ok(r) if r.status().is_success() => {
                     misses = 0;
-                    job = r.json().await.unwrap_or_default();
+                    state = r.json().await.unwrap_or_default();
                 }
                 Ok(r) if r.status() == reqwest::StatusCode::NOT_FOUND => {
-                    return Err(anyhow!(
-                        "LM Studio no longer knows this download (was it restarted?)"
-                    ));
+                    self.db.forget_ui_state(&key).await?;
+                    return Ok(None);
                 }
                 _ => {
                     misses += 1;
                     if misses > 30 {
                         return Err(anyhow!("Lost contact with LM Studio during the download"));
                     }
+                    if state.is_null() {
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    }
                 }
             }
         }
+    }
+
+    async fn saved_downloads(&self) -> Vec<SavedDownload> {
+        let ui = self.db.get_all_ui_state().await.unwrap_or_default();
+        let saved = ui.into_iter().filter(|(key, _)| key.starts_with(DOWNLOAD_KEY));
+        saved.filter_map(|(_, value)| serde_json::from_value(value).ok()).collect()
+    }
+
+    /// Follows the downloads again that were still running when the app was closed.
+    pub async fn resume_downloads(self: &Arc<Self>) {
+        let cfg = self.config.read().await.clone();
+        if cfg.provider_mode != ProviderMode::Live {
+            return;
+        }
+        for SavedDownload { item, job } in self.saved_downloads().await {
+            if !self.downloads.lock().await.insert(item.id.clone()) {
+                continue;
+            }
+            let (core, cfg) = (Arc::clone(self), cfg.clone());
+            tokio::spawn(async move {
+                let before = core.model_ids().await;
+                let base = cfg.lm_studio_base_url.trim_end_matches('/');
+                let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30)).build();
+                let ended = match client {
+                    Ok(client) => core.follow_download(&client, base, &item, job, Default::default()).await,
+                    Err(err) => Err(err.into()),
+                };
+                let bytes = item.size_is_exact.then_some((item.estimated_size_gb * 1024f64.powi(3)) as u64);
+                let ended = match ended {
+                    Ok(Some(total)) => Ok(total),
+                    Ok(None) if provider::layout::is_installed(&item.id, bytes) => Ok(0),
+                    Ok(None) => Err(anyhow!(
+                        "LM Studio no longer knows this download. Start it again in the Model Shop"
+                    )),
+                    Err(err) => Err(err),
+                };
+                // The page of the shop may not be open, and a passing message is easy to miss
+                core.events.publish(AppEvent::lasting_notice(match &ended {
+                    Ok(_) => format!("{} has finished downloading.", item.display_name),
+                    Err(err) => format!("The download of {} stopped: {err}.", item.display_name),
+                }));
+                core.end_download(&item, ended, before).await;
+            });
+        }
+    }
+
+    async fn model_ids(&self) -> HashSet<String> {
+        let models = self.list_models().await.unwrap_or_default();
+        models.into_iter().map(|m| m.id).collect()
+    }
+
+    /// `before` are the models that were there when the download began.
+    async fn end_download(&self, item: &shop::ShopModelItem, ended: Result<u64>, before: HashSet<String>) {
+        self.fetching().end(&item.id);
+        self.downloads.lock().await.remove(&item.id);
+        match ended {
+            Ok(total) => {
+                if let Ok(models) = self.list_models().await {
+                    let new = models.iter().find(|m| m.thinking_hidden && !before.contains(&m.id));
+                    if let Some(new) = new.filter(|_| !before.is_empty()) {
+                        self.events.publish(AppEvent::lasting_notice(format!(
+                            "LM Studio doesn't offer the thinking setting of {}, so it may think long about simple jobs. Under Models, its role says what helps.",
+                            new.display_name
+                        )));
+                    }
+                    self.events.publish(AppEvent::ModelsUpdated(models));
+                }
+                self.publish_download(item, DownloadStatus::Completed, total, total, None);
+            }
+            Err(err) => {
+                self.publish_download(item, DownloadStatus::Failed, 0, 0, Some(err.to_string()))
+            }
+        }
+    }
+
+    fn fetching(&self) -> std::sync::MutexGuard<'_, Fetching> {
+        self.fetching.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Downloads the active profile's speech-to-text model into Glassroom's models folder.
@@ -1421,6 +1568,14 @@ impl GlassCore {
         Ok(())
     }
 
+    /// The folder with a model's files, to show it in the Finder.
+    pub async fn model_folder(&self, model_id: &str) -> Result<PathBuf> {
+        let models = self.list_models().await?;
+        let model = models.iter().find(|m| m.id == model_id).ok_or_else(|| anyhow!("{model_id} isn't installed"))?;
+        provider::layout::folder_to_show(&model.id, model.size_gb)
+            .ok_or_else(|| anyhow!("LM Studio's folder with the models isn't there"))
+    }
+
     pub async fn get_active_runs(&self) -> Vec<ActiveRunSummary> {
         self.runner.active_runs().await
     }
@@ -1516,7 +1671,11 @@ impl GlassCore {
         self.db.shutdown().await;
         // 3. Stop the audio threads and unload only the models this app loaded
         tokio::join!(self.voice.shutdown_async(), self.unload_owned());
-        // 4. Stop LM Studio if this app started it
+        // 4. Stop LM Studio if this app started it, unless it is fetching a model
+        if !self.fetching().models.is_empty() {
+            tracing::info!("LM Studio stays open, because it is downloading a model");
+            return;
+        }
         let cfg = self.config.read().await.clone();
         self.lifecycle.graceful_shutdown(&cfg).await;
     }
@@ -1704,6 +1863,19 @@ mod tests {
         (model.read_bytes_per_token, model.pile_bytes_per_token, model.one_job) = (0, 0, false);
         model.settle_jobs(3);
         model
+    }
+
+    #[test]
+    fn the_mac_stays_awake_while_a_model_is_fetched() {
+        let mut fetching = Fetching::default();
+        fetching.set("a", true);
+        fetching.set("b", false);
+        assert!(fetching.awake.process().is_some());
+        fetching.set("a", false);
+        assert!(fetching.awake.process().is_none(), "both are paused");
+        fetching.set("b", true);
+        fetching.end("b");
+        assert!(fetching.awake.process().is_none() && fetching.models.contains_key("a"));
     }
 
     #[test]

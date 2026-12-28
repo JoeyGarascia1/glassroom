@@ -292,6 +292,7 @@ pub fn run() {
             commands::rename_chat,
             commands::get_active_runs,
             commands::waits_for,
+            commands::show_model_in_finder,
             commands::set_ui_state,
             commands::voice_start_listening,
             commands::voice_stop_listening,

@@ -110,27 +110,77 @@ impl FlatFile {
     /// True if the line itself has a place where one was taken off the quote found at `at`.
     fn has_own_place(&self, form: &Form, at: usize) -> bool {
         let end = at + form.text.len();
-        let line = self.starts.partition_point(|(start, _)| *start <= at).saturating_sub(1);
-        let before = &self.text[self.starts[line].0..at];
         let next = self.starts.partition_point(|(start, _)| *start < end);
         let line_end = self.starts.get(next).map_or(self.text.len(), |(start, _)| *start);
         let behind = &self.text[end..line_end.max(end)];
         // A lone table line is no place
         let has_number = |text: &str| text.contains(|c: char| c.is_ascii_digit());
-        (form.cut_before && has_number(before) && PLACE_BEFORE.replace(before, "").is_empty())
-            || (form.cut_behind
-                && has_number(behind)
-                && PLACE_BEHIND.find(behind.trim_end()).is_some_and(|m| m.start() == 0))
+        form.cut_behind
+            && has_number(behind)
+            && PLACE_BEHIND.find(behind.trim_end()).is_some_and(|m| m.start() == 0)
+    }
+
+    /// True if the line has a place or number in front where the quote gave a different one, as in
+    /// "404: not found" and "500: not found". The real place of the line in this file is none.
+    fn has_other_place(&self, form: &Form, at: usize) -> bool {
+        let line = self.starts.partition_point(|(start, _)| *start <= at).saturating_sub(1);
+        let (start, number) = self.starts[line];
+        let Some(own) = Place::read(&format!("{} ", self.text[start..at].trim())) else {
+            return false;
+        };
+        form.places.iter().any(|said| match (said, &own) {
+            (Place::InFile(file, _), Place::InFile(..)) => said != &own && !self.is_named(file),
+            (Place::Number(n), Place::Number(m) | Place::Item(m)) => n != m && *n != number,
+            (Place::Item(n), Place::Number(m) | Place::Item(m)) => n != m,
+            _ => false,
+        })
+    }
+
+    fn is_named(&self, file: &str) -> bool {
+        let last = |path: &str| path.rsplit('/').next().unwrap_or(path).to_string();
+        last(file) == last(&self.name)
+    }
+}
+
+/// What stands in front of a line to say where it is from, or which one it is.
+#[derive(Debug, Clone, PartialEq)]
+enum Place {
+    /// `src/main.rs:40:`
+    InFile(String, u32),
+    /// `40:`, `[40]` or `L40:`
+    Number(u32),
+    /// `4.` or `4)`, as in a list
+    Item(u32),
+}
+
+impl Place {
+    /// None if the text is anything else, or more than that.
+    fn read(text: &str) -> Option<Self> {
+        let whole = |pattern: &Regex| pattern.find(text).is_some_and(|m| m.end() == text.len());
+        let numbers = || text.split(|c: char| !c.is_ascii_digit()).filter(|n| !n.is_empty());
+        if whole(&PATH_AND_LINE) {
+            let (file, line) = text.split_once(':')?;
+            let line = line.split(|c: char| !c.is_ascii_digit()).next()?;
+            return Some(Self::InFile(file.trim_start_matches(['(', '[']).to_string(), line.parse().ok()?));
+        }
+        let number = numbers().next()?.parse().ok()?;
+        if whole(&BULLET) {
+            Some(Self::Item(number))
+        } else if whole(&PLACE_BEFORE) || whole(&LINE_NUMBER) {
+            Some(Self::Number(number))
+        } else {
+            None
+        }
     }
 }
 
 /// A quote in one of the forms it may have been meant in.
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 struct Form {
     text: String,
-    /// A place was taken off in front or behind. Where the file has such a thing itself, it is
-    /// part of the text, and the quote gave a different one
-    cut_before: bool,
+    /// What was taken off in front. Where the file has such a thing itself, it is part of the text
+    places: Vec<Place>,
+    /// The same behind: if the file has a place there, the quote gave a different one
     cut_behind: bool,
     /// The plus or minus that was taken off in front, either of a diff or of a list
     sign: Option<char>,
@@ -143,6 +193,22 @@ fn number_goes_on(mut beyond: impl Iterator<Item = char>) -> bool {
         Some('.' | ',') => beyond.next().is_some_and(char::is_numeric),
         next => next.is_some_and(char::is_numeric),
     }
+}
+
+/// Whether the quote found at `at` begins or ends in the middle of a word or number: "successful"
+/// is not a quote of "unsuccessful", nor "5 ms" of "15 ms". Scripts without capitals don't put
+/// spaces between words, so there it can't be told. A word may be cut where the quote says that
+/// something is left out.
+fn is_cut(text: &str, quote: &str, at: usize, goes_on: bool) -> bool {
+    let letter = |c: Option<char>| c.is_some_and(|c| c.is_lowercase() || c.is_uppercase());
+    let digit = |c: Option<char>| c.is_some_and(char::is_numeric);
+    let (first, last) = (quote.chars().next(), quote.chars().next_back());
+    let before = || text[..at].chars().rev();
+    let behind = || text[at + quote.len()..].chars();
+    (letter(first) && letter(before().next()))
+        || (letter(last) && letter(behind().next()) && !goes_on)
+        || (digit(first) && (before().next().is_some_and(char::is_alphanumeric) || number_goes_on(before())))
+        || (digit(last) && number_goes_on(behind()))
 }
 
 struct Line {
@@ -189,19 +255,15 @@ impl Library {
 
     fn find(&self, form: &Form) -> Option<String> {
         let quote = form.text.as_str();
-        let digit = |c: Option<char>| c.is_some_and(|c| c.is_numeric());
-        let (first, last) = (quote.chars().next(), quote.chars().next_back());
+        let first = quote.chars().next();
         self.files.iter().find_map(|file| {
             let mut from = 0;
             while let Some(at) = file.text[from..].find(quote).map(|i| i + from) {
-                let before = || file.text[..at].chars().rev();
-                // "5 ms" is not a quote of "15 ms"
-                let cut = (digit(first)
-                    && (before().next().is_some_and(char::is_alphanumeric) || number_goes_on(before())))
-                    || (digit(last) && number_goes_on(file.text[at + quote.len()..].chars()))
+                let other = is_cut(&file.text, quote, at, false)
                     || file.has_other_sign(form, at)
+                    || file.has_other_place(form, at)
                     || file.has_own_place(form, at);
-                if !cut {
+                if !other {
                     return Some(file.place(at));
                 }
                 from = at + first.map_or(1, char::len_utf8);
@@ -211,20 +273,30 @@ impl Library {
     }
 
     /// A quote with something left out: its parts, one soon after the other.
-    fn find_parts(&self, form: &Form, parts: &[&str]) -> Option<String> {
+    fn find_parts(&self, form: &Form) -> Option<String> {
+        let parts: Vec<&str> = LEFT_OUT.split(&form.text).filter(|part| !part.is_empty()).collect();
+        // Short ones have to be there too, but alone they say nothing
+        if !parts.iter().any(|part| part.chars().count() >= 6) {
+            return None;
+        }
+        let goes_on = |n: usize| n + 1 < parts.len() || LEFT_OUT.find_iter(&form.text).any(|m| m.end() == form.text.len());
         let (first, rest) = parts.split_first()?;
         self.files.iter().find_map(|file| {
             file.text.match_indices(first).find_map(|(at, _)| {
-                if file.has_other_sign(form, at) {
+                if is_cut(&file.text, first, at, goes_on(0))
+                    || file.has_other_sign(form, at)
+                    || file.has_other_place(form, at)
+                {
                     return None;
                 }
                 let mut end = at + first.len();
-                for part in rest {
+                for (n, part) in (1..).zip(rest) {
                     let mut until = (end + 600).min(file.text.len());
                     while !file.text.is_char_boundary(until) {
                         until -= 1;
                     }
-                    end += file.text[end..until].find(part)? + part.len();
+                    let mut there = file.text[end..until].match_indices(part).map(|(i, _)| end + i);
+                    end = there.find(|at| !is_cut(&file.text, part, *at, goes_on(n)))? + part.len();
                 }
                 Some(file.place(at))
             })
@@ -298,7 +370,7 @@ fn common(a: &[char], b: &[char]) -> Vec<usize> {
 
 /// What a quote looks like without what models put around it.
 fn forms(quote: &str) -> Vec<Form> {
-    let mut forms = vec![Form { text: plain(quote), cut_before: false, cut_behind: false, sign: None }];
+    let mut forms = vec![Form { text: plain(quote), places: Vec::new(), cut_behind: false, sign: None }];
     let steps: [&Regex; 9] = [
         &BULLET,
         &AROUND,
@@ -313,10 +385,11 @@ fn forms(quote: &str) -> Vec<Form> {
     for around in steps {
         for form in forms.clone() {
             let text = around.replace_all(&form.text, "").trim().to_string();
+            let off = form.text.strip_suffix(text.as_str()).and_then(Place::read);
             if !forms.iter().any(|known| known.text == text) {
                 forms.push(Form {
                     text,
-                    cut_before: form.cut_before || std::ptr::eq(around, &*PLACE_BEFORE),
+                    places: form.places.iter().cloned().chain(off).collect(),
                     cut_behind: form.cut_behind || std::ptr::eq(around, &*PLACE_BEHIND),
                     sign: form.sign.or_else(|| {
                         let sign = form.text.chars().next().filter(|c| matches!(c, '+' | '-'));
@@ -367,22 +440,21 @@ pub fn check(answer: &str, files: &[Material], asked: &str) -> Option<Quotes> {
 
     let mut result = Quotes::default();
     let (mut more, mut searches) = (0, 0);
-    let mut seen = HashSet::new();
+    let (mut seen, mut wrong) = (HashSet::new(), HashSet::new());
     for (quote, is_marked, fenced) in marked.into_iter().chain(others) {
         let forms = forms(&quote);
-        let Some(shortest) = forms.iter().map(|f| &f.text).min_by_key(|t| t.chars().count()) else {
+        let Some(barest) = forms.iter().min_by_key(|form| form.text.chars().count()) else {
             continue;
         };
-        if !seen.insert(shortest.clone()) {
+        let shortest = &barest.text;
+        // The same words with another sign, number or place are another quote
+        if !seen.insert((shortest.clone(), barest.sign, format!("{:?}", barest.places))) {
             continue;
         }
         let whole = || forms.iter().find_map(|form| library.find(form));
         let in_parts = || {
-            forms.iter().filter(|form| LEFT_OUT.is_match(&form.text)).find_map(|form| {
-                let parts: Vec<&str> =
-                    LEFT_OUT.split(&form.text).filter(|part| part.chars().count() >= 6).collect();
-                library.find_parts(form, &parts)
-            })
+            let mut cut = forms.iter().filter(|form| LEFT_OUT.is_match(&form.text));
+            cut.find_map(|form| library.find_parts(form))
         };
         let looked = if let Some(place) = whole().or_else(in_parts) {
             Looked::Found(place)
@@ -409,6 +481,9 @@ pub fn check(answer: &str, files: &[Material], asked: &str) -> Option<Quotes> {
                 None => continue,
             }
         };
+        if !matches!(looked, Looked::Found(_)) && !wrong.insert(shortest.clone()) && !is_marked {
+            continue;
+        }
         let full = match looked {
             Looked::Found(place) => {
                 if result.in_file.contains(&place) {
@@ -488,6 +563,62 @@ mod tests {
         // The agent sees what the line really says
         let quotes = check("> +    let timeout = 30;", &files, "").unwrap();
         assert_eq!(quotes.differs[0].file_says, "- let timeout = 30;");
+    }
+
+    #[test]
+    fn a_quote_that_says_something_else_is_not_found() {
+        let text = "Failed tests: 1,204 of 9,000\nBuild finished with status: OK\n    let timeout = 30;\nsrc/main.rs:40: error: unused variable x\n404: page not found on server\n3. Delete the old database first\nerror: unsuccessful login for admin\nthe request took far too long to finish\nlet total = a + b; // sum of both sides\nwrote 115 ms late to disk\nзаписал старые данные\n服务器启动失败了请稍后再试一次吧";
+        let files = [Material { path: "/w/a.txt".into(), first_line: 1, text: text.into() }];
+        let found = |quote: &str| check(&format!("> {quote}"), &files, "").unwrap_or_default().in_file;
+        for wrong in [
+            "Failed tests: 1...",
+            "Failed tests: 1 ... of 9,000",
+            "15 ms late ... to disk",
+            "Build finished with status: ... FAIL",
+            "src/lib.rs:12: error: unused variable x",
+            "src/lib.rs:40: error: unused variable x",
+            "src/main.rs:41: error: unused variable x",
+            "500: page not found on server",
+            "[500] page not found on server",
+            "500: page not ... on server",
+            "7. Delete the old database first",
+            "successful login for admin",
+            "...successful login for admin",
+            "error: unsuccessful login for ad",
+        ] {
+            assert_eq!(found(wrong), Vec::<String>::new(), "{wrong}");
+        }
+        for (right, line) in [
+            ("Failed tests: 1,204...", 1),
+            ("Failed tests: ... of 9,000", 1),
+            ("Build finished ... OK", 2),
+            ("src/main.rs:40: error: unused variable x", 4),
+            ("a.txt:4: src/main.rs:40: error: unused variable x", 4),
+            ("a.txt:4: error: unused variable x", 4),
+            ("4: error: unused variable x", 4),
+            ("1. error: unused variable x", 4),
+            ("- error: unused variable x", 4),
+            ("5: page not found on server", 5),
+            ("5: 404: page not found on server", 5),
+            ("404 | page not found on server", 5),
+            ("page not found on server (line 5)", 5),
+            ("- Delete the old database first", 6),
+            ("6: Delete the old database first", 6),
+            ("a.txt:6: Delete the old database first", 6),
+            ("3) Delete the old database first", 6),
+            ("the reques... too long to finish", 8),
+            ("let total = ... b; ... sum of both sides", 9),
+            ("服务器启动失败了请稍后再试", 12),
+        ] {
+            assert_eq!(found(right), [format!("a.txt:{line}")], "{right}");
+        }
+        // Each of two quotes with the same words has a result of its own, in any order
+        let diff = [Material { path: "/w/a.diff".into(), first_line: 1, text: "-    let timeout = 30;".into() }];
+        for answer in ["> -    let timeout = 30;\n> +    let timeout = 30;", "> +    let timeout = 30;\n> -    let timeout = 30;"] {
+            let quotes = check(answer, &diff, "").unwrap();
+            assert_eq!((quotes.in_file.len(), quotes.differs.len()), (1, 1), "{answer}");
+            assert!(quotes.differs[0].said.starts_with('+'));
+        }
     }
 
     #[test]

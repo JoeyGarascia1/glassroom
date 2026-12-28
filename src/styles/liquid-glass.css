@@ -2262,6 +2262,9 @@ select:focus-visible {
   flex-direction: column;
   gap: 4px;
 }
+.md-formula {
+  white-space: pre-wrap;
+}
 .md-hr { border: none; border-top: 1px solid var(--border-hairline); margin: 4px 0; }
 .md-inline-code {
   font-family: var(--font-mono);
@@ -3689,6 +3692,9 @@ select:focus-visible {
   flex-direction: column;
   align-items: stretch;
   gap: 6px;
+}
+.setting-row.stacked > .setting-hint {
+  white-space: normal;
 }
 .setting-text {
   display: flex;

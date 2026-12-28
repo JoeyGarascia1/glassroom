@@ -477,9 +477,13 @@ impl GlassMcpHandler {
         check_size(&text, &files, context_tokens)?;
         // Whether a model thought although it was told not to is known afterwards
         let level = args.reasoning.filter(|l| *l != Reasoning::Off && !model.offers(*l));
-        let level = level.map(|l| {
-            format!("This model has no `{}` level of reasoning, so it worked as usual.", l.as_str())
-        });
+        let level = if model.thinking_hidden && (args.reasoning.is_some() || args.model.as_deref() == Some("bulk")) {
+            Some("LM Studio doesn't offer this model's setting for reasoning, so it reasoned as much as it usually does. Tell the user once: GLASSROOM's Models page says what helps.".to_string())
+        } else {
+            level.map(|l| {
+                format!("This model has no `{}` level of reasoning, so it worked as usual.", l.as_str())
+            })
+        };
         let damage = files.iter().filter_map(AttachedFile::damage);
         let notes: Vec<String> = note.into_iter().chain(level).chain(damage).collect();
         Ok(StartTurnRequest {
@@ -639,6 +643,8 @@ impl GlassMcpHandler {
                 "reasoning": m.supports_reasoning,
                 "reasoning_options": (!m.reasoning_options.is_empty())
                     .then_some(&m.reasoning_options),
+                "reasoning_note": m.thinking_hidden
+                    .then_some("LM Studio doesn't offer this model's setting, so `reasoning` changes nothing"),
                 "tokens_per_second": (m.avg_tok_per_sec > 0.0).then_some(m.avg_tok_per_sec),
                 "fits_in_free_memory": loaded || m.size_gb + kv_gb <= memory.free_for_models_gb,
             }));

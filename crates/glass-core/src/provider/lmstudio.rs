@@ -1,5 +1,5 @@
 use super::answer::{Address, Asking};
-use super::layout::{self, ContextLayout};
+use super::layout;
 use super::{
     ChatStreamRequest, InferenceProvider, LoadProgressUpdate, ModelFamily, ModelInfo, ModelState,
     ProgressStream, Reasoning, StreamBlockReceiver,
@@ -29,7 +29,7 @@ pub struct LmStudioProvider {
     /// What LM Studio reports about each model's reasoning
     reasoning: Mutex<HashMap<String, ReasoningSupport>>,
     /// Context memory read from each model's files, by key and size
-    layouts: Mutex<HashMap<(String, u64), Option<ContextLayout>>>,
+    files: Mutex<HashMap<(String, u64), Option<layout::Installed>>>,
     /// When an answer of each model was last broken off
     broken_off: Arc<Mutex<HashMap<String, Instant>>>,
 }
@@ -60,7 +60,7 @@ impl LmStudioProvider {
             first_token_timeout,
             idle_timeout,
             reasoning: Mutex::new(HashMap::new()),
-            layouts: Mutex::new(HashMap::new()),
+            files: Mutex::new(HashMap::new()),
             broken_off: Arc::default(),
         }
     }
@@ -80,31 +80,34 @@ impl LmStudioProvider {
         &self.base_url
     }
 
-    /// Looks a model's files up once; they don't change while its size stays the same.
-    async fn layout_of(&self, key: &str, size_bytes: u64) -> Option<ContextLayout> {
+    /// Reads a model's files once, and again when its weights are others.
+    async fn files_of(&self, key: &str, size_bytes: u64) -> Option<layout::Installed> {
         let wanted = (key.to_string(), size_bytes);
-        if let Some(known) = self.layouts.lock().ok()?.get(&wanted) {
-            return *known;
-        }
+        let known = self.files.lock().ok()?.get(&wanted).cloned();
         let key = key.to_string();
-        let found = tokio::task::spawn_blocking(move || {
-            let found = layout::of_installed(&key, size_bytes);
-            match &found {
-                Some(l) => tracing::info!("{key} needs {} bytes of context memory per token", l.bytes_per_token),
-                None => tracing::info!("{key} has no readable config.json; estimating its context memory"),
+        let found = tokio::task::spawn_blocking(move || match known {
+            Some(None) => None,
+            Some(Some(files)) if files.is_current() => Some(files),
+            _ => {
+                let found = layout::Installed::find(&key, size_bytes);
+                match found.as_ref().and_then(|files| files.layout) {
+                    Some(l) => tracing::info!("{key} needs {} bytes of context memory per token", l.bytes_per_token),
+                    None => tracing::info!("{key} has no readable config.json; estimating its context memory"),
+                }
+                found
             }
-            found
         })
         .await
         .ok()?;
-        self.layouts.lock().ok()?.insert(wanted, found);
+        self.files.lock().ok()?.insert(wanted, found.clone());
         found
     }
 
     /// See `ContextLayout::one_job`.
     fn takes_one_job(&self, model_id: &str) -> bool {
-        let layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
-        layouts.iter().any(|((key, _), layout)| key == model_id && layout.is_some_and(|l| l.one_job))
+        let files = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        let one_job = |f: &Option<layout::Installed>| f.as_ref()?.layout.map(|l| l.one_job);
+        files.iter().any(|((key, _), found)| key == model_id && one_job(found) == Some(true))
     }
 
     /// Unloads one copy of a model.
@@ -503,18 +506,20 @@ impl InferenceProvider for LmStudioProvider {
             let parallel_jobs = loaded_with("parallel");
 
             let reasoning = ReasoningSupport::parse(item);
-            let supports_reasoning = reasoning.supported || model_starts_in_think(&id);
             let reasoning_options = reasoning.options.clone();
+            let can_think = reasoning.supported || model_starts_in_think(&id);
             if let Ok(mut known) = self.reasoning.lock() {
                 known.insert(id.clone(), reasoning);
             }
             let params_string = item.get("params_string").and_then(Value::as_str);
             // Only MLX models come with a config file
-            let layout = if format.eq_ignore_ascii_case("mlx") {
-                self.layout_of(&id, size_bytes).await
+            let files = if format.eq_ignore_ascii_case("mlx") {
+                self.files_of(&id, size_bytes).await
             } else {
                 None
             };
+            let thinking_hidden =
+                reasoning_options.is_empty() && files.as_ref().is_some_and(|f| f.thinking_switch);
             let supports_tools = item
                 .pointer("/capabilities/trained_for_tool_use")
                 .and_then(Value::as_bool)
@@ -547,8 +552,10 @@ impl InferenceProvider for LmStudioProvider {
                     ttft_history_ms: Vec::new(),
                     tok_history: Vec::new(),
                     supports_tools,
-                    supports_reasoning,
+                    supports_reasoning: can_think || thinking_hidden,
                     reasoning_options,
+                    thinking_hidden,
+                    weights: files.as_ref().and_then(|f| f.weights.clone()),
                     instance_ids,
                     kv_bytes_per_token: 0,
                     kv_fixed_bytes: 0,
@@ -561,7 +568,7 @@ impl InferenceProvider for LmStudioProvider {
                     active_param_ratio: 1.0,
                 }
                 .with_sizing(params_string)
-                .with_layout(layout),
+                .with_layout(files.and_then(|f| f.layout)),
             );
         }
 

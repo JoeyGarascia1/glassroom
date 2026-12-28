@@ -34,19 +34,21 @@ async fn the_model_list_still_has_the_fields_glassroom_reads() {
     assert!(!models.is_empty(), "no models installed");
     for m in &models {
         println!(
-            "{}: {} GB, {} bytes per token, {} fixed, {} to read, {:.1} GB for one job of 65,536 tokens, copies {:?}",
+            "{}: {} GB, {} bytes per token, {} fixed, {} to read, {:.1} GB for one job of 65,536 tokens, copies {:?}, hidden thinking {}, weights {:?}",
             m.id,
             m.size_gb,
             m.kv_bytes_per_token,
             m.kv_fixed_bytes,
             m.read_bytes_per_token,
             m.kv_cache_gb(65_536),
-            m.instance_ids
+            m.instance_ids,
+            m.thinking_hidden,
+            m.weights
         );
         if m.format == "mlx" {
             let listed = raw["models"].as_array().unwrap();
             let row = listed.iter().find(|r| r["key"] == m.id.as_str()).unwrap();
-            let own = layout::of_installed(&m.id, row["size_bytes"].as_u64().unwrap());
+            let own = layout::Installed::find(&m.id, row["size_bytes"].as_u64().unwrap()).and_then(|f| f.layout);
             let own = own.expect("its config.json was not found or not understood");
             assert_eq!(own.bytes_per_token, m.kv_bytes_per_token);
         }

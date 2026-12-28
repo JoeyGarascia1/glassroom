@@ -43,6 +43,7 @@ http://127.0.0.1:8420/mcp
 - **Extra jobs wait in line.** Agents can use all but one of the parallel runs, so one stays free for your own chats. Other jobs start by themselves when a run ends.
 - **Your own answer goes first.** While a model writes an answer for you, new jobs for that model wait, because reading a long file would slow your answer to a crawl. Jobs for other models start meanwhile, and one that is already running goes on. The `note` says so.
 - **Some models take one job at a time.** With two at once, LM Studio would fill the memory. `list_local_models` marks them with `one_job_at_a_time`.
+- **Some models can't be told how much to think.** LM Studio doesn't offer the setting for every model that has one. `list_local_models` says so in `reasoning_note`, and a job that asked for a level gets a note.
 - **Jobs also wait while your Mac is short of memory.** Then agents' jobs run one at a time, or not at all when it is almost out. The job's `note` says so. Your own chats start as always.
 - **After a crash of LM Studio's engine** an agent's job runs once more by itself. The `note` says so.
 

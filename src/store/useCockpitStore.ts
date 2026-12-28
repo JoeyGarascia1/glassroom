@@ -849,12 +849,13 @@ export const useCockpitStore = create<CockpitState>((set, get) => ({
       // The box moves to the open chat right after this and takes its text along
       parkedBoxes: Object.fromEntries(
         unsent
-          .filter(([id]) => savedPrimary || id !== NEW_CHAT)
+          .filter(([id]) => id !== NEW_CHAT)
           .map(([id, draft]) => [id, { draft, files: [], edit: null, model: "" }])
       ),
-      ...(!savedPrimary && {
-        composerDraft: unsent.find(([id]) => id === NEW_CHAT)?.[1] ?? get().composerDraft,
-      }),
+      // Until now it was the box of a new chat, and something may be typed there already
+      composerDraft: [unsent.find(([id]) => id === NEW_CHAT)?.[1] ?? "", get().composerDraft]
+        .filter((text) => text.trim())
+        .join("\n\n"),
       pinnedChatIds: savedPinned,
       pinnedModelIds: Array.isArray(ui.pinnedModelIds) ? (ui.pinnedModelIds as string[]) : null,
       customFolders: savedCustomFolders.length ? savedCustomFolders : DEFAULT_FOLDERS,
@@ -2699,13 +2700,21 @@ useCockpitStore.subscribe((s, before) => {
   ) {
     return;
   }
+  saveUnsentIn(500);
+});
+
+function saveUnsentIn(ms: number) {
   if (savingUnsent !== null) window.clearTimeout(savingUnsent);
   savingUnsent = window.setTimeout(() => {
     savingUnsent = null;
     const unsent = unsentText(useCockpitStore.getState());
+    const before = savedUnsent;
     const now = JSON.stringify(unsent);
-    if (now === savedUnsent) return;
+    if (now === before) return;
     savedUnsent = now;
-    void api.setUiState("unsent", unsent);
-  }, 500);
-});
+    api.setUiState("unsent", unsent).catch(() => {
+      if (savedUnsent === now) savedUnsent = before;
+      if (savingUnsent === null) saveUnsentIn(5000);
+    });
+  }, ms);
+}

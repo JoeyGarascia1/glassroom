@@ -90,6 +90,10 @@ export interface ModelInfo {
   supports_reasoning: boolean;
   /** What LM Studio lets you choose for this model, such as "off" and "on", or levels */
   reasoning_options: string[];
+  /** The model has such a setting, but LM Studio doesn't offer it */
+  thinking_hidden?: boolean;
+  /** Tells versions under the same name apart, if known */
+  weights?: string | null;
   /** One per copy LM Studio holds in memory */
   instance_ids: string[];
   /** Context (KV cache) memory per token, for one chat */
@@ -280,6 +284,8 @@ export interface TestRun {
   error: string | null;
   total_ms: number;
   mark: Mark | null;
+  /** The version of the model that answered, if known */
+  weights?: string | null;
 }
 
 export interface TestSet {

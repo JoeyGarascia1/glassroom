@@ -312,11 +312,8 @@ async fn model_names_resolve_or_list_what_is_installed() {
     let _ = std::fs::remove_dir_all(&r.dir);
 }
 
-#[tokio::test]
-async fn downloads_report_progress_and_completion() {
-    let r = rig(1, true).await;
-    let mut rx = r.core.events.subscribe();
-    let item = ShopModelItem {
+fn new_model() -> ShopModelItem {
+    ShopModelItem {
         id: "lmstudio-community/New-Model".into(),
         display_name: "New Model".into(),
         author: "lmstudio-community".into(),
@@ -335,7 +332,59 @@ async fn downloads_report_progress_and_completion() {
         fits_with: None,
         installed: false,
         gguf_file: Some("Q4_K_M".into()),
+    }
+}
+
+#[tokio::test]
+async fn a_download_is_found_again_after_a_restart() {
+    let r = rig(1, true).await;
+    let key = "download:lmstudio-community/New-Model";
+    let kept = |job: &str| json!({ "item": new_model(), "job": job });
+    let mut rx = r.core.events.subscribe();
+    let mut told = async || {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let AppEvent::Notice { message, .. } = rx.recv().await.unwrap() {
+                    break message;
+                }
+            }
+        })
+        .await
+        .expect("nothing was said about the download")
     };
+    r.core.db.set_ui_state(key, &kept("job_1")).await.unwrap();
+    r.core.resume_downloads().await;
+    assert_eq!(told().await, "New Model has finished downloading.");
+    assert_eq!(*r.fake.download_model.lock().unwrap(), "", "it was followed, not started again");
+    assert!(!r.core.db.get_all_ui_state().await.unwrap().contains_key(key));
+
+    // LM Studio was restarted meanwhile and has forgotten it
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    r.core.db.set_ui_state(key, &kept("job_gone")).await.unwrap();
+    r.core.resume_downloads().await;
+    assert!(told().await.contains("Start it again"));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The button starts it anew, whatever was kept
+    r.core.db.set_ui_state(key, &kept("job_gone")).await.unwrap();
+    r.core.download_shop_model(new_model()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while r.fake.download_model.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let ui = r.core.db.get_all_ui_state().await.unwrap();
+        assert!(ui.get(key).is_none_or(|kept| kept["job"] == "job_1"));
+    })
+    .await
+    .expect("it was not started again");
+    r.server.abort();
+    let _ = std::fs::remove_dir_all(&r.dir);
+}
+
+#[tokio::test]
+async fn downloads_report_progress_and_completion() {
+    let r = rig(1, true).await;
+    let mut rx = r.core.events.subscribe();
+    let item = new_model();
     r.core.download_shop_model(item.clone()).await.unwrap();
     assert!(
         r.core.download_shop_model(item).await.is_err(),

@@ -80,6 +80,9 @@ pub struct TestRun {
     pub error: Option<String>,
     pub total_ms: i64,
     pub mark: Option<Mark>,
+    /// See `ModelInfo::weights`
+    #[serde(default)]
+    pub weights: Option<String>,
 }
 
 impl Database {
@@ -154,6 +157,7 @@ impl Database {
                 error: r.get("error"),
                 total_ms: r.get("total_ms"),
                 mark: Mark::read(r.get("mark")),
+                weights: r.get("weights"),
             };
             runs.entry(run.case_id.clone()).or_default().push(run);
         }
@@ -240,20 +244,23 @@ impl Database {
 
     /// Keeps the answer unless the test was deleted meanwhile. A model that is run again replaces
     /// its earlier answer to the same test, and the same words keep their mark. False if it failed
-    /// and there is an earlier answer: that one stays.
+    /// and there is an earlier answer: that one stays, unless it came from an earlier version.
     pub async fn add_test_run(&self, run: &TestRun) -> Result<bool> {
         let mut tx = self.pool.begin().await?;
-        let before: Option<(String, Option<String>)> = sqlx::query_as(
-            "SELECT answer, mark FROM test_runs WHERE case_id = ? AND model_id = ? AND error IS NULL",
+        let before: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT answer, mark, weights FROM test_runs WHERE case_id = ? AND model_id = ? AND error IS NULL",
         )
         .bind(&run.case_id)
         .bind(&run.model_id)
         .fetch_optional(&mut *tx)
         .await?;
-        if run.error.is_some() && before.is_some() {
+        let same_version = |old: &Option<String>| {
+            old.is_none() || run.weights.is_none() || *old == run.weights
+        };
+        if run.error.is_some() && before.as_ref().is_some_and(|(.., old)| same_version(old)) {
             return Ok(false);
         }
-        let kept = before.filter(|(answer, _)| same(answer, &run.answer));
+        let kept = before.filter(|(answer, ..)| same(answer, &run.answer));
         let mark = run.mark.or_else(|| Mark::read(kept?.1));
         sqlx::query("DELETE FROM test_runs WHERE case_id = ? AND model_id = ?")
             .bind(&run.case_id)
@@ -262,8 +269,8 @@ impl Database {
             .await?;
         sqlx::query(
             r#"
-            INSERT INTO test_runs (id, case_id, created_at, model_id, reasoning, answer, error, total_ms, mark)
-            SELECT ?, id, ?, ?, ?, ?, ?, ?, ? FROM test_cases WHERE id = ?
+            INSERT INTO test_runs (id, case_id, created_at, model_id, reasoning, answer, error, total_ms, mark, weights)
+            SELECT ?, id, ?, ?, ?, ?, ?, ?, ?, ? FROM test_cases WHERE id = ?
             "#,
         )
         .bind(&run.id)
@@ -274,6 +281,7 @@ impl Database {
         .bind(&run.error)
         .bind(run.total_ms)
         .bind(mark.map(Mark::as_str))
+        .bind(&run.weights)
         .bind(&run.case_id)
         .execute(&mut *tx)
         .await?;
@@ -288,5 +296,60 @@ impl Database {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_new_version_does_not_inherit_the_old_answer() {
+        let dir = std::env::temp_dir().join(format!("glassroom_versions_{}", uuid::Uuid::new_v4()));
+        let db = Database::connect(&dir.join("glassroom.db")).await.unwrap();
+        db.add_test(&TestCase {
+            id: "job".into(),
+            created_at: String::new(),
+            origin: "me".into(),
+            task: "Capital of France?".into(),
+            context: None,
+            files: Vec::new(),
+            file_labels: Vec::new(),
+            model_id: None,
+            reasoning: None,
+            answer: "Paris".into(),
+            expected: None,
+            for_training: false,
+            runs: Vec::new(),
+        })
+        .await
+        .unwrap();
+        let run = |id: &str, weights: Option<&str>, error: Option<&str>| TestRun {
+            id: id.into(),
+            case_id: "job".into(),
+            created_at: String::new(),
+            model_id: "my-tune".into(),
+            reasoning: None,
+            answer: if error.is_some() { "" } else { "It is Paris" }.into(),
+            error: error.map(Into::into),
+            total_ms: 1,
+            mark: None,
+            weights: weights.map(Into::into),
+        };
+        let now = async || db.list_tests().await.unwrap().remove(0).runs.remove(0);
+
+        assert!(db.add_test_run(&run("1", Some("v1"), None)).await.unwrap());
+        db.mark_test_run("1", Some(Mark::Right)).await.unwrap();
+        // The same version failed this time: its answer stays
+        assert!(!db.add_test_run(&run("2", Some("v1"), Some("too long"))).await.unwrap());
+        assert_eq!((now().await.id.as_str(), now().await.mark), ("1", Some(Mark::Right)));
+        // So it is where the version can't be told
+        assert!(!db.add_test_run(&run("3", None, Some("too long"))).await.unwrap());
+        // A new version that fails has no answer, whatever the old one said
+        assert!(db.add_test_run(&run("4", Some("v2"), Some("too long"))).await.unwrap());
+        let failed = now().await;
+        assert_eq!((failed.id.as_str(), failed.mark, failed.weights.as_deref()), ("4", None, Some("v2")));
+        db.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

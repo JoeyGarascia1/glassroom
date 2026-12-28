@@ -385,6 +385,11 @@ export const ModelsView: React.FC = () => {
                           </span>
                         </div>
                       )}
+                      {dl?.status === "paused" && (
+                        <div className="setting-hint">
+                          Paused in LM Studio. Open its list of downloads to go on.
+                        </div>
+                      )}
                       {dl?.status === "failed" && (
                         <div className="setting-hint error">{dl.error ?? "Download failed"}</div>
                       )}

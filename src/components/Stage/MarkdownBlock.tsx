@@ -92,8 +92,9 @@ function renderInline(text: string): React.ReactNode[] {
   const tokens: React.ReactNode[] = [];
   const regex =
     // A star only marks emphasis when it touches text on the inside and not on the outside, so
-    // `a * b * c` and `2*3*4` stay as written. So do formulas, whose stars mean something else
-    /(`[^`]+`|\\[*_$`]|\$\$[^$]+\$\$|\$(?=[^\s$])[^$]*(?<=[^\s$])\$(?!\d)|\\\(.+?\\\)|\\\[.+?\\\]|\[[^\]\n]+\]\((?:[^()\s]|\([^()\s]*\))+\)|https?:\/\/[^\s<>`*|]+|\*\*(?=\S)(?:[^*]|\*(?!\*))+?(?<=\S)\*\*|(?<![\w*])\*(?=[^\s*])[^*]*(?<=[^\s*])\*(?![\w*]))/g;
+    // `a * b * c` and `2*3*4` stay as written. So do formulas, whose stars mean something else.
+    // `$HOME`, prices, and code or links between two dollar signs make no formula
+    /(`[^`]+`|\\[*_$`]|\$\$[^$]+\$\$|\$\$\n[^$]*$|\$(?=[^\s$])(?:(?!\*\*|\]\()[^$`])*(?<=[^\s$])\$(?!\w)|\\\([\s\S]{1,2000}?\\\)|\\\[[\s\S]{1,2000}?\\\]|\\\[\n[\s\S]*$|\[[^\]\n]+\]\((?:[^()\s]|\([^()\s]*\))+\)|https?:\/\/[^\s<>`*|]+|\*\*(?=\S)(?:[^*]|\*(?!\*))+?(?<=\S)\*\*|(?<![\w*])\*(?=[^\s*])[^*]*(?<=[^\s*])\*(?![\w*]))/g;
   let lastIndex = 0;
   let match: RegExpExecArray | null;
   let key = 0;
@@ -104,7 +105,15 @@ function renderInline(text: string): React.ReactNode[] {
     }
     const raw = match[0];
     if (raw.startsWith("$") || raw.startsWith("\\(") || raw.startsWith("\\[")) {
-      tokens.push(raw);
+      tokens.push(
+        raw.includes("\n") ? (
+          <span key={key++} className="md-formula">
+            {raw}
+          </span>
+        ) : (
+          raw
+        )
+      );
     } else if (raw.startsWith("\\")) {
       tokens.push(raw.slice(1));
     } else if (raw.startsWith("`")) {
@@ -148,6 +157,27 @@ function renderInline(text: string): React.ReactNode[] {
     tokens.push(text.slice(lastIndex));
   }
   return tokens;
+}
+
+/** Puts the lines of a formula that begins on a line of its own together, so that none of them is
+ *  taken for a list or a quote. One that is still being written counts, too. */
+function joinFormulas(lines: string[]): string[] {
+  const joined: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const open = lines[i].trim();
+    const close = open === "$$" ? "$$" : open === "\\[" ? "\\]" : null;
+    if (close) {
+      let end = i + 1;
+      while (end < lines.length && lines[end].trim() && !lines[end].trim().endsWith(close)) end++;
+      if (end >= lines.length || lines[end].trim()) {
+        joined.push([lines[i].trimEnd(), ...lines.slice(i + 1, end + 1).map((l) => l.trim())].join("\n"));
+        i = end;
+        continue;
+      }
+    }
+    joined.push(lines[i]);
+  }
+  return joined;
 }
 
 interface ListItem {
@@ -250,7 +280,8 @@ export const MarkdownPiece: React.FC<MarkdownBlockProps> = React.memo(({ content
   const parts: React.ReactNode[] = [];
   let key = 0;
 
-  const pushProse = (lines: string[]) => {
+  const pushProse = (written: string[]) => {
+    const lines = joinFormulas(written);
     let list: ListItem[] = [];
 
     const flushLists = () => {

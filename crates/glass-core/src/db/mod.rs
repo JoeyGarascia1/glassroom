@@ -19,7 +19,7 @@ use tokio::task::AbortHandle;
 const SCHEMA_SQL: &str = include_str!("schema.sql");
 
 /// Raise this with every migration, so a backup is made first.
-const SCHEMA_VERSION: i64 = 9;
+const SCHEMA_VERSION: i64 = 10;
 
 /// What an answer says that was cut off because the app stopped.
 pub const INTERRUPTED: &str = "GLASSROOM closed before this answer was finished.";
@@ -364,6 +364,12 @@ impl Database {
             .execute(&pool)
             .await?;
             sqlx::query("PRAGMA user_version = 9").execute(&pool).await?;
+        }
+
+        if user_version < 10 {
+            // Which version of a model gave an answer
+            add_column(&pool, "test_runs", "weights").await?;
+            sqlx::query("PRAGMA user_version = 10").execute(&pool).await?;
         }
 
         // Clean up any legacy FTS5 triggers/tables left by an earlier v9 dev build so they never
@@ -1107,6 +1113,11 @@ impl Database {
             }
         }
         Ok(out)
+    }
+
+    pub async fn forget_ui_state(&self, key: &str) -> Result<()> {
+        sqlx::query("DELETE FROM ui_state WHERE key = ?").bind(key).execute(&self.pool).await?;
+        Ok(())
     }
 
     pub async fn set_ui_state(&self, key: &str, value: &serde_json::Value) -> Result<()> {

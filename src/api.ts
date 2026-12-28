@@ -295,6 +295,10 @@ export const api = {
     return invoke<ActiveRunSummary[]>("get_active_runs");
   },
 
+  async showModelInFinder(modelId: string): Promise<void> {
+    await invoke("show_model_in_finder", { modelId });
+  },
+
   async waitsFor(chatId: string): Promise<WaitsFor | null> {
     if (!isTauriRuntime()) return null;
     return invoke<WaitsFor | null>("waits_for", { chatId });
