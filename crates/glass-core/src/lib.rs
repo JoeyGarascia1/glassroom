@@ -1066,9 +1066,10 @@ impl GlassCore {
         newest: bool,
     ) -> Result<Vec<shop::ShopModelItem>> {
         let mut items = shop::search_model_shop(source, query, newest).await?;
-        shop::read_layouts(&items).await;
+        shop::read_details(&items).await;
         let cfg = self.config.read().await.clone();
         for item in &mut items {
+            shop::add_details(item);
             size_up(item, &cfg);
         }
         Ok(items)
@@ -1082,6 +1083,14 @@ impl GlassCore {
         }
         let cfg = self.config.read().await.clone();
         let core = Arc::clone(self);
+        // Only a warning: macOS may clear space by itself, and the size can be an estimate
+        let free = provider::layout::free_disk_gb().filter(|_| cfg.provider_mode == ProviderMode::Live);
+        if let Some(free) = free.filter(|free| *free < item.estimated_size_gb) {
+            self.events.publish(AppEvent::lasting_notice(format!(
+                "{} takes {:.1} GB, and the disk has {free:.1} GB free. The download may stop halfway.",
+                item.display_name, item.estimated_size_gb
+            )));
+        }
         self.publish_download(&item, DownloadStatus::Downloading, 0, 0, None);
         tokio::spawn(async move {
             let result = match cfg.provider_mode {
@@ -1150,9 +1159,13 @@ impl GlassCore {
             .timeout(std::time::Duration::from_secs(30))
             .build()?;
         // The API takes a catalog ID or a full Hugging Face link; shop items are Hugging Face repos
+        let mut request = serde_json::json!({ "model": item.url });
+        if let Some(file) = &item.gguf_file {
+            request["quantization"] = file.as_str().into();
+        }
         let resp = client
             .post(format!("{base}/api/v1/models/download"))
-            .json(&serde_json::json!({ "model": item.url }))
+            .json(&request)
             .send()
             .await
             .map_err(|e| anyhow!("LM Studio is not reachable: {e}"))?;

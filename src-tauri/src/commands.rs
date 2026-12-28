@@ -11,6 +11,7 @@ use glass_core::events::{AppEvent, DroppedFile};
 use glass_core::files::{self, AttachedFile};
 use glass_core::forward::forward_events;
 use glass_core::provider::ModelInfo;
+use glass_core::runner::admission::WaitsFor;
 use glass_core::runner::{ActiveRunSummary, StartTurnRequest, StartedTurn};
 use glass_core::shop::ShopModelItem;
 use glass_core::telemetry::{sample_memory_async, MemoryBreakdown, MemorySnapshot};
@@ -559,6 +560,15 @@ pub async fn get_active_runs(
     state: State<'_, TauriAppState>,
 ) -> Result<Vec<ActiveRunSummary>, String> {
     Ok(state.core.get_active_runs().await)
+}
+
+/// What the run waiting in this chat waits for
+#[tauri::command]
+pub async fn waits_for(
+    state: State<'_, TauriAppState>,
+    chat_id: String,
+) -> Result<Option<WaitsFor>, String> {
+    Ok(state.core.runner.waits_for(&chat_id).await)
 }
 
 #[tauri::command]

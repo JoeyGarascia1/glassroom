@@ -10,7 +10,7 @@ use crate::provider::{
     RunStats, StreamBlock, lmstudio::{is_silence, timed_out},
 };
 use crate::quotes::{self, Material, Quotes};
-use admission::{Admission, MemoryState, Permit};
+use admission::{Admission, MemoryState, Permit, WaitsFor};
 use saver::Saver;
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
@@ -306,7 +306,7 @@ impl JobRecord {
             short_of_memory: queue_position
                 .map(|_| admission.memory())
                 .filter(|m| *m != MemoryState::Enough),
-            waits_for_user: self.ticket.is_some_and(|t| admission.waits_for_person(t)),
+            waits_for_user: self.ticket.and_then(|t| admission.waits_for(t)) == Some(WaitsFor::Person),
             reading_pct: self.reading_pct,
             created_at: Some(self.created_at.clone()),
             user_followup: None,
@@ -398,6 +398,13 @@ impl StreamRunner {
     /// Jobs agents may run at once, and how many would start right away.
     pub fn agent_slots(&self) -> (usize, usize) {
         self.admission.agent_slots()
+    }
+
+    /// Why the run in this chat hasn't started yet. None if none waits there.
+    pub async fn waits_for(&self, chat_id: &str) -> Option<WaitsFor> {
+        let jobs = self.jobs.read().await;
+        let mut tickets = jobs.values().filter(|j| j.chat_id == chat_id).filter_map(|j| j.ticket);
+        tickets.find_map(|ticket| self.admission.waits_for(ticket))
     }
 
     pub async fn get_job_status(&self, job_id: &str) -> Option<JobStatusSnapshot> {
@@ -1539,7 +1546,7 @@ pub fn check_fits(text: &str, context_tokens: u32) -> Result<()> {
     let (tokens, limit) = (estimate_tokens(text), input_limit(context_tokens));
     if tokens > limit {
         return Err(anyhow!(
-            "This message is about {tokens} tokens. The model runs with a context of {context_tokens}, which leaves room for {limit} and the answer. Shorten it, split it up, or raise the context length in Settings and load the model again."
+            "This message is about {tokens} tokens. The model runs with a context of {context_tokens}, which leaves room for {limit} and the answer. Shorten it, split it up, or have the user load the model again with a longer context, on the Models page."
         ));
     }
     Ok(())

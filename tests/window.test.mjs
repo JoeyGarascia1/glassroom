@@ -7,6 +7,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { build } from "esbuild";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 
 const calls = [];
 let answers = {};
@@ -23,8 +25,12 @@ globalThis.window = {
   innerWidth: 1000,
   innerHeight: 500,
   setTimeout: (run, ms) => setTimeout(run, Math.min(ms, 1)).unref(),
+  clearTimeout: (timer) => clearTimeout(timer),
 };
-globalThis.document = { hasFocus: () => true };
+globalThis.document = {
+  hasFocus: () => true,
+  documentElement: { setAttribute: () => {}, style: { setProperty: () => {} } },
+};
 
 const dir = mkdtempSync(join(tmpdir(), "glassroom-window-"));
 const out = join(dir, "store.mjs");
@@ -60,10 +66,33 @@ const helper = async (name) => {
   });
   return import(pathToFileURL(outfile));
 };
+/** The store as a newly opened window has it, for the test of the start */
+const { useCockpitStore: opened } = await import(`${pathToFileURL(out)}?opened`);
 const { explainFailure } = await helper("failure");
 const { elapsed } = await helper("time");
 const { codePieces } = await helper("codePieces");
 const { verdict, winsNeeded } = await helper("verdict");
+const { MarkdownBlock } = await (async () => {
+  const outfile = join(dir, "markdown.mjs");
+  await build({
+    entryPoints: [fileURLToPath(new URL("../src/components/Stage/MarkdownBlock.tsx", import.meta.url))],
+    bundle: true,
+    platform: "node",
+    format: "esm",
+    outfile,
+    jsx: "automatic",
+    // Found from the project, not from the folder this is built in
+    plugins: [
+      {
+        name: "react",
+        setup(b) {
+          b.onResolve({ filter: /^react(\/|$)/ }, ({ path }) => ({ path: import.meta.resolve(path), external: true }));
+        },
+      },
+    ],
+  });
+  return import(pathToFileURL(outfile));
+})();
 rmSync(dir, { recursive: true });
 const fresh = store.getState();
 
@@ -538,7 +567,7 @@ test("a loaded model can get another context, and keeps the old one if that is t
   limit = 140_000;
   await s().reloadModel("one", 262144);
   assert.deepEqual([s().models[0].state, s().models[0].active_context_length], ["loaded", 131072]);
-  assert.match(s().toastMessage, /99 GB/);
+  assert.match(s().notices.at(-1).message, /99 GB/);
   assert.equal(s().selectedModelId, "one");
 });
 
@@ -807,6 +836,93 @@ test("a winner needs more than luck", () => {
   assert.equal(say(jobs(6, "right", "wrong")), "A is better than B: 6 jobs to 0.");
   assert.match(say(jobs(9, "wrong", "right", "high")), /thought different amounts/);
   assert.match(say(jobs(6, "right", "wrong"), ["never tested", undefined]), /^A is better/);
+});
+
+test("who fails jobs the other can do isn't better", () => {
+  const right = (id) => ({ model_id: id, mark: "right", error: null, reasoning: null });
+  const wrong = (id) => ({ ...right(id), mark: "wrong" });
+  const failed = (id) => ({ ...right(id), mark: null, error: "too long" });
+  const jobs = (many, a, b) => Array.from({ length: many }, () => ({ runs: [a, b] }));
+  const say = (cases) => verdict(cases, "b", ["a"], (id) => id.toUpperCase());
+  assert.equal(
+    say([...jobs(6, wrong("a"), right("b")), ...jobs(14, right("a"), failed("b"))]),
+    "no clear winner yet between B and A: 6 jobs to 0. B failed 14 jobs that A got right."
+  );
+  assert.equal(
+    say([...jobs(9, wrong("a"), right("b")), ...jobs(1, right("a"), failed("b"))]),
+    "B is better than A: 9 jobs to 0. B failed 1 job that A got right."
+  );
+  // A failure is no point for the other one
+  assert.match(say([...jobs(5, right("a"), wrong("b")), ...jobs(9, right("a"), failed("b"))]), /^no clear/);
+  const high = { ...right("b"), reasoning: "high" };
+  assert.match(say([...jobs(6, wrong("a"), right("b")), ...jobs(2, right("a"), high)]), /2 jobs left out/);
+});
+
+test("answers keep their quotes together and their formulas whole", () => {
+  const html = (content) => renderToStaticMarkup(createElement(MarkdownBlock, { content }));
+  const quote = html("> first line\n> second *line*\n>\n> - a point\n\nafter");
+  assert.equal(quote.match(/<blockquote/g).length, 1, quote);
+  assert.match(quote, /<em>line<\/em>.*<li.*a point.*<\/blockquote>.*after/s);
+  assert.equal(html("> one\n\ntext\n\n> two").match(/<blockquote/g).length, 2);
+  for (const formula of ["$a^*$ and $b^*$", "$$x^* + y^*$$", "\\(a^*b^*\\)"]) {
+    const shown = html(`So ${formula} are best`);
+    assert.ok(shown.includes(`So ${formula} are best`), shown);
+  }
+  assert.match(html("\\*args and *this*"), /\*args and <em>this<\/em>/);
+  assert.match(html("from $5 to $10, *not* more"), /from \$5 to \$10, <em>not<\/em> more/);
+  assert.match(html("`a\\*b` and **bold**"), /<code[^>]*>a\\\*b<\/code> and <strong>bold/);
+});
+
+test("text that wasn't sent is back after a restart, and nothing goes out by itself", async () => {
+  store.setState({ initialized: true, primaryChatId: "A", composerChatId: "A" });
+  type("for A");
+  await s().openChat("B");
+  type("for B");
+  store.setState({
+    waitingMessages: { B: { text: "waiting for B", files: [file("f")], model: "one", reasoning: null } },
+  });
+  await settled();
+  const kept = calls.filter(([name, key]) => name === "setUiState" && key === "unsent").at(-1)[2];
+  assert.deepEqual(kept, { A: "for A", B: "waiting for B\n\nfor B" });
+
+  answers = {
+    ...answers,
+    getBootstrapState: () => ({
+      models: [], chats: ["B", "A"].map((id) => chat(id)), config: { profiles: {} },
+      ui_state: { primaryChatId: "B", unsent: { ...kept, gone: "x", "": "for a new one" } },
+    }),
+  };
+  await opened.getState().bootstrap();
+  await settled();
+  assert.equal(opened.getState().composerDraft, "waiting for B\n\nfor B");
+  assert.equal(opened.getState().parkedBoxes.A.draft, "for A");
+  assert.equal(opened.getState().parkedBoxes[""].draft, "for a new one");
+  assert.equal(opened.getState().parkedBoxes.gone, undefined, "its chat was deleted");
+  assert.deepEqual(opened.getState().waitingMessages, {});
+  assert.equal(sent().length, 0);
+});
+
+test("a refused model stays explained, and a search asks again after a while", async () => {
+  answers.loadModel = () => Promise.reject("It would fit with 2 chats.");
+  answers.listModels = () => s().models;
+  store.setState({ models: s().models.map((m) => ({ ...m, state: "unloaded" })) });
+  assert.equal(await s().toggleModelLoaded("one"), false);
+  assert.match(s().notices.at(-1).message, /would fit with 2 chats/);
+
+  answers.searchChats = () => [];
+  const asked = () => calls.filter(([name]) => name === "searchChats").length;
+  const now = Date.now;
+  s().setSearchQuery("zebra");
+  await settled();
+  s().setSearchQuery("zebras");
+  await settled();
+  assert.equal(asked(), 1, "nothing has zebra, so nothing has zebras");
+  Date.now = () => now() + 6000;
+  s().setSearchQuery("zebras run");
+  await settled();
+  Date.now = now;
+  assert.equal(asked(), 2);
+  s().setSearchQuery("");
 });
 
 test("a folder can have any name", () => {

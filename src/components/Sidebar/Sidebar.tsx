@@ -220,7 +220,10 @@ export const Sidebar: React.FC = () => {
         if (window.matchMedia(COMPACT_QUERY).matches) {
           useCockpitStore.getState().setSidebarOpen(true);
         }
-        window.requestAnimationFrame(() => searchRef.current?.focus());
+        window.requestAnimationFrame(() => {
+          searchRef.current?.focus();
+          searchRef.current?.select();
+        });
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -375,6 +378,7 @@ export const Sidebar: React.FC = () => {
         key={c.id}
         role="button"
         tabIndex={0}
+        aria-current={isSelected ? "true" : undefined}
         className={`chat-row ${isSelected ? "active" : ""} ${opts?.inDualGroup ? "in-dual" : ""}`}
         onClick={() => void openChat(c.id, { keepSplit: opts?.inDualGroup })}
         onKeyDown={onActivate(() => void openChat(c.id, { keepSplit: opts?.inDualGroup }))}
@@ -691,8 +695,14 @@ export const Sidebar: React.FC = () => {
             placeholder="Search all chats and models..."
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key !== "Escape" || !searchQuery || e.nativeEvent.isComposing) return;
+              // Nothing else that Escape would close or stop
+              e.preventDefault();
+              setSearchQuery("");
+            }}
           />
-          <span className="kbd-chip sidebar-search-kbd">⌘K</span>
+          <span className="kbd-chip sidebar-search-kbd">{searchQuery ? "esc" : "⌘K"}</span>
         </div>
 
         {/* Scrollable Middle Region */}

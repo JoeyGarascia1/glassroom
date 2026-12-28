@@ -92,8 +92,8 @@ function renderInline(text: string): React.ReactNode[] {
   const tokens: React.ReactNode[] = [];
   const regex =
     // A star only marks emphasis when it touches text on the inside and not on the outside, so
-    // `a * b * c` and `2*3*4` stay as written
-    /(`[^`]+`|\[[^\]\n]+\]\((?:[^()\s]|\([^()\s]*\))+\)|https?:\/\/[^\s<>`*|]+|\*\*(?=\S)(?:[^*]|\*(?!\*))+?(?<=\S)\*\*|(?<![\w*])\*(?=[^\s*])[^*]*(?<=[^\s*])\*(?![\w*]))/g;
+    // `a * b * c` and `2*3*4` stay as written. So do formulas, whose stars mean something else
+    /(`[^`]+`|\\[*_$`]|\$\$[^$]+\$\$|\$(?=[^\s$])[^$]*(?<=[^\s$])\$(?!\d)|\\\(.+?\\\)|\\\[.+?\\\]|\[[^\]\n]+\]\((?:[^()\s]|\([^()\s]*\))+\)|https?:\/\/[^\s<>`*|]+|\*\*(?=\S)(?:[^*]|\*(?!\*))+?(?<=\S)\*\*|(?<![\w*])\*(?=[^\s*])[^*]*(?<=[^\s*])\*(?![\w*]))/g;
   let lastIndex = 0;
   let match: RegExpExecArray | null;
   let key = 0;
@@ -103,7 +103,11 @@ function renderInline(text: string): React.ReactNode[] {
       tokens.push(text.slice(lastIndex, match.index));
     }
     const raw = match[0];
-    if (raw.startsWith("`")) {
+    if (raw.startsWith("$") || raw.startsWith("\\(") || raw.startsWith("\\[")) {
+      tokens.push(raw);
+    } else if (raw.startsWith("\\")) {
+      tokens.push(raw.slice(1));
+    } else if (raw.startsWith("`")) {
       tokens.push(
         <code key={key++} className="md-inline-code">
           {raw.slice(1, -1)}
@@ -339,9 +343,12 @@ export const MarkdownPiece: React.FC<MarkdownBlockProps> = React.memo(({ content
           </Tag>
         );
       } else if (line.startsWith(">")) {
+        const quote: string[] = [];
+        for (; lines[i]?.startsWith(">"); i++) quote.push(lines[i].replace(/^>\s?/, ""));
+        i--;
         parts.push(
           <blockquote key={key++} className="md-quote">
-            {renderInline(line.replace(/^>\s?/, ""))}
+            <MarkdownPiece content={quote.join("\n")} />
           </blockquote>
         );
       } else {

@@ -46,10 +46,28 @@ pub struct ShopModelItem {
     pub fits_with: Option<String>,
     #[serde(default)]
     pub installed: bool,
+    /// Which of several GGUF files is meant, so LM Studio takes the one shown here
+    #[serde(default)]
+    pub gguf_file: Option<String>,
 }
 
-/// What a model's published `config.json` says: its layout and its longest context.
-type Published = (Option<ContextLayout>, Option<u32>);
+/// What Hugging Face says about one model beyond the list.
+#[derive(Clone, Default)]
+struct Published {
+    layout: Option<ContextLayout>,
+    longest_context: Option<u32>,
+    gguf: Option<GgufFile>,
+}
+
+/// The file of a GGUF repository that is shown and downloaded.
+#[derive(Debug, Clone, PartialEq)]
+struct GgufFile {
+    quantization: String,
+    /// With all its parts and the file for pictures
+    size_gb: f64,
+    /// There are others, so LM Studio has to be told
+    one_of_several: bool,
+}
 
 /// Kept until the app closes, because a published model hardly ever changes.
 static PUBLISHED: LazyLock<Mutex<HashMap<String, Published>>> = LazyLock::new(Mutex::default);
@@ -62,36 +80,95 @@ fn client() -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder().timeout(Duration::from_secs(8)).user_agent("GLASSROOM/0.1").build()
 }
 
-/// Asks for the `config.json` of every MLX model in the list. Whichever isn't there after three
-/// seconds is estimated from the model's name, as for an installed model without one.
-pub async fn read_layouts(items: &[ShopModelItem]) {
+/// Asks for the `config.json` of every MLX model in the list and for the files of every GGUF one.
+/// Whichever isn't there after three seconds is estimated from the model's name, as for an installed
+/// model without one.
+pub async fn read_details(items: &[ShopModelItem]) {
     let Ok(client) = client() else { return };
-    let unknown: Vec<String> = {
+    let unknown: Vec<(String, bool)> = {
         let known = published();
-        let mlx = items.iter().filter(|item| item.format == "mlx" && !known.contains_key(&item.id));
-        mlx.map(|item| item.id.clone()).collect()
+        let new = items.iter().filter(|item| !known.contains_key(&item.id));
+        new.map(|item| (item.id.clone(), item.format == "gguf")).collect()
     };
-    let asking = futures::stream::iter(unknown).for_each_concurrent(12, |id| {
+    let asking = futures::stream::iter(unknown).for_each_concurrent(12, |(id, gguf)| {
         let client = &client;
         async move {
-            let url = format!("{HUGGING_FACE}/{id}/raw/main/config.json");
+            let url = if gguf {
+                format!("{HUGGING_FACE}/api/models/{id}/tree/main")
+            } else {
+                format!("{HUGGING_FACE}/{id}/raw/main/config.json")
+            };
             let Ok(answer) = client.get(url).send().await else { return };
             if !answer.status().is_success() {
                 return;
             }
-            if let Ok(config) = answer.json::<Value>().await {
-                published().insert(id, layout::of_config(&config));
+            if let Ok(answer) = answer.json::<Value>().await {
+                let details = if gguf {
+                    Published { gguf: gguf_file(&answer), ..Default::default() }
+                } else {
+                    let (layout, longest_context) = layout::of_config(&answer);
+                    Published { layout, longest_context, gguf: None }
+                };
+                published().insert(id, details);
             }
         }
     });
     let _ = tokio::time::timeout(Duration::from_secs(3), asking).await;
 }
 
+/// Which file of a GGUF repository LM Studio should take: the usual kind, or the only one there is.
+fn gguf_file(files: &Value) -> Option<GgufFile> {
+    let (mut models, mut eyes) = (Vec::<(String, u64)>::new(), Vec::new());
+    for file in files.as_array()? {
+        let (Some(path), Some(size)) = (file["path"].as_str(), file["size"].as_u64()) else { continue };
+        let Some(name) = path.strip_suffix(".gguf") else { continue };
+        if name.to_lowercase().contains("mmproj") {
+            eyes.push(size);
+            continue;
+        }
+        let name = layout::gguf_part(path).map_or(name, |(model, _)| model);
+        match models.iter_mut().find(|(known, _)| known == name) {
+            Some((_, total)) => *total += size,
+            None => models.push((name.to_string(), size)),
+        }
+    }
+    let one_of_several = models.len() > 1;
+    let usual = |name: &str| name.to_uppercase().ends_with(USUAL_GGUF);
+    let (name, size) = models.into_iter().find(|(name, _)| !one_of_several || usual(name))?;
+    Some(GgufFile {
+        quantization: if usual(&name) {
+            USUAL_GGUF.to_string()
+        } else {
+            name.rsplit('-').next().unwrap_or_default().to_uppercase()
+        },
+        size_gb: (size + eyes.into_iter().min().unwrap_or(0)) as f64 / 1024f64.powi(3),
+        one_of_several,
+    })
+}
+
+/// Fills in what `read_details` found out. The list gives the size of a GGUF repository's first
+/// file, which often isn't the one LM Studio takes.
+pub fn add_details(item: &mut ShopModelItem) {
+    if item.format != "gguf" {
+        return;
+    }
+    let Some(file) = published().get(&item.id).and_then(|known| known.gguf.clone()) else {
+        item.size_is_exact = false;
+        return;
+    };
+    let label = format!("GGUF {}", file.quantization);
+    item.summary = item.summary.replace(&item.quantization, &label);
+    item.quantization = label;
+    item.estimated_size_gb = ((file.size_gb * 10.0).round() / 10.0).max(0.1);
+    item.size_is_exact = true;
+    item.gguf_file = file.one_of_several.then_some(file.quantization);
+}
+
 /// The model as it would be here once it is downloaded.
 pub fn as_installed(item: &ShopModelItem) -> ModelInfo {
-    let (layout, longest) = published().get(&item.id).copied().unwrap_or_default();
-    let mut model = shop_item_to_model_info(item).with_layout(layout);
-    model.max_context_length = longest.unwrap_or(model.max_context_length);
+    let known = published().get(&item.id).cloned().unwrap_or_default();
+    let mut model = shop_item_to_model_info(item).with_layout(known.layout);
+    model.max_context_length = known.longest_context.unwrap_or(model.max_context_length);
     model
 }
 
@@ -171,6 +248,7 @@ fn parse(model: &Value, source: &str) -> Option<ShopModelItem> {
         needed_gb: 0.0,
         fits_with: None,
         installed: false,
+        gguf_file: None,
         id,
     })
 }
@@ -235,6 +313,9 @@ fn infer_family(lower: &str) -> ModelFamily {
     }
 }
 
+/// Of several GGUF files, the usual choice between size and quality.
+const USUAL_GGUF: &str = "Q4_K_M";
+
 /// Bits per weight in a name: `4bit`, `6-bit`, `2.5bit`, `Q8_0`, `oQ4e`.
 static BITS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:^|[^0-9.])(\d(?:\.\d)?)[-_ ]?bit|(?:^|[^a-z])o?q(\d(?:\.\d)?)").expect("a fixed pattern")
@@ -250,7 +331,7 @@ fn quantization(name: &str, format: &str) -> String {
     match bits(name) {
         Some(bits) => format!("{} {bits}-bit", format.to_uppercase()),
         // LM Studio takes this one of several files
-        None if format == "gguf" => "GGUF Q4_K_M".to_string(),
+        None if format == "gguf" => format!("GGUF {USUAL_GGUF}"),
         None if ["bf16", "fp16", "-f16"].iter().any(|kind| lower.contains(kind)) => "16-bit".to_string(),
         None => "MLX".to_string(),
     }
@@ -285,6 +366,32 @@ fn clean_title(repo_name: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_gguf_size_belongs_to_the_file_that_is_downloaded() {
+        let file = |path: &str, size: u64| json!({"path": path, "size": size, "type": "file"});
+        const GB: u64 = 1 << 30;
+        let several = json!([
+            file("README.md", 5), file("M-Q3_K_L.gguf", 13 * GB), file("M-Q4_K_M.gguf", 17 * GB),
+            file("M-Q8_0.gguf", 30 * GB), file("mmproj-M-f16.gguf", GB),
+        ]);
+        let found = gguf_file(&several).unwrap();
+        assert_eq!((found.quantization.as_str(), found.size_gb, found.one_of_several), ("Q4_K_M", 18.0, true));
+        // The only one, in two parts
+        let parts = json!([file("O-MXFP4-00001-of-00002.gguf", 37 * GB), file("O-MXFP4-00002-of-00002.gguf", 22 * GB)]);
+        let found = gguf_file(&parts).unwrap();
+        assert_eq!((found.quantization.as_str(), found.size_gb, found.one_of_several), ("MXFP4", 59.0, false));
+        // Nobody knows which of these LM Studio takes
+        assert_eq!(gguf_file(&json!([file("M-Q6_K.gguf", GB), file("M-Q8_0.gguf", GB)])), None);
+
+        let list = json!({"id": "x/A-Test-GGUF", "gguf": {"total": 1, "totalFileSize": 13 * GB}});
+        let mut item = parse(&list, "x").unwrap();
+        add_details(&mut item);
+        assert!(!item.size_is_exact, "the size of some file");
+        published().insert(item.id.clone(), Published { gguf: gguf_file(&several), ..Default::default() });
+        add_details(&mut item);
+        assert_eq!((item.estimated_size_gb, item.size_is_exact, item.gguf_file.as_deref()), (18.0, true, Some("Q4_K_M")));
+    }
 
     #[test]
     fn asks_only_for_what_a_list_has() {
@@ -352,11 +459,20 @@ mod tests {
                 let found = search_model_shop(source, Some("qwen"), newest).await.unwrap();
                 let exact = found.iter().filter(|m| m.size_is_exact).count();
                 assert!(found.len() > 5 && exact * 3 > found.len(), "{source}: {exact} of {}", found.len());
-                read_layouts(&found).await;
+                read_details(&found).await;
                 let mlx: Vec<_> = found.iter().filter(|m| m.format == "mlx").map(as_installed).collect();
                 let known = mlx.iter().filter(|m| m.layout_known).count();
                 assert!(known * 2 >= mlx.len(), "{source}: the layout of {known} of {}", mlx.len());
             }
         }
+        // Its list names the size of the smaller Q3_K_L file, 13.6 GB
+        let mut found = search_model_shop("lmstudio-community", Some("Qwen3-30B-A3B-GGUF"), false).await.unwrap();
+        read_details(&found).await;
+        found.iter_mut().for_each(add_details);
+        let item = found.iter().find(|m| m.id == "lmstudio-community/Qwen3-30B-A3B-GGUF").unwrap();
+        assert_eq!((item.estimated_size_gb, item.gguf_file.as_deref()), (17.4, Some("Q4_K_M")));
+        let gguf: Vec<_> = found.iter().filter(|m| m.format == "gguf").collect();
+        let exact = gguf.iter().filter(|m| m.size_is_exact).count();
+        println!("LOOK {exact} of {} GGUF sizes known", gguf.len());
     }
 }

@@ -30,7 +30,7 @@ const KINDS: [RegExp, string, string][] = [
   [
     /^This message is about|whole context|too long|model.s context|context (length|window)/i,
     "This is more than the model can take in at once.",
-    "Send less in a new chat, or raise “How much a chat can hold” in Settings.",
+    "Send less in a new chat, or load the model with a longer context: under Models, click it and move the slider.",
   ],
   [
     /broke off|stream error|stream closed/i,

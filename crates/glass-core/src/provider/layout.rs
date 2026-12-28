@@ -4,6 +4,7 @@
 //! `sizing` are far off for models that keep only some of their layers in full. MLX models have the
 //! file next to their weights; a GGUF model has none and keeps the size class.
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// Context memory of one job: what every token adds, and what is there however long it gets.
@@ -58,18 +59,45 @@ pub fn is_installed(repository: &str, size_bytes: Option<u64>) -> bool {
     models_dir().is_some_and(|models| has_files(&models, repository, size_bytes))
 }
 
+/// `model-00001-of-00002.gguf` is a part of `model`, which has two.
+pub fn gguf_part(file: &str) -> Option<(&str, u32)> {
+    let (start, of) = file.strip_suffix(".gguf")?.rsplit_once("-of-")?;
+    let (model, part) = start.rsplit_once('-')?;
+    part.parse::<u32>().ok()?;
+    Some((model, of.parse().ok()?))
+}
+
+/// Free space on the disk with LM Studio's models, in GB. macOS may be able to clear more.
+pub fn free_disk_gb() -> Option<f64> {
+    let models = models_dir()?;
+    let there = models.ancestors().find(|folder| folder.exists())?;
+    let path = std::ffi::CString::new(there.as_os_str().as_encoded_bytes()).ok()?;
+    let mut disk = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: `path` ends with a zero byte, and `disk` is only read once the call has filled it
+    let disk = unsafe { (libc::statfs(path.as_ptr(), disk.as_mut_ptr()) == 0).then(|| disk.assume_init())? };
+    Some(disk.f_bavail as f64 * disk.f_bsize as f64 / 1024f64.powi(3))
+}
+
 fn has_files(models: &Path, repository: &str, size_bytes: Option<u64>) -> bool {
     let files = std::fs::read_dir(models.join(repository)).into_iter().flatten().flatten();
     let (mut mlx, mut gguf) = (0, false);
+    // How many parts of each model are there, and how many it should have
+    let mut parts: HashMap<String, (u32, u32)> = HashMap::new();
     for file in files {
         let name = file.file_name().to_string_lossy().to_lowercase();
         if name.ends_with(".safetensors") {
             mlx += std::fs::metadata(file.path()).map_or(0, |m| m.len());
         }
-        gguf |= name.ends_with(".gguf") && !name.contains("mmproj");
+        if name.ends_with(".gguf") && !name.contains("mmproj") {
+            match gguf_part(&name) {
+                Some((model, of)) => parts.entry(model.to_string()).or_insert((0, of)).0 += 1,
+                None => gguf = true,
+            }
+        }
     }
     // A download that was broken off has only some of the weights. A GGUF repository offers several
     // files, of which LM Studio takes one
+    gguf |= parts.values().any(|(there, of)| there >= of);
     gguf || (mlx > 0 && size_bytes.is_none_or(|whole| mlx >= whole / 100 * 95))
 }
 
@@ -352,6 +380,13 @@ mod tests {
         assert!(!has_files(&root, "someone/Model-GGUF", Some(10_000)), "only its eyes");
         std::fs::write(gguf.join("Model-Q4_K_M.gguf"), "x").unwrap();
         assert!(has_files(&root, "someone/Model-GGUF", Some(10_000)));
+
+        let large = root.join("someone/Large-GGUF");
+        std::fs::create_dir_all(&large).unwrap();
+        std::fs::write(large.join("Large-Q4_K_M-00001-of-00002.gguf"), "x").unwrap();
+        assert!(!has_files(&root, "someone/Large-GGUF", None), "the second part is missing");
+        std::fs::write(large.join("Large-Q4_K_M-00002-of-00002.gguf"), "x").unwrap();
+        assert!(has_files(&root, "someone/Large-GGUF", None));
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -47,6 +47,18 @@ pub struct Admission {
     state: Mutex<State>,
 }
 
+/// What a waiting run waits for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WaitsFor {
+    /// The model is writing an answer for the person
+    Person,
+    Memory,
+    /// The model takes one job at a time
+    Model,
+    Slot,
+}
+
 struct State {
     max: usize,
     running: usize,
@@ -345,11 +357,20 @@ impl Admission {
             .map(|at| at + 1)
     }
 
-    /// Whether a waiting job could start if its model weren't writing an answer for the person.
-    pub fn waits_for_person(&self, ticket: u64) -> bool {
+    /// What keeps a waiting run from starting. None once it has started.
+    pub fn waits_for(&self, ticket: u64) -> Option<WaitsFor> {
         let s = self.lock();
-        let job = s.waiting.iter().find(|w| w.ticket == ticket);
-        s.free_for_agents() > 0 && job.is_some_and(|w| s.person_first(&w.run))
+        let run = &s.waiting.iter().find(|w| w.ticket == ticket)?.run;
+        let room = if run.agent { s.free_for_agents() > 0 } else { s.running < s.max };
+        Some(if room && s.person_first(run) {
+            WaitsFor::Person
+        } else if run.agent && s.memory != MemoryState::Enough {
+            WaitsFor::Memory
+        } else if run.one_job && s.taken.contains(&run.model) {
+            WaitsFor::Model
+        } else {
+            WaitsFor::Slot
+        })
     }
 
     /// For agents: how many jobs they may run at once, and how many would start right away.
@@ -483,20 +504,20 @@ mod tests {
         assert!(before.ticket().is_none() && mine.ticket().is_none() && also_mine.ticket().is_none());
         let mut held = a.admit(None, true, "main").unwrap();
         let ticket = held.ticket().unwrap();
-        assert!(a.waits_for_person(ticket));
+        assert_eq!(a.waits_for(ticket), Some(WaitsFor::Person));
 
         // Another model takes jobs, also from behind in the line
         let other = a.admit(None, true, "bulk").unwrap();
         assert!(other.ticket().is_none());
-        assert!(!a.waits_for_person(ticket), "now it waits for a slot as well");
+        assert_eq!(a.waits_for(ticket), Some(WaitsFor::Slot), "now it waits for a slot as well");
         drop(other);
 
         // Until the last of the person's answers is done
         drop(mine);
-        assert!(a.waits_for_person(ticket));
+        assert_eq!(a.waits_for(ticket), Some(WaitsFor::Person));
         drop(also_mine);
         held.ready().await;
-        assert!(held.ticket().is_none() && !a.waits_for_person(ticket));
+        assert!(held.ticket().is_none() && a.waits_for(ticket).is_none());
         // The person never waits for an agent's job
         assert!(a.admit(None, false, "main").unwrap().ticket().is_none());
     }

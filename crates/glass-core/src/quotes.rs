@@ -99,6 +99,14 @@ impl FlatFile {
         format!("{}:{}", self.name, self.starts[n.saturating_sub(1)].1)
     }
 
+    /// True if the line starts with another sign than the quote found at `at`: in a diff, `+` and `-`
+    /// are the whole difference.
+    fn has_other_sign(&self, form: &Form, at: usize) -> bool {
+        let line = self.starts.partition_point(|(start, _)| *start <= at).saturating_sub(1);
+        let before = self.text[self.starts[line].0..at].trim();
+        form.sign.is_some_and(|sign| matches!(before, "+" | "-") && !before.starts_with(sign))
+    }
+
     /// True if the line itself has a place where one was taken off the quote found at `at`.
     fn has_own_place(&self, form: &Form, at: usize) -> bool {
         let end = at + form.text.len();
@@ -124,6 +132,17 @@ struct Form {
     /// part of the text, and the quote gave a different one
     cut_before: bool,
     cut_behind: bool,
+    /// The plus or minus that was taken off in front, either of a diff or of a list
+    sign: Option<char>,
+}
+
+/// Whether a number at the edge of a quote goes on beyond it. `beyond` starts at the quote: "1" is
+/// not a quote of "1,204", nor "3.1" of "3.1.9".
+fn number_goes_on(mut beyond: impl Iterator<Item = char>) -> bool {
+    match beyond.next() {
+        Some('.' | ',') => beyond.next().is_some_and(char::is_numeric),
+        next => next.is_some_and(char::is_numeric),
+    }
 }
 
 struct Line {
@@ -175,11 +194,12 @@ impl Library {
         self.files.iter().find_map(|file| {
             let mut from = 0;
             while let Some(at) = file.text[from..].find(quote).map(|i| i + from) {
-                let before = file.text[..at].chars().next_back();
-                let after = file.text[at + quote.len()..].chars().next();
+                let before = || file.text[..at].chars().rev();
                 // "5 ms" is not a quote of "15 ms"
-                let cut = (digit(first) && before.is_some_and(char::is_alphanumeric))
-                    || (digit(last) && digit(after))
+                let cut = (digit(first)
+                    && (before().next().is_some_and(char::is_alphanumeric) || number_goes_on(before())))
+                    || (digit(last) && number_goes_on(file.text[at + quote.len()..].chars()))
+                    || file.has_other_sign(form, at)
                     || file.has_own_place(form, at);
                 if !cut {
                     return Some(file.place(at));
@@ -191,10 +211,13 @@ impl Library {
     }
 
     /// A quote with something left out: its parts, one soon after the other.
-    fn find_parts(&self, parts: &[&str]) -> Option<String> {
+    fn find_parts(&self, form: &Form, parts: &[&str]) -> Option<String> {
         let (first, rest) = parts.split_first()?;
         self.files.iter().find_map(|file| {
             file.text.match_indices(first).find_map(|(at, _)| {
+                if file.has_other_sign(form, at) {
+                    return None;
+                }
                 let mut end = at + first.len();
                 for part in rest {
                     let mut until = (end + 600).min(file.text.len());
@@ -275,7 +298,7 @@ fn common(a: &[char], b: &[char]) -> Vec<usize> {
 
 /// What a quote looks like without what models put around it.
 fn forms(quote: &str) -> Vec<Form> {
-    let mut forms = vec![Form { text: plain(quote), cut_before: false, cut_behind: false }];
+    let mut forms = vec![Form { text: plain(quote), cut_before: false, cut_behind: false, sign: None }];
     let steps: [&Regex; 9] = [
         &BULLET,
         &AROUND,
@@ -295,6 +318,10 @@ fn forms(quote: &str) -> Vec<Form> {
                     text,
                     cut_before: form.cut_before || std::ptr::eq(around, &*PLACE_BEFORE),
                     cut_behind: form.cut_behind || std::ptr::eq(around, &*PLACE_BEHIND),
+                    sign: form.sign.or_else(|| {
+                        let sign = form.text.chars().next().filter(|c| matches!(c, '+' | '-'));
+                        sign.filter(|_| std::ptr::eq(around, &*BULLET))
+                    }),
                 });
             }
         }
@@ -354,7 +381,7 @@ pub fn check(answer: &str, files: &[Material], asked: &str) -> Option<Quotes> {
             forms.iter().filter(|form| LEFT_OUT.is_match(&form.text)).find_map(|form| {
                 let parts: Vec<&str> =
                     LEFT_OUT.split(&form.text).filter(|part| part.chars().count() >= 6).collect();
-                library.find_parts(&parts)
+                library.find_parts(form, &parts)
             })
         };
         let looked = if let Some(place) = whole().or_else(in_parts) {
@@ -426,6 +453,41 @@ mod tests {
 
     fn checked(answer: &str) -> Quotes {
         check(answer, &log(), "Why did it fail? Quote \"the build broke on Monday\".").unwrap_or_default()
+    }
+
+    #[test]
+    fn a_wrong_sign_or_half_a_number_is_not_a_quote() {
+        let text = "-    let timeout = 30;\n+    let retries = 5;\nFailed tests: 1,204 of 9,000\nversion 3.1.9 is here. It took 60, then more";
+        let files = [Material { path: "/w/a.diff".into(), first_line: 1, text: text.into() }];
+        let found = |quote: &str| {
+            let quotes = check(&format!("> {quote}"), &files, "").unwrap_or_default();
+            quotes.in_file.first().cloned()
+        };
+        for wrong in [
+            "+    let timeout = 30;",
+            "+ let timeout … 30;",
+            "-    let retries = 5;",
+            "Failed tests: 1",
+            "204 of 9,000",
+            "here is version 3.1",
+        ] {
+            assert_eq!(found(wrong), None, "{wrong}");
+        }
+        for (right, place) in [
+            ("-    let timeout = 30;", "a.diff:1"),
+            ("* let timeout = 30;", "a.diff:1"),
+            ("let timeout = 30;", "a.diff:1"),
+            ("- let timeout … 30;", "a.diff:1"),
+            ("+ let retries = 5;", "a.diff:2"),
+            ("- Failed tests: 1,204 of 9,000", "a.diff:3"),
+            ("version 3.1.9 is here.", "a.diff:4"),
+            ("is here. It took 60", "a.diff:4"),
+        ] {
+            assert_eq!(found(right).as_deref(), Some(place), "{right}");
+        }
+        // The agent sees what the line really says
+        let quotes = check("> +    let timeout = 30;", &files, "").unwrap();
+        assert_eq!(quotes.differs[0].file_says, "- let timeout = 30;");
     }
 
     #[test]

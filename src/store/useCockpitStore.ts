@@ -312,6 +312,20 @@ function withoutChat(s: CockpitState, chatId: string): Partial<CockpitState> {
   };
 }
 
+/** What was typed and not sent, by chat. Only text: files are read again when they are attached. */
+function unsentText(s: CockpitState): Record<string, string> {
+  const box = boxChat(s);
+  const typed: Record<string, string> = {};
+  for (const [id, parked] of Object.entries(s.parkedBoxes)) {
+    typed[id] = parked.edit ? parked.edit.draftBefore : parked.draft;
+  }
+  typed[box ?? NEW_CHAT] = s.composerEdit ? s.composerEdit.draftBefore : s.composerDraft;
+  for (const [id, waiting] of Object.entries(s.waitingMessages)) {
+    typed[id] = [waiting.text, typed[id] ?? ""].filter((t) => t.trim()).join("\n\n");
+  }
+  return Object.fromEntries(Object.entries(typed).filter(([, text]) => text.trim()));
+}
+
 type OpenChats = Pick<CockpitState, "primaryChatId" | "secondaryChatId" | "composerChatId">;
 
 /** Two chats side by side, each with its own place to type */
@@ -645,6 +659,7 @@ let chatSearchReqId = 0;
 let searching = false;
 /** A text no chat has. Then none has a longer one with it either */
 let foundNowhere = "";
+let foundNowhereAt = 0;
 let bootstrapStarted = false;
 let configSaves: Promise<unknown> = Promise.resolve();
 let dismissedAutoSplitKey: string | null = null;
@@ -791,6 +806,11 @@ export const useCockpitStore = create<CockpitState>((set, get) => ({
       ...(ui.glass as Partial<GlassSettings> | undefined),
     };
     void applyGlass(savedGlass);
+    // Back in the message boxes, also what was waiting to be sent. Nothing goes out by itself
+    const unsent = Object.entries((ui.unsent ?? {}) as Record<string, string>).filter(
+      ([, text]) => typeof text === "string" && text.trim()
+    );
+    savedUnsent = JSON.stringify(ui.unsent ?? {});
     const savedClarity =
       typeof ui.clarity === "number" && ui.clarity >= 0 && ui.clarity <= 100
         ? ui.clarity
@@ -826,6 +846,15 @@ export const useCockpitStore = create<CockpitState>((set, get) => ({
       splitRatio: savedRatio,
       primaryChatId: savedPrimary,
       secondaryChatId: savedSecondary,
+      // The box moves to the open chat right after this and takes its text along
+      parkedBoxes: Object.fromEntries(
+        unsent
+          .filter(([id]) => savedPrimary || id !== NEW_CHAT)
+          .map(([id, draft]) => [id, { draft, files: [], edit: null, model: "" }])
+      ),
+      ...(!savedPrimary && {
+        composerDraft: unsent.find(([id]) => id === NEW_CHAT)?.[1] ?? get().composerDraft,
+      }),
       pinnedChatIds: savedPinned,
       pinnedModelIds: Array.isArray(ui.pinnedModelIds) ? (ui.pinnedModelIds as string[]) : null,
       customFolders: savedCustomFolders.length ? savedCustomFolders : DEFAULT_FOLDERS,
@@ -840,7 +869,8 @@ export const useCockpitStore = create<CockpitState>((set, get) => ({
     // Open and pinned chats can be older than the first page. Only drop one the backend says is
     // gone; a failed request proves nothing.
     const onFirstPage = new Set(state.chats.map((c) => c.id));
-    const wanted = [savedPrimary, savedSecondary, ...savedPinned.filter((id) => !onFirstPage.has(id))];
+    const elsewhere = [...savedPinned, ...unsent.map(([id]) => id)].filter((id) => !onFirstPage.has(id));
+    const wanted = [savedPrimary, savedSecondary, ...elsewhere];
     for (const id of new Set(wanted)) {
       if (!id) continue;
       get()
@@ -990,7 +1020,8 @@ export const useCockpitStore = create<CockpitState>((set, get) => ({
       }
       return true;
     } catch (err) {
-      get().showToast(String(err));
+      // It says what would help, and that takes longer to read than a passing message stays
+      set((s) => ({ notices: addNotice(s.notices, String(err)) }));
       await get().refreshModels();
       return false;
     }
@@ -1127,9 +1158,14 @@ export const useCockpitStore = create<CockpitState>((set, get) => ({
       try {
         for (let query = get().searchQuery.trim(); query; query = get().searchQuery.trim()) {
           const asked = chatSearchReqId;
-          const hopeless = foundNowhere !== "" && query.includes(foundNowhere);
+          const hopeless =
+            foundNowhere !== "" && query.includes(foundNowhere) && Date.now() - foundNowhereAt < 5000;
           const found = hopeless ? [] : await api.searchChats(query).catch(() => null);
-          if (found && !found.length && !hopeless) foundNowhere = query;
+          if (found && !found.length && !hopeless) {
+            foundNowhere = query;
+            // Only while typing goes on: a new answer may have it
+            foundNowhereAt = Date.now();
+          }
           if (asked !== chatSearchReqId) continue;
           if (found) set({ searchResults: found });
           return;
@@ -2647,3 +2683,29 @@ function applyStreamBlock(
     telemetryPatch,
   };
 }
+
+/** What the database has of the texts below, so that nothing is saved twice */
+let savedUnsent = "{}";
+let savingUnsent: number | null = null;
+
+// Text that wasn't sent outlives the app, saved shortly after the last key
+useCockpitStore.subscribe((s, before) => {
+  if (
+    !s.initialized ||
+    (s.composerDraft === before.composerDraft &&
+      s.composerEdit === before.composerEdit &&
+      s.parkedBoxes === before.parkedBoxes &&
+      s.waitingMessages === before.waitingMessages)
+  ) {
+    return;
+  }
+  if (savingUnsent !== null) window.clearTimeout(savingUnsent);
+  savingUnsent = window.setTimeout(() => {
+    savingUnsent = null;
+    const unsent = unsentText(useCockpitStore.getState());
+    const now = JSON.stringify(unsent);
+    if (now === savedUnsent) return;
+    savedUnsent = now;
+    void api.setUiState("unsent", unsent);
+  }, 500);
+});

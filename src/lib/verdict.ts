@@ -31,8 +31,12 @@ export function verdict(
   const other = others.find((id) => id && judged.has(id)) ?? most;
   if (!other) return null;
 
-  let [won, lost, same, unlike] = [0, 0, 0, 0];
+  let [won, lost, same, unlike, mineFailed, theirsFailed] = [0, 0, 0, 0, 0, 0];
   for (const { runs } of cases) {
+    const failed = (id: string) => runs.some((r) => r.model_id === id && r.error && !r.mark);
+    const right = (id: string) => runs.some((r) => r.model_id === id && r.mark === "right");
+    if (failed(model) && right(other)) mineFailed += 1;
+    if (failed(other) && right(model)) theirsFailed += 1;
     const [mine, theirs] = [model, other].map((id) => runs.find((r) => r.model_id === id && r.mark));
     if (!mine || !theirs) continue;
     if (mine.reasoning !== theirs.reasoning) unlike += 1;
@@ -46,13 +50,23 @@ export function verdict(
       ? `${a} and ${b} thought different amounts, so they can't be compared. Run both with the same choice.`
       : null;
   }
-  const needed = winsNeeded(won + lost) ?? Infinity;
+  // A failure says nothing about the answers, so it is no point for the other one. But who fails
+  // jobs that the other can do isn't better either
+  const enough = (wins: number, against: number) => wins >= (winsNeeded(wins + against) ?? Infinity);
   const jobs = (wins: number, losses: number) => `${wins} ${wins === 1 ? "job" : "jobs"} to ${losses}`;
   const said =
-    won >= needed
+    enough(won, lost + mineFailed)
       ? `${a} is better than ${b}: ${jobs(won, lost)}`
-      : lost >= needed
+      : enough(lost, won + theirsFailed)
         ? `${b} is better than ${a}: ${jobs(lost, won)}`
         : `no clear winner yet between ${a} and ${b}: ${jobs(won, lost)}`;
-  return `${said}${same > 0 ? `, and ${same} the same` : ""}.`;
+  const count = (n: number) => `${n} ${n === 1 ? "job" : "jobs"}`;
+  return [
+    `${said}${same > 0 ? `, and ${same} the same` : ""}.`,
+    mineFailed > 0 && `${a} failed ${count(mineFailed)} that ${b} got right.`,
+    theirsFailed > 0 && `${b} failed ${count(theirsFailed)} that ${a} got right.`,
+    unlike > 0 && `${count(unlike)} left out, because the two thought different amounts.`,
+  ]
+    .filter(Boolean)
+    .join(" ");
 }

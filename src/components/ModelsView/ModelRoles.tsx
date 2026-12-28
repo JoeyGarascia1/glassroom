@@ -89,13 +89,14 @@ export const ModelRoles: React.FC = () => {
                 className="setting-input"
                 aria-label={label}
                 value={now?.model ?? ""}
-                onChange={(e) =>
-                  use(
-                    e.target.value
-                      ? { model: e.target.value, reasoning: null, context_length: null }
-                      : null
-                  )
-                }
+                onChange={(e) => {
+                  const id = e.target.value;
+                  // The work stays the same, so the context does too, if the new model can take it
+                  const most = models.find((m) => m.id === id)?.max_context_length ?? 0;
+                  const context = now?.context_length ?? null;
+                  const context_length = context !== null && context <= most ? context : null;
+                  use(id ? { model: id, reasoning: null, context_length } : null);
+                }}
               >
                 <option value="">{none}</option>
                 {now && !model && <option value={now.model}>{now.model} (not installed)</option>}

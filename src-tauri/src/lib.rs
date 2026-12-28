@@ -291,6 +291,7 @@ pub fn run() {
             commands::update_chat_folder,
             commands::rename_chat,
             commands::get_active_runs,
+            commands::waits_for,
             commands::set_ui_state,
             commands::voice_start_listening,
             commands::voice_stop_listening,

@@ -97,6 +97,7 @@ async fn chat() -> impl IntoResponse {
 
 async fn download(State(f): State<Arc<Fake>>, Json(b): Json<Value>) -> Json<Value> {
     *f.download_model.lock().unwrap() = b["model"].as_str().unwrap().to_string();
+    assert_eq!(b["quantization"], "Q4_K_M", "the file that was shown");
     Json(json!({ "job_id": "job_1", "status": "downloading", "total_size_bytes": 1000 }))
 }
 
@@ -333,6 +334,7 @@ async fn downloads_report_progress_and_completion() {
         needed_gb: 0.0,
         fits_with: None,
         installed: false,
+        gguf_file: Some("Q4_K_M".into()),
     };
     r.core.download_shop_model(item.clone()).await.unwrap();
     assert!(

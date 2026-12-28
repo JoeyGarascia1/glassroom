@@ -22,6 +22,7 @@ import type {
   VoiceDirectorSnapshot,
   VoiceInteraction,
   WorkspaceDiffSummary,
+  WaitsFor,
 } from "./types";
 
 const isTauriRuntime = () =>
@@ -292,6 +293,11 @@ export const api = {
   async getActiveRuns(): Promise<ActiveRunSummary[]> {
     if (!isTauriRuntime()) return [];
     return invoke<ActiveRunSummary[]>("get_active_runs");
+  },
+
+  async waitsFor(chatId: string): Promise<WaitsFor | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke<WaitsFor | null>("waits_for", { chatId });
   },
 
   async setUiState(key: string, value: unknown): Promise<void> {

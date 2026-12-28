@@ -12,6 +12,7 @@ import type {
   MessageBlockRecord,
   MessageRecord,
   WorkspaceDiffSummary,
+  WaitsFor,
 } from "../../types";
 import {
   IconChevronRight,
@@ -21,6 +22,7 @@ import {
   IconStop,
   IconSwap,
 } from "../Icons";
+import { api } from "../../api";
 import { explainFailure } from "../../lib/failure";
 import { readingPlace, readingPlaces, scrollToPlace } from "../../lib/readingPlace";
 import { Clock } from "../Clock";
@@ -629,21 +631,25 @@ export const StreamPane: React.FC<StreamPaneProps> = React.memo(({ chatId, isSpl
     el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
   };
 
-  // Agents' tasks wait while the Mac is short of memory. Mock mode invents its pressure
-  const shortOfMemory = useCockpitStore(
-    (s) => !!s.memory && !s.memory.is_mock_budget && s.memory.pressure_level !== "nominal"
-  );
-  // Some models take one chat at a time, see `ModelInfo.one_job`. And no agent's task starts on a
-  // model that is writing the user's own answer
-  const modelBusy = useCockpitStore((s) => {
-    const own = s.chats.find((c) => c.id === chatId);
-    if (own?.status !== "queued") return null;
-    const others = s.chats.filter(
-      (c) => c.id !== chatId && c.model_id === own.model_id && isLiveStatus(c.status)
-    );
-    if (own.origin !== "me" && others.some((c) => c.origin === "me")) return "yours";
-    return others.length > 0 && s.models.find((m) => m.id === own.model_id)?.one_job ? "other" : null;
-  });
+  // Only the engine knows why a run waits, and that can change while it does
+  const inLine = (chatSummary ?? detail?.chat)?.status === "queued";
+  const [waitsFor, setWaitsFor] = useState<WaitsFor | null>(null);
+  useEffect(() => {
+    if (!inLine) return;
+    let over = false;
+    const ask = () =>
+      void api
+        .waitsFor(chatId)
+        .then((reason) => !over && setWaitsFor(reason))
+        .catch(() => {});
+    ask();
+    const again = window.setInterval(ask, 2000);
+    return () => {
+      over = true;
+      window.clearInterval(again);
+      setWaitsFor(null);
+    };
+  }, [inLine, chatId]);
   // The list entry follows every status event; the copy inside `detail` can be older
   const chat = chatSummary ?? detail?.chat;
   if (!chat) {
@@ -668,13 +674,12 @@ export const StreamPane: React.FC<StreamPaneProps> = React.memo(({ chatId, isSpl
   const waitingLabel = reading
     ? `Reading${telemetry.evalPct ? ` (${Math.round(telemetry.evalPct)}%)` : ""}`
     : queued
-      ? shortOfMemory
-        ? "Waiting until more memory is free"
-        : modelBusy === "yours"
-          ? `Waiting until your own answer from ${modelName} is done`
-          : modelBusy
-            ? `Waiting for the other chat with ${modelName}`
-            : "Waiting for a free slot"
+      ? {
+          person: `Waiting until your own answer from ${modelName} is done`,
+          memory: "Waiting until more memory is free",
+          model: `Waiting for the other chat with ${modelName}`,
+          slot: "Waiting for a free slot",
+        }[waitsFor ?? "slot"]
       : model?.state === "loading"
         ? `Loading ${modelName} into memory`
         : `Preparing ${modelName}`;

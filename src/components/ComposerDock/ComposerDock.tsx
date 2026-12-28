@@ -94,6 +94,7 @@ export const ComposerDock: React.FC<{ inPage?: boolean }> = ({ inPage }) => {
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const anchorRef = useRef<HTMLDivElement | null>(null);
+  const pickerButtonRef = useRef<HTMLButtonElement | null>(null);
   const dockRef = useRef<HTMLFormElement | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
   const activeModel = models.find((m) => m.id === selectedModelId);
@@ -180,10 +181,28 @@ export const ComposerDock: React.FC<{ inPage?: boolean }> = ({ inPage }) => {
   useEffect(() => {
     if (!modelPickerOpen) return;
     // Before anything else hears of it: Escape would also stop the answer
+    const entries = () => [
+      ...(anchorRef.current?.querySelectorAll<HTMLButtonElement>(".composer-model-picker button") ?? []),
+    ];
+    (entries().find((b) => b.classList.contains("selected")) ?? entries()[0])?.focus();
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      e.stopPropagation();
-      setModelPickerOpen(false);
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setModelPickerOpen(false);
+        pickerButtonRef.current?.focus();
+        return;
+      }
+      if (e.key === "Tab") {
+        setModelPickerOpen(false);
+        pickerButtonRef.current?.focus();
+        return;
+      }
+      const all = entries();
+      const at = all.indexOf(document.activeElement as HTMLButtonElement);
+      const to = { ArrowDown: at + 1, ArrowUp: at < 0 ? -1 : at - 1, Home: 0, End: -1 }[e.key];
+      if (to === undefined) return;
+      e.preventDefault();
+      all.at(to % all.length)?.focus();
     };
     const onPointerDown = (e: PointerEvent) => {
       if (!anchorRef.current?.contains(e.target as Node)) setModelPickerOpen(false);
@@ -272,6 +291,7 @@ export const ComposerDock: React.FC<{ inPage?: boolean }> = ({ inPage }) => {
                 onClick={() => {
                   setSelectedModelId(m.id);
                   setModelPickerOpen(false);
+                  textareaRef.current?.focus();
                 }}
               >
                 <div className="composer-model-opt-main">
@@ -431,6 +451,7 @@ export const ComposerDock: React.FC<{ inPage?: boolean }> = ({ inPage }) => {
             )}
 
             <button
+              ref={pickerButtonRef}
               type="button"
               className={`composer-tool-btn model ${modelPickerOpen ? "active" : ""} ${chatModel ? "differs" : ""}`}
               title={
@@ -438,6 +459,7 @@ export const ComposerDock: React.FC<{ inPage?: boolean }> = ({ inPage }) => {
                   ? `This chat was last answered by ${models.find((m) => m.id === chatModel)?.display_name ?? chatModel}. Your next message goes to the model shown here.`
                   : "Choose the model that answers"
               }
+              aria-haspopup="menu"
               aria-expanded={modelPickerOpen}
               onClick={() => setModelPickerOpen((v) => !v)}
             >

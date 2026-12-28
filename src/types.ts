@@ -190,6 +190,8 @@ export interface ShopModelItem {
   /** Which smaller setting would let it fit, if it doesn't at all */
   fits_with?: string | null;
   installed: boolean;
+  /** Which of several GGUF files is meant */
+  gguf_file?: string | null;
 }
 
 export interface HourlyActivityPoint {
@@ -402,6 +404,10 @@ export interface StartedTurn {
   user_message_id: string;
   assistant_message_id: string;
 }
+
+/** What a waiting run waits for: the user's own answer, memory, a model that takes one job at a time,
+ *  or a free slot */
+export type WaitsFor = "person" | "memory" | "model" | "slot";
 
 export interface ActiveRunSummary {
   job_id: string;
