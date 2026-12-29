@@ -1669,9 +1669,19 @@ fn has_changed(old: &SentFile, new: &SentFile) -> bool {
 /// hasn't changed goes out again in full. Without, the model is only told that it has it.
 fn history_for_model<'a>(messages: &'a [MessageRecord], repeat: bool) -> Vec<ChatMessageInput> {
     let mut sent = Vec::new();
-    let input = |m: &'a MessageRecord| ChatMessageInput {
-        role: if m.role == "orchestrator" { "user".to_string() } else { m.role.clone() },
-        content: text_for_model(&m.blocks, &mut sent, repeat),
+    let input = |m: &'a MessageRecord| {
+        let mut content = text_for_model(&m.blocks, &mut sent, repeat);
+        // Without a word in between, a question that was stopped and the next one would reach the
+        // model as one message, and it might answer both
+        if m.role == "assistant" && content.trim().is_empty() {
+            content = match m.outcome.as_deref() {
+                Some("cancelled") => "(Stopped by the user before an answer.)".to_string(),
+                Some("failed") => "(No answer, because of an error.)".to_string(),
+                _ => content,
+            };
+        }
+        let role = if m.role == "orchestrator" { "user".to_string() } else { m.role.clone() };
+        ChatMessageInput { role, content }
     };
     messages.iter().map(input).collect()
 }
@@ -1692,7 +1702,7 @@ fn text_for_model<'a>(blocks: &'a [MessageBlockRecord], sent: &mut Vec<SentFile<
             files.push(if again {
                 format!("{} is above and has not changed since.", files::label(about))
             } else if changed {
-                format!("This copy of {path} is newer than any before it. Only this one counts.\n{}", files::for_model(about, &b.content))
+                format!("This copy of {path} is newer than any before it. Where they differ, only this one counts.\n{}", files::for_model(about, &b.content))
             } else {
                 files::for_model(about, &b.content)
             });

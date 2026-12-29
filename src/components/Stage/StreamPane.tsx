@@ -31,6 +31,7 @@ import { CopyButton } from "../CopyButton";
 import { RenameField } from "../RenameField";
 import { formatSenderBadge } from "../Sidebar/Sidebar";
 import { MarkdownBlock } from "./MarkdownBlock";
+import { ErrorBoundary } from "../ErrorBoundary";
 
 interface StreamPaneProps {
   chatId: string;
@@ -407,7 +408,15 @@ const AssistantMessageView: React.FC<{
         if (parseMeta(blk.metadata_json).error) {
           return <FailureNote key={blk.id} content={blk.content} canRetry={Boolean(question)} />;
         }
-        return <MarkdownBlock key={blk.id} content={blk.content} />;
+        return (
+          <ErrorBoundary
+            key={blk.id}
+            of={blk.content}
+            instead={() => <div className="plain-answer">{blk.content}</div>}
+          >
+            <MarkdownBlock content={blk.content} />
+          </ErrorBoundary>
+        );
       })}
 
       {!isChatLive && (answer || msg.tok_per_sec !== null || msg.model_id || question) && (
@@ -502,7 +511,7 @@ const JudgeButtons: React.FC<{ msg: MessageRecord; first: boolean }> = ({ msg, f
           {mark === "right" ? "Right" : "Wrong"}
         </button>
       ))}
-      {first && msg.mark && (
+      {first && (
         <button
           type="button"
           className="copy-response-btn"

@@ -13,6 +13,7 @@ edition = "2024"
 anyhow = "1.0"
 async-trait = "0.1"
 axum = "0.8"
+calamine = { version = "0.41", features = ["chrono"] }
 chrono = { version = "0.4", features = ["serde"] }
 cpal = "0.15"
 dirs = "6.0"

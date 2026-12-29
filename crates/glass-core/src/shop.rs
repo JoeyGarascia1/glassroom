@@ -57,6 +57,8 @@ struct Published {
     layout: Option<ContextLayout>,
     longest_context: Option<u32>,
     gguf: Option<GgufFile>,
+    /// Only guesses ahead for a larger model
+    is_helper: bool,
 }
 
 /// The file of a GGUF repository that is shown and downloaded.
@@ -107,7 +109,7 @@ pub async fn read_details(items: &[ShopModelItem]) {
                     Published { gguf: gguf_file(&answer), ..Default::default() }
                 } else {
                     let (layout, longest_context) = layout::of_config(&answer);
-                    Published { layout, longest_context, gguf: None }
+                    Published { layout, longest_context, gguf: None, is_helper: guesses_ahead(&answer) }
                 };
                 published().insert(id, details);
             }
@@ -148,6 +150,27 @@ fn gguf_file(files: &Value) -> Option<GgufFile> {
         size_gb: (size + eyes.into_iter().min().unwrap_or(0)) as f64 / 1024f64.powi(3),
         one_of_several,
     })
+}
+
+/// Names of the kinds of small models that only guess ahead for the one they were made for. They
+/// carry its name and answer nothing by themselves.
+const HELPERS: [&str; 4] = ["lilicorr", "dflash", "dspark", "dfly"];
+
+/// Whether a published `config.json` belongs to such a helper.
+fn guesses_ahead(config: &Value) -> bool {
+    let kind = config["model_type"].as_str().unwrap_or_default();
+    let built = config["architectures"][0].as_str().unwrap_or_default().to_lowercase();
+    kind.ends_with("_assistant")
+        || kind.ends_with("_mtp")
+        || built.contains("draftmodel")
+        || HELPERS.iter().any(|name| built.contains(name))
+}
+
+/// Hugging Face's own label for them doesn't help: many full models carry it too.
+pub fn is_helper(item: &ShopModelItem) -> bool {
+    let name = item.id.to_lowercase();
+    HELPERS.iter().any(|helper| name.contains(helper))
+        || published().get(&item.id).is_some_and(|known| known.is_helper)
 }
 
 /// Fills in what `read_details` found out. The list gives the size of a GGUF repository's first
@@ -382,6 +405,25 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// As published in December 2026
+    #[test]
+    fn helpers_of_larger_models_are_no_models() {
+        let config = |kind: &str, built: &str| guesses_ahead(&json!({"model_type": kind, "architectures": [built]}));
+        assert!(config("gemma4_assistant", "Gemma4AssistantForCausalLM"));
+        assert!(config("qwen3", "DFlash2DraftModel"));
+        assert!(config("qwen3", "Qwen3DSparkModel"));
+        assert!(config("eagle", "EagleDraftModel"));
+        assert!(guesses_ahead(&json!({"model_type": "qwen3_5_mtp"})));
+        assert!(!config("qwen3_5", "Qwen3_5ForConditionalGeneration"));
+        assert!(!guesses_ahead(&json!({})));
+        let helper = |id: &str| is_helper(&parse(&json!({"id": id}), "x").unwrap());
+        assert!(helper("lmstudio-community/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4-LiLiCorr-GGUF"));
+        assert!(helper("lmstudio-community/NVIDIA-Nemotron-3.5-Bolt-E4B-DFlash-GGUF"));
+        assert!(!helper("lmstudio-community/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-GGUF"));
+        // A full model with a helper built in
+        assert!(!helper("mlx-community/Qwen3.8-27B-oQ8-mtp"));
+    }
+
     #[test]
     fn a_gguf_size_belongs_to_the_file_that_is_downloaded() {
         let file = |path: &str, size: u64| json!({"path": path, "size": size, "type": "file"});
@@ -493,6 +535,11 @@ mod tests {
                 let known = mlx.iter().filter(|m| m.layout_known).count();
                 assert!(known * 2 >= mlx.len(), "{source}: the layout of {known} of {}", mlx.len());
             }
+        }
+        for (source, name) in [("lmstudio-community", "LiLiCorr"), ("mlx-community", "gemma-4-31B-it-qat-assistant"), ("mlx-community", "Qwen3.8-27B-MTP-4bit")] {
+            let found = search_model_shop(source, Some(name), false).await.unwrap();
+            read_details(&found).await;
+            assert!(!found.is_empty() && found.iter().all(is_helper), "{name}");
         }
         // Its list names the size of the smaller Q3_K_L file, 13.6 GB
         let mut found = search_model_shop("lmstudio-community", Some("Qwen3-30B-A3B-GGUF"), false).await.unwrap();

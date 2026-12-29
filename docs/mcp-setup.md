@@ -89,6 +89,7 @@ An agent saves tokens only if it doesn't have to read a file first. Share your p
 - **The agent gets only the model's answer,** but that answer can quote the file.
 - **You can see what was read:** the chat lists each file under the task, and a click shows its text.
 - **Logs may be messy:** colour codes are taken out. A few bytes that aren't UTF-8 are replaced by �, and the `note` says so. A file with many of them has to be converted first.
+- **Kinds:** text, PDF, Word (`.docx`, `.doc`, `.rtf`, `.odt`) and Excel (`.xlsx`, `.xls`). Line numbers then count the lines of the text that was read out of the file. A scan has no text and is refused.
 - **Limits:** 20 files per task, 1 MB of text each, and three quarters of the model's context in total.
 
 ## Tell agents when to use it

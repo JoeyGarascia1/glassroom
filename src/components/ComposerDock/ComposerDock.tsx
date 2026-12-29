@@ -3,7 +3,7 @@ import { useShallow } from "zustand/react/shallow";
 import { defaultContext } from "../../lib/memory";
 import { modelName } from "../../lib/names";
 import { reasoningChoices, reasoningLabel } from "../../lib/reasoning";
-import { composerTarget, isAgents, isBusyStatus, isSplitView, useCockpitStore } from "../../store/useCockpitStore";
+import { composerTarget, isAgents, isBusyStatus, isSplitView, thinkingFor, useCockpitStore } from "../../store/useCockpitStore";
 import {
   IconArrowUp,
   IconCheck,
@@ -35,8 +35,8 @@ export const ComposerDock: React.FC<{ inPage?: boolean }> = ({ inPage }) => {
     setSelectedModelId,
     composerToolsEnabled,
     toggleComposerTools,
-    composerReasoning,
-    setComposerReasoning,
+    thinkingChoices,
+    setThinkingChoice,
     composerDraft,
     setComposerDraft,
     composerTargetFolder,
@@ -71,8 +71,8 @@ export const ComposerDock: React.FC<{ inPage?: boolean }> = ({ inPage }) => {
       setSelectedModelId: s.setSelectedModelId,
       composerToolsEnabled: s.composerToolsEnabled,
       toggleComposerTools: s.toggleComposerTools,
-      composerReasoning: s.composerReasoning,
-      setComposerReasoning: s.setComposerReasoning,
+      thinkingChoices: s.thinkingChoices,
+      setThinkingChoice: s.setThinkingChoice,
       composerDraft: s.composerDraft,
       setComposerDraft: s.setComposerDraft,
       composerTargetFolder: s.composerTargetFolder,
@@ -116,7 +116,7 @@ export const ComposerDock: React.FC<{ inPage?: boolean }> = ({ inPage }) => {
   const folder = targetId ? null : composerTargetFolder;
   const folderName = folders.find((f) => f.id === folder)?.name ?? folder;
   const thinking = reasoningChoices(activeModel);
-  const chosenThinking = thinking.find((c) => c === composerReasoning) ?? null;
+  const chosenThinking = thinkingFor({ models, thinkingChoices }, selectedModelId);
   const chatModel = target && target.model_id !== selectedModelId ? target.model_id : null;
   const files = [...(composerEdit?.files ?? []), ...composerFiles];
   const fileTokens = files.reduce((sum, f) => sum + f.tokens, 0);
@@ -408,7 +408,7 @@ export const ComposerDock: React.FC<{ inPage?: boolean }> = ({ inPage }) => {
               type="button"
               className="composer-tool-btn icon-only"
               aria-label="Add files"
-              title="Add text files, or drop them on the window"
+              title="Add text, PDF, Word or Excel files, or drop them on the window"
               onClick={() => fileRef.current?.click()}
             >
               <IconPlus size={16} />
@@ -445,10 +445,11 @@ export const ComposerDock: React.FC<{ inPage?: boolean }> = ({ inPage }) => {
               <button
                 type="button"
                 className={`composer-tool-btn think ${chosenThinking ? "active" : ""}`}
-                title="How much the model thinks before it answers. Click to change."
+                title="How much this model thinks before it answers. Click to change."
                 onClick={() => {
                   const steps = [null, ...thinking];
-                  setComposerReasoning(steps[(steps.indexOf(chosenThinking) + 1) % steps.length]);
+                  const next = steps[(steps.indexOf(chosenThinking) + 1) % steps.length];
+                  setThinkingChoice(selectedModelId, next);
                 }}
               >
                 <span>Think: {reasoningLabel(activeModel, chosenThinking)}</span>

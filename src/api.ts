@@ -133,6 +133,13 @@ export const api = {
     return invoke<TestSet>("get_test_set");
   },
 
+  /** The files of a job with their text */
+  async getTestFiles(
+    caseId: string
+  ): Promise<{ path: string; lines: [number, number] | null; text: string }[]> {
+    return invoke("get_test_files", { caseId });
+  },
+
   async setExpected(caseId: string, expected: string | null): Promise<void> {
     await invoke("set_expected", { caseId, expected });
   },

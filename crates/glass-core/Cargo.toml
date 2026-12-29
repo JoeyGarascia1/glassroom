@@ -7,6 +7,7 @@ edition.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 axum.workspace = true
+calamine.workspace = true
 chrono.workspace = true
 cpal.workspace = true
 dirs.workspace = true

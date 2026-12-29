@@ -79,9 +79,10 @@ const splitsByItself = (config: AppConfig | null) =>
 /** The backend's error for a voice request that the user stopped */
 const VOICE_STOPPED = "Stopped";
 
-/** The backend's limits for attached files, so a huge one isn't even read */
+/** The backend's limits for attached files, so a huge one isn't even read. It allows less for plain
+ *  text, but only it knows which files that are */
 const MAX_FILES = 20;
-const MAX_FILE_BYTES = 1_000_000;
+const MAX_FILE_BYTES = 50_000_000;
 
 /** Chats per page; matches `CHAT_PAGE_SIZE` in the backend. */
 export const CHAT_PAGE = 200;
@@ -482,7 +483,8 @@ interface CockpitState {
   devSimulatorOpen: boolean;
   composerToolsEnabled: boolean;
   /** null: the model's own default */
-  composerReasoning: Reasoning | null;
+  /** How much each model thinks, where the user chose it. Kept over a restart */
+  thinkingChoices: Record<string, Reasoning>;
   composerDraft: string;
   composerTargetFolder: string | null;
   composerEdit: ComposerEdit | null;
@@ -572,7 +574,7 @@ interface CockpitState {
   setDevSimulatorOpen: (open: boolean) => void;
   toggleDevSimulator: () => void;
   toggleComposerTools: () => void;
-  setComposerReasoning: (choice: Reasoning | null) => void;
+  setThinkingChoice: (model: string, choice: Reasoning | null) => void;
   setComposerDraft: (draft: string) => void;
   setComposerTargetFolder: (folderId: string | null) => void;
   /** Opens the message box if a setup page hides it, and puts the cursor in it */
@@ -642,6 +644,15 @@ const attachedFiles = (message: MessageRecord): DroppedFile[] =>
     return file ? [{ id: b.id, path: file.path, tokens: file.tokens }] : [];
   });
 
+/** What the user chose for this model, if the model still offers it */
+export const thinkingFor = (
+  s: Pick<CockpitState, "models" | "thinkingChoices">,
+  model: string
+): Reasoning | null =>
+  reasoningChoices(s.models.find((m) => m.id === model)).find(
+    (c) => c === s.thinkingChoices[model]
+  ) ?? null;
+
 /** The parts of a message from the user that are the same however it is sent */
 const plainTurn = (s: CockpitState, model: string): Omit<StartTurnRequest, "prompt" | "chat_id"> => ({
   title: null,
@@ -652,11 +663,7 @@ const plainTurn = (s: CockpitState, model: string): Omit<StartTurnRequest, "prom
   folder_id: null,
   tools_enabled: s.composerToolsEnabled,
   simulate_error: false,
-  reasoning:
-    s.composerReasoning &&
-    reasoningChoices(s.models.find((m) => m.id === model)).includes(s.composerReasoning)
-      ? s.composerReasoning
-      : null,
+  reasoning: thinkingFor(s, model),
   replaces: null,
   keep_files: [],
 });
@@ -734,7 +741,7 @@ export const useCockpitStore = create<CockpitState>((set, get) => ({
   voicePopoverOpen: false,
   devSimulatorOpen: false,
   composerToolsEnabled: true,
-  composerReasoning: null,
+  thinkingChoices: {},
   composerDraft: "",
   composerTargetFolder: null,
   composerEdit: null,
@@ -871,6 +878,7 @@ export const useCockpitStore = create<CockpitState>((set, get) => ({
       clarity: savedClarity,
       zoom: savedZoom,
       showThinking: ui.showThinking === true,
+      thinkingChoices: (ui.thinkingChoices ?? {}) as Record<string, Reasoning>,
       activeTab: "stream",
     });
 
@@ -1359,7 +1367,12 @@ export const useCockpitStore = create<CockpitState>((set, get) => ({
 
   setDevSimulatorOpen: (devSimulatorOpen) => set({ devSimulatorOpen }),
   toggleDevSimulator: () => set((s) => ({ devSimulatorOpen: !s.devSimulatorOpen })),
-  setComposerReasoning: (composerReasoning) => set({ composerReasoning }),
+  setThinkingChoice: (model, choice) => {
+    const { [model]: _, ...others } = get().thinkingChoices;
+    const thinkingChoices = choice ? { ...others, [model]: choice } : others;
+    set({ thinkingChoices });
+    void api.setUiState("thinkingChoices", thinkingChoices);
+  },
 
   toggleComposerTools: () =>
     set((s) => ({ composerToolsEnabled: !s.composerToolsEnabled })),
@@ -1379,7 +1392,7 @@ export const useCockpitStore = create<CockpitState>((set, get) => ({
     for (const file of chosen.slice(0, MAX_FILES)) {
       try {
         if (file.size > MAX_FILE_BYTES) {
-          throw `${file.name} is larger than 1 MB, more than a model can take in.`;
+          throw `${file.name} is larger than 50 MB.`;
         }
         files.push(await api.addFile(file.name, new Uint8Array(await file.arrayBuffer())));
       } catch (err) {
@@ -1432,7 +1445,7 @@ export const useCockpitStore = create<CockpitState>((set, get) => ({
       text: [earlier?.text, s.composerDraft.trim()].filter(Boolean).join("\n\n"),
       files: [...(earlier?.files ?? []), ...s.composerFiles],
       model: s.selectedModelId,
-      reasoning: s.composerReasoning,
+      reasoning: thinkingFor(s, s.selectedModelId),
     };
     set({
       waitingMessages: { ...s.waitingMessages, [chatId]: waiting },
@@ -1455,7 +1468,9 @@ export const useCockpitStore = create<CockpitState>((set, get) => ({
       if (!model) throw "There is no model to send it to";
       await api.sendChatMessage(
         {
-          ...plainTurn({ ...s, composerReasoning: message.reasoning }, model),
+          ...plainTurn(s, model),
+          // As chosen when it was written. Another model goes by its own choice
+          ...(model === message.model && { reasoning: message.reasoning }),
           chat_id: chatId,
           prompt: message.text,
         },

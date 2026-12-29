@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { beforeEach, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { build } from "esbuild";
@@ -53,7 +53,7 @@ await build({
     },
   ],
 });
-const { useCockpitStore: store, composerTarget, markModelTurnedOff, newChatWaits, pinnedModels } =
+const { useCockpitStore: store, composerTarget, markModelTurnedOff, newChatWaits, pinnedModels, thinkingFor } =
   await import(pathToFileURL(out));
 /** One of the window's helpers, by its file's name */
 const helper = async (name) => {
@@ -345,7 +345,7 @@ test("a message written ahead goes out when the answer is done, wherever the use
   await s().openChat("A");
   status("A", "streaming");
   type("then this");
-  store.setState({ composerFiles: [file("f")], composerReasoning: "high" });
+  store.setState({ composerFiles: [file("f")], thinkingChoices: { one: "high" } });
   s().queueMessage();
   type("and that");
   s().queueMessage();
@@ -490,10 +490,10 @@ test("chosen files are attached, and a problem is told", async () => {
   const chosen = (name, size) => ({ name, size, arrayBuffer: async () => new ArrayBuffer(size) });
   answers.addFile = (name) => (name === "a.png" ? Promise.reject("a.png is not a text file") : file(name));
   await s().openChat("A");
-  await s().attachFiles([chosen("notes.md", 5), chosen("a.png", 5), chosen("huge.log", 2_000_000)]);
+  await s().attachFiles([chosen("notes.md", 5), chosen("a.png", 5), chosen("huge.log", 60_000_000)]);
   assert.deepEqual(s().composerFiles.map((f) => f.id), ["notes.md"]);
   assert.match(s().toastMessage, /a.png is not a text file/);
-  assert.match(s().toastMessage, /huge.log is larger than 1 MB/);
+  assert.match(s().toastMessage, /huge.log is larger than 50 MB/);
   assert.equal(calls.filter(([name]) => name === "addFile").length, 2, "the huge one isn't read");
 });
 
@@ -1032,4 +1032,63 @@ test("models keep their names while LM Studio is closed", () => {
   assert.equal(modelName([{ id, display_name: "Qwen4 35B A3B" }], id), "Qwen4 35B A3B");
   assert.equal(modelName([], "someone/other-model-mlx"), "Other Model");
   assert.equal(modelName([], "someone/other-model-mlx", "The model"), "The model");
+});
+
+test("how much a model thinks is chosen for each and kept", async () => {
+  const options = ["low", "medium", "high"];
+  store.setState((now) => ({ models: now.models.map((m) => ({ ...m, reasoning_options: options })) }));
+  s().setThinkingChoice("one", "low");
+  s().setThinkingChoice("two", "high");
+  assert.deepEqual(calls.at(-1), ["setUiState", "thinkingChoices", { one: "low", two: "high" }]);
+  await s().openChat("A");
+  for (const [model, reasoning] of [["one", "low"], ["two", "high"]]) {
+    s().setSelectedModelId(model);
+    type("hello");
+    await s().sendPrompt("hello");
+    assert.equal(sent().at(-1).reasoning, reasoning, model);
+    status("A", "completed");
+  }
+  s().setThinkingChoice("one", null);
+  assert.deepEqual(s().thinkingChoices, { two: "high" });
+  // A level the model no longer offers is not sent
+  store.setState((now) => ({ models: now.models.map((m) => ({ ...m, reasoning_options: [] })) }));
+  assert.equal(thinkingFor(s(), "two"), null);
+});
+
+/** Splits at the commas that aren't inside brackets */
+const parts = (list) => {
+  const found = [""];
+  let depth = 0;
+  for (const c of list) {
+    depth += "([{<".includes(c) - ")]}>".includes(c);
+    if (c === "," && depth === 0) found.push("");
+    else found[found.length - 1] += c;
+  }
+  return found.map((part) => part.trim()).filter(Boolean);
+};
+
+test("the window calls commands the app has, with the names it expects", () => {
+  const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
+  const commands = new Map();
+  const rust = read("../src-tauri/src/commands.rs");
+  for (const m of rust.matchAll(/#\[tauri::command[^\]]*\]\s*pub (?:async )?fn (\w+)(?:<[^>]*>)?\(([\s\S]*?)\n?\)(?: ->| \{)/g)) {
+    const own = parts(m[2]).filter((p) => !/State<|AppHandle|WebviewWindow|ipc::/.test(p));
+    commands.set(m[1], own.map((p) => {
+      const [name, kind] = p.split(/:(.*)/s);
+      return [name.trim().replace(/^mut /, "").replace(/_(\w)/g, (_, c) => c.toUpperCase()), kind.trim().startsWith("Option<")];
+    }));
+  }
+  const registered = read("../src-tauri/src/lib.rs");
+  let seen = 0;
+  for (const m of read("../src/api.ts").matchAll(/invoke(?:<[^(]*>)?\(\s*"(\w+)"\s*(?:,\s*\{([\s\S]*?)\}\s*)?[,)]/g)) {
+    seen += 1;
+    const expected = commands.get(m[1]);
+    assert.ok(expected && registered.includes(`commands::${m[1]}`), `the app has no ${m[1]}`);
+    const given = parts(m[2] ?? "").map((p) => p.split(":")[0].trim());
+    const known = expected.map(([name]) => name);
+    assert.deepEqual(given.filter((name) => !known.includes(name)), [], `${m[1]} doesn't know these`);
+    const missing = expected.filter(([name, optional]) => !optional && !given.includes(name));
+    assert.deepEqual(missing, [], `${m[1]} needs these too`);
+  }
+  assert.ok(seen > 60, `only ${seen} calls were found`);
 });

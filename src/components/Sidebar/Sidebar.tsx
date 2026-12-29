@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { defaultContext, neededGb } from "../../lib/memory";
 import {
+  isAgents,
   isBusyStatus,
   isLiveStatus,
   mergeChats,
@@ -297,6 +298,9 @@ export const Sidebar: React.FC = () => {
     pinned.sort(
       (a, b) => pinnedChatIds.indexOf(a.id) - pinnedChatIds.indexOf(b.id)
     );
+
+    // The user's own chats first, like the engine's search, which stops after a page of hits
+    if (q) regular.sort((a, b) => Number(isAgents(a)) - Number(isAgents(b)));
 
     return {
       dualPair: pair,

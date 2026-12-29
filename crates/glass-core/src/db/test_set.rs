@@ -208,6 +208,15 @@ impl Database {
 
     /// Answers that counted by themselves, because they had the words of the old right answer, are
     /// judged again.
+    /// The files of one job, as they were when it was saved.
+    pub async fn test_files(&self, case_id: &str) -> Result<Vec<AttachedFile>> {
+        let saved: String = sqlx::query_scalar("SELECT files_json FROM test_cases WHERE id = ?")
+            .bind(case_id)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(serde_json::from_str(&saved)?)
+    }
+
     pub async fn set_expected(&self, case_id: &str, expected: Option<&str>) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         let before: Option<Option<String>> =

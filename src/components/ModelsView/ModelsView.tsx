@@ -319,7 +319,9 @@ export const ModelsView: React.FC = () => {
               <div className="fe-empty-card">{shopError}</div>
             ) : visibleShopModels.length === 0 ? (
               <div className="fe-empty-card">
-                No models matching "{shopQuery.trim()}" in {shopSource}. Try switching to Apple MLX or Hugging Face.
+                Nothing called "{shopQuery.trim()}" in {shopSource}. A download can have another name
+                than the model in the news: try only a part of it, Apple MLX, Hugging Face, or the
+                search in LM Studio.
               </div>
             ) : (
               <div className="stage-cards-grid">

@@ -698,7 +698,8 @@ impl Database {
     }
 
     /// Searches every chat (not just the loaded page) by title, model, sender and message text,
-    /// supporting substring matches inside words and literal wildcard characters.
+    /// supporting substring matches inside words and literal wildcard characters. The user's own
+    /// chats come first: agents' jobs hold whole files, so a common word is in most of them.
     pub async fn search_chats(&self, query: &str) -> Result<Vec<ChatRecord>> {
         let q = query.trim();
         if q.is_empty() {
@@ -719,7 +720,7 @@ impl Database {
                     SELECT 1 FROM messages m JOIN message_blocks b ON b.message_id = m.id
                     WHERE m.chat_id = c.id AND b.block_type = 'text' AND b.content LIKE ?1 ESCAPE '\'
                )
-            ORDER BY updated_at DESC, id
+            ORDER BY origin IN ('me', 'voice') DESC, updated_at DESC, id
             LIMIT ?2
             "#,
         )

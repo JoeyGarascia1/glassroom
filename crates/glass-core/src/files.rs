@@ -3,6 +3,7 @@
 //! An agent names them by path, and its frontier model never has to read them. Only folders the
 //! user added in Settings can be read, and the contents never go back to the agent. The user drops
 //! them on the window, from anywhere.
+use crate::documents;
 use crate::runner::estimate_tokens;
 use anyhow::{Result, anyhow, bail};
 use regex::Regex;
@@ -12,7 +13,7 @@ use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, ErrorKind, Read};
+use std::io::{BufRead, BufReader, Cursor, ErrorKind, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -67,12 +68,12 @@ const SECRET_ENDS: [&str; 14] = [
 #[serde(deny_unknown_fields)]
 #[schemars(inline)]
 pub struct FileRequest {
-    /// Absolute path of a text file. No wildcards.
+    /// Absolute path of a text, PDF, Word or Excel file. No wildcards.
     pub path: String,
-    /// First line to include, counting from 1.
+    /// First line, counting from 1.
     #[serde(default)]
     pub start_line: Option<u32>,
-    /// Last line to include.
+    /// Last line.
     #[serde(default)]
     pub end_line: Option<u32>,
 }
@@ -171,6 +172,7 @@ fn readable(bytes: &[u8], first_line: u32) -> Result<String, String> {
     }
     let text = String::from_utf8_lossy(bytes);
     let text = without_terminal_codes(&text);
+    let text = documents::without_pictures(&text);
     Ok(text.trim_start_matches('\u{feff}').trim_end().to_string())
 }
 
@@ -424,6 +426,14 @@ pub fn read_dropped(paths: &[PathBuf]) -> (Vec<AttachedFile>, Vec<String>) {
                 if meta.is_dir() {
                     return Err(format!("{name} is a folder. Drop the files in it."));
                 }
+                if documents::kind_of(&name).is_some() {
+                    let shown = real.display().to_string();
+                    let content = read_whole(&real).map_err(|why| format!("{name}{why}."))?;
+                    return Ok(AttachedFile { path: shown, ..read_chosen(&name, content)? });
+                }
+                if let Some(why) = documents::no_way(&name) {
+                    return Err(format!("{name} {why}."));
+                }
                 if meta.len() > MAX_TEXT_BYTES as u64 {
                     return Err(format!("{name} is larger than 1 MB, more than a model can take in."));
                 }
@@ -447,8 +457,17 @@ pub fn read_dropped(paths: &[PathBuf]) -> (Vec<AttachedFile>, Vec<String>) {
 
 /// A file the user chose in the window, which is told only its name and content.
 pub fn read_chosen(name: &str, content: Vec<u8>) -> Result<AttachedFile, String> {
+    let content = match documents::kind_of(name) {
+        Some(_) if content.len() > documents::MAX_BYTES => return Err(format!("{name}{TOO_LARGE}.")),
+        Some(kind) => documents::to_text(kind, content).map_err(|why| format!("{name} {why}."))?,
+        None => match documents::no_way(name) {
+            Some(why) => return Err(format!("{name} {why}.")),
+            None => content,
+        },
+    };
     if content.len() > MAX_TEXT_BYTES {
-        return Err(format!("{name} is larger than 1 MB, more than a model can take in."));
+        let is = if documents::kind_of(name).is_some() { "has more than 1 MB of text" } else { "is larger than 1 MB" };
+        return Err(format!("{name} {is}, more than a model can take in."));
     }
     let text = readable(&content, 1).map_err(|why| format!("{name} {why}."))?;
     Ok(AttachedFile {
@@ -550,6 +569,20 @@ fn open_resolved(real: &Path) -> std::io::Result<File> {
         .open(real)
 }
 
+const TOO_LARGE: &str = " is larger than 50 MB";
+
+/// The content of a document. Errors go behind the file's name.
+fn read_whole(real: &Path) -> Result<Vec<u8>, String> {
+    let failed = |err: std::io::Error| format!(": {}", describe_error(&err));
+    let file = open_resolved(real).map_err(failed)?;
+    if !file.metadata().map_err(failed)?.is_file() {
+        return Err(" is not a regular file".to_string());
+    }
+    let mut content = Vec::new();
+    file.take(documents::MAX_BYTES as u64 + 1).read_to_end(&mut content).map_err(failed)?;
+    if content.len() > documents::MAX_BYTES { Err(TOO_LARGE.to_string()) } else { Ok(content) }
+}
+
 fn read_text(want: &FileRequest, real: &Path, room: u32) -> Result<AttachedFile, String> {
     let path = &want.path;
     let failed = |err: std::io::Error| format!("`{path}`: {}.", describe_error(&err));
@@ -570,7 +603,20 @@ fn read_text(want: &FileRequest, real: &Path, room: u32) -> Result<AttachedFile,
         return Err(format!("`{path}`: start_line {from} is after end_line {to}."));
     }
 
-    let mut reader = BufReader::new(file.take(MAX_SCAN_BYTES));
+    // Lines of a document are the lines of the text in it
+    let name = real.to_string_lossy();
+    let kind = documents::kind_of(&name);
+    let mut reader: Box<dyn BufRead> = match kind {
+        Some(kind) => {
+            let content = read_whole(real).map_err(|why| format!("`{path}`{why}."))?;
+            let text = documents::to_text(kind, content).map_err(|why| format!("`{path}` {why}."))?;
+            Box::new(Cursor::new(text))
+        }
+        None => match documents::no_way(&name) {
+            Some(why) => return Err(format!("`{path}` {why}.")),
+            None => Box::new(BufReader::new(file.take(MAX_SCAN_BYTES))),
+        },
+    };
     let mut text: Vec<u8> = Vec::new();
     let mut line: Vec<u8> = Vec::new();
     let mut scanned: u64 = 0;
@@ -586,7 +632,7 @@ fn read_text(want: &FileRequest, real: &Path, room: u32) -> Result<AttachedFile,
         scanned += n as u64;
         last += 1;
         if last >= from {
-            parts.add(&without_terminal_codes(&String::from_utf8_lossy(&line)));
+            parts.add(&documents::without_pictures(&without_terminal_codes(&String::from_utf8_lossy(&line))));
             too_long |= text.len() + line.len() > MAX_TEXT_BYTES;
             // Read on only to say how long it is
             if !too_long {
@@ -627,10 +673,56 @@ mod tests {
         let file = read_chosen("notes.md", b"\xef\xbb\xbf# Notes\n\n".to_vec()).unwrap();
         assert_eq!((file.path.as_str(), file.text.as_str()), ("notes.md", "# Notes"));
         assert!(file.tokens > 0);
-        let problem = |content| read_chosen("a.png", content).unwrap_err();
+        let problem = |content| read_chosen("a.dat", content).unwrap_err();
         assert!(problem(vec![b'a', 0]).contains("not a UTF-8 text file"));
         assert!(problem(vec![0xff, 0xfe]).contains("not a UTF-8 text file"));
         assert!(problem(vec![b'x'; MAX_TEXT_BYTES + 1]).contains("larger than 1 MB"));
+        let picture = read_chosen("a.png", vec![b'a', 0]).unwrap_err();
+        assert_eq!(picture, "a.png is a picture. GLASSROOM reads only text.");
+        assert!(read_chosen("a.pptx", vec![0]).unwrap_err().contains("Save it as a PDF first"));
+    }
+
+    /// Every way in: chosen, dropped, and named by an agent, also with lines and through a link.
+    #[test]
+    fn documents_come_in_as_their_text() {
+        let d = dir();
+        let table = include_bytes!("../tests/fixtures/table.xlsx");
+        let at = d.0.join("shared/table.xlsx");
+        fs::write(&at, table).unwrap();
+        symlink(&at, d.0.join("shared/latest")).unwrap();
+        let folders = [d.0.join("shared").display().to_string()];
+
+        let chosen = read_chosen("table.xlsx", table.to_vec()).unwrap();
+        assert!(chosen.text.starts_with("[Sheet Kosten 2026]\nPosten\tDatum") && chosen.tokens > 20);
+        let (files, problems) = read_dropped(std::slice::from_ref(&at));
+        assert_eq!((files[0].text.as_str(), problems.len()), (chosen.text.as_str(), 0));
+        assert_eq!(files[0].path, at.display().to_string());
+        for path in ["shared/table.xlsx", "shared/latest"] {
+            assert_eq!(read_shared(&[want(d.0.join(path))], &folders, 40_000).unwrap()[0].text, chosen.text);
+        }
+        let row = FileRequest { start_line: Some(3), end_line: Some(3), ..want(&at) };
+        let row = read_shared(&[row], &folders, 40_000).unwrap().remove(0);
+        assert_eq!((row.text.as_str(), row.lines), ("Miete\t2026-03-01\t1200.5", Some((3, 3))));
+
+        fs::write(d.0.join("shared/broken.pdf"), "nothing").unwrap();
+        let broken = d.0.join("shared/broken.pdf");
+        let err = read_shared(&[want(&broken)], &folders, 40_000).unwrap_err().to_string();
+        assert!(err.contains("broken.pdf` can't be read. It may be damaged"), "{err}");
+        assert_eq!(read_dropped(&[broken]).1, ["broken.pdf can't be read. It may be damaged or locked with a password."]);
+
+        // A notebook that is large only because of its pictures
+        let picture = "iVBORw0KGgoAAAANSUhEUgAA".repeat(100_000);
+        let notebook = format!("{{\n\"image/png\": \"{picture}\",\n\"source\": \"plot(x)\"\n}}");
+        let (files, problems) = {
+            fs::write(d.0.join("a.ipynb"), &notebook).unwrap();
+            read_dropped(&[d.0.join("a.ipynb")])
+        };
+        assert!(files[0].text.contains("\"source\": \"plot(x)\"") && files[0].tokens < 100, "{problems:?}");
+        // The same as plain text, asked for by its line
+        let log = d.0.join("shared/a.log");
+        fs::write(&log, &notebook[..900_000]).unwrap();
+        let text = &read_shared(&[want(&log)], &folders, 40_000).unwrap()[0].text;
+        assert!(text.starts_with("{\n\"image/png\": \"[") && text.len() < 100, "{}", &text[..60]);
     }
 
     #[test]
@@ -652,7 +744,7 @@ mod tests {
         assert_eq!(
             problems,
             [
-                "photo.png is not a UTF-8 text file.",
+                "photo.png is a picture. GLASSROOM reads only text.",
                 "huge.log is larger than 1 MB, more than a model can take in.",
                 "shared is a folder. Drop the files in it.",
                 "gone.txt: not found.",

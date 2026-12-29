@@ -3979,6 +3979,38 @@ select:focus-visible {
   font-style: normal;
   font-weight: 600;
 }
+.test-file pre {
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+.plain-answer {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.window-failed {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 14px;
+  box-sizing: border-box;
+  height: 100vh;
+  max-width: 560px;
+  margin: 0 auto;
+  padding: 40px 24px;
+  color: var(--ink-primary);
+}
+.window-failed h1 {
+  font-size: 17px;
+  font-weight: 600;
+}
+.window-failed pre {
+  max-height: 200px;
+  overflow: auto;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  white-space: pre-wrap;
+  user-select: text;
+}
 .test-answer pre {
   max-height: 260px;
   margin: 6px 0;

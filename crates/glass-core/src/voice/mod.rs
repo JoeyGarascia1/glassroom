@@ -71,6 +71,8 @@ pub struct VoiceDirectorSnapshot {
 struct VoiceState {
     status: VoiceStatus,
     turn: u64,
+    /// The turn whose answer goes on being written, but not spoken
+    hushed: Option<u64>,
 }
 
 const SPEAK_EVERY: Duration = Duration::from_secs(60);
@@ -137,6 +139,7 @@ impl VoiceDirector {
             state: RwLock::new(VoiceState {
                 status: VoiceStatus::Standby,
                 turn: 0,
+                hushed: None,
             }),
             last_announcement: RwLock::new(None),
             interactions: RwLock::new(VecDeque::with_capacity(24)),
@@ -350,16 +353,27 @@ impl VoiceDirector {
         self.stt.evict_cache();
     }
 
-    /// Stops listening, speech and any Quick Q&A answer still being generated.
+    /// Stops listening, speech and any Quick Q&A answer still being generated. An answer that is
+    /// read out while the model still writes it is only silenced: it appears when it is done, and
+    /// a second stop ends it.
     pub async fn stop_speaking(&self, core: &GlassCore) -> VoiceDirectorSnapshot {
-        {
+        let only_hush = {
             let mut state = self.state.write().await;
-            state.turn += 1;
-            state.status = VoiceStatus::Standby;
+            let only_hush = state.status == VoiceStatus::Thinking && self.tts.is_speaking();
+            if only_hush {
+                state.hushed = Some(state.turn);
+            } else {
+                state.turn += 1;
+                state.status = VoiceStatus::Standby;
+            }
+            // Still holding the state, so that no sentence slips in between
+            self.tts.stop();
+            only_hush
+        };
+        if !only_hush {
+            self.stt.cancel_capture();
+            core.cancel_run(QUICK_QA_KEY).await;
         }
-        self.tts.stop();
-        self.stt.cancel_capture();
-        core.cancel_run(QUICK_QA_KEY).await;
         let snap = self.snapshot(core).await;
         self.events.publish(AppEvent::VoiceStateUpdated(snap.clone()));
         snap
@@ -758,7 +772,7 @@ impl VoiceDirector {
         let first = speech.said == 0;
         let Some(next) = speech.next(text, is_whole) else { return };
         let state = self.state.read().await;
-        if state.turn == turn {
+        if state.turn == turn && state.hushed != Some(turn) {
             self.tts.speak(next, first);
         }
     }
@@ -982,6 +996,10 @@ static ADDRESS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"https?://\S*[\w/
 static LINE_START: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(?:#{1,6}\s+|>\s*|[-*•+]\s+|\d{1,3}[.)](?:\s+|$))+").expect("a fixed pattern"));
 
+/// Short forms that are usually followed by the rest of the sentence.
+const SHORT_FORMS: [&str; 14] =
+    ["dr", "mr", "mrs", "ms", "prof", "st", "vs", "approx", "incl", "nr", "ca", "bzw", "evtl", "inkl"];
+
 /// How far the beginning of an answer has been spoken while it is still being written.
 #[derive(Default)]
 struct Speech {
@@ -1019,10 +1037,21 @@ impl Speech {
     }
 }
 
-/// Where a sentence ends: after its last sign, or None. "3.5" and "main.rs" have none inside.
-fn sentence_end(c: char, next: Option<char>) -> bool {
+/// Whether a sentence ends with `c`, which stands after `before`. "3.5", "main.rs" and "e.g." have
+/// no end inside.
+fn sentence_end(before: &str, c: char, next: Option<char>) -> bool {
     matches!(c, '。' | '！' | '？')
-        || (matches!(c, '.' | '!' | '?') && next.is_some_and(char::is_whitespace))
+        || (matches!(c, '.' | '!' | '?')
+            && next.is_some_and(char::is_whitespace)
+            && !(c == '.' && is_short_form(before)))
+}
+
+/// Whether the point after `before` belongs to a short form: "e.g", "z.B", "J" or "Dr".
+fn is_short_form(before: &str) -> bool {
+    let word = before.rsplit(|c: char| !c.is_alphanumeric() && c != '.').next().unwrap_or_default();
+    let one_letter = |part: &str| part.chars().count() == 1 && part.contains(char::is_alphabetic);
+    (word.split('.').all(one_letter) && word != "I")
+        || SHORT_FORMS.contains(&word.to_lowercase().as_str())
 }
 
 /// The length of the part of a growing text that ends with a sentence or a line.
@@ -1031,7 +1060,7 @@ fn finished(text: &str) -> usize {
     let mut next = None;
     signs
         .find_map(|(at, c)| {
-            let ends = c == '\n' || sentence_end(c, next);
+            let ends = c == '\n' || sentence_end(&text[..at], c, next);
             next = Some(c);
             ends.then_some(at + c.len_utf8())
         })
@@ -1058,7 +1087,7 @@ fn sentences(text: &str) -> Vec<String> {
         let mut signs = line.char_indices().peekable();
         while let Some((at, c)) = signs.next() {
             let next = signs.peek().map(|(_, c)| *c);
-            if next.is_none() || sentence_end(c, next) {
+            if next.is_none() || sentence_end(&line[..at], c, next) {
                 let sentence = line[from..at + c.len_utf8()].trim();
                 from = at + c.len_utf8();
                 if sentence.contains(char::is_alphanumeric) {
@@ -1139,6 +1168,10 @@ mod tests {
         assert_eq!(spoken("```\ncode\n```\n| a |"), ["The answer is on the screen."]);
         assert_eq!(spoken("完成了。现在可以用"), ["完成了。", "现在可以用"]);
         assert_eq!(spoken(" "), Vec::<String>::new());
+        assert_eq!(
+            spoken("Use a fast one, e.g. Qwen. Dr. Smith (vs. J. Doe) agrees. So do I. Das gilt z. B. hier. Ja."),
+            ["Use a fast one, e.g. Qwen.", "Dr. Smith (vs. J. Doe) agrees.", "So do I.", "Das gilt z. B. hier.", "Ja."]
+        );
     }
 
     #[test]
@@ -1151,6 +1184,38 @@ mod tests {
         assert_eq!(whole, said.join(" "));
         let endless = spoken(&"word ".repeat(1000));
         assert!(endless.len() == 1 && endless[0].ends_with("word") && endless[0].len() < 600);
+    }
+
+    /// Speech starts while the model still writes. The user has heard enough, but wants to read it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_first_stop_only_silences_an_answer() {
+        let dir = std::env::temp_dir().join(format!("glassroom_voice_{}", Uuid::new_v4()));
+        let core = GlassCore::with_paths(crate::config::AppConfig::default(), &dir.join("g.db"))
+            .await
+            .unwrap();
+        for stops in [1, 2] {
+            let question = "Why is the sky blue?".to_string();
+            let (voice, engine) = (Arc::clone(&core.voice), Arc::clone(&core));
+            let asked = tokio::spawn(async move { voice.handle_directive(engine, question).await });
+            for _ in 0..200 {
+                if core.get_active_runs().await.iter().any(|r| r.job_id == QUICK_QA_KEY || r.origin == "voice") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            core.voice.tts.pretend_speaking();
+            assert_eq!(core.voice.stop_speaking(&core).await.status, VoiceStatus::Thinking);
+            let said = core.voice.tts.asked();
+            if stops == 2 {
+                assert_eq!(core.voice.stop_speaking(&core).await.status, VoiceStatus::Standby);
+            }
+            let answer = asked.await.unwrap();
+            assert_eq!(answer.is_ok(), stops == 1, "after {stops}: {answer:?}");
+            assert_eq!(core.voice.tts.asked(), said, "it went on talking");
+            let kept = core.voice.snapshot(&core).await.interactions;
+            assert_eq!(kept.iter().filter(|i| i.kind == "quick_qa").count(), 1);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

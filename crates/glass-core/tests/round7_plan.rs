@@ -511,6 +511,11 @@ async fn a_marked_job_becomes_a_test_for_other_models() {
     let case = r.core.db.list_tests().await.unwrap().remove(0);
     assert_eq!((case.task.as_str(), case.expected.as_deref()), ("Go", Some("ok")));
     assert_eq!((case.origin.as_str(), case.files[0].text.as_str()), ("claude", "error 17"));
+    // The window gets only their names, and the text when the user opens one
+    let shown = serde_json::to_value(&case).unwrap();
+    assert!(!shown.to_string().contains("error 17") && shown["file_labels"][0] == "/tmp/build.log (lines 3-9)", "{shown}");
+    let files = r.core.db.test_files(&case.id).await.unwrap();
+    assert_eq!((files.len(), files[0].text.as_str(), files[0].lines), (1, "error 17", Some((3, 9))));
 
     let finished = async || {
         let begun = Instant::now();

@@ -1,6 +1,7 @@
 pub mod config;
 pub mod db;
 pub mod diff;
+pub mod documents;
 pub mod events;
 pub mod files;
 pub mod forward;
@@ -1136,6 +1137,7 @@ impl GlassCore {
     ) -> Result<Vec<shop::ShopModelItem>> {
         let mut items = shop::search_model_shop(source, query, newest).await?;
         shop::read_details(&items).await;
+        items.retain(|item| !shop::is_helper(item));
         let cfg = self.config.read().await.clone();
         for item in &mut items {
             shop::add_details(item);

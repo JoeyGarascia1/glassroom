@@ -58,6 +58,10 @@ for row in [{**wrong, "runs": [later]}, {**wrong, "right_answer": None, "runs": 
     assert turn([row], *low)[1][0][1] == {"role": "assistant", "content": "So it is.", "reasoning_content": "x, so."}
 assert "thought at high, not at low" in turn([{**wrong, "runs": [{**later, "thinking_level": "high"}]}], *low)[0]
 assert "is missing" in turn([{**wrong, "runs": [later]}], *low, "--only-from", "another")[0]
+# Another level that would keep more is named
+high = [{**mine, "id": str(i), "first_answer": {**mine["first_answer"], "thinking_level": "high"}} for i in range(2)]
+assert "With --level high it would be 2 instead of 1" in turn([mine, *high], *low)[0]
+assert "With --level" not in turn([mine, *high], "--model", "qwen4", "--level", "high")[0]
 # Spoken tasks are the user's own, an agent's aren't
 said, lines, _ = turn([{**mine, "task_written_by": "voice"}, {**mine, "id": "agent", "task_written_by": "claude"}], *low)
 assert len(lines) == 1 and "its maker's rules apply" in said

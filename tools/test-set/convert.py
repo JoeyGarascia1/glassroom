@@ -89,7 +89,7 @@ def main():
     a = p.parse_args()
     if a.level not in (QWEN4 if a.model == "qwen4" else MUSE): p.error(f"{a.model} has no level {a.level}")
     keep_out = set(Path(a.keep_out).read_text().split()) if a.keep_out else set()
-    allowed, kept, why = set(a.origins.split(",")), [], []
+    allowed, kept, why, other_levels = set(a.origins.split(",")), [], [], {}
     for line in open(a.export, encoding="utf-8"):
         row = json.loads(line)
         made = example(row, a.model, a.level, a.only_from)
@@ -97,7 +97,10 @@ def main():
         if row.get("use_for") != "training": why.append((row["id"], "for comparing models, never for training"))
         elif row["id"] in keep_out: why.append((row["id"], "used to compare models, never for training"))
         elif row["task_written_by"] not in allowed: why.append((row["id"], f"task written by {row['task_written_by']}; its maker's rules apply"))
-        elif isinstance(made, str): why.append((row["id"], made))
+        elif isinstance(made, str):
+            why.append((row["id"], made))
+            found = right_one(row, a.only_from)
+            if a.level != "off" and found and found[1] and found[2]: other_levels[found[2]] = other_levels.get(found[2], 0) + 1
         elif size > a.longest: why.append((row["id"], f"about {size} tokens, more than {a.longest}"))
         else: kept.append(made)
     out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
@@ -107,4 +110,6 @@ def main():
     # Counted roughly, so with room to spare: what is cut is the end of the answer
     (out / "train.json").write_text(json.dumps(settings(out, a.model, a.level, 2 * a.longest), indent=1), encoding="utf-8")
     print(f"{len(kept) - n} to train, {n} to check on the way, {len(why)} left out"); [print(" ", i, "-", w) for i, w in why]
+    for level, count in sorted(other_levels.items(), key=lambda known: -known[1])[:1]:
+        if level in (QWEN4 if a.model == "qwen4" else MUSE) and count > len(kept): print(f"With --level {level} it would be {count} instead of {len(kept)}")
 if __name__ == "__main__": main()

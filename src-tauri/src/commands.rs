@@ -299,8 +299,9 @@ pub fn take_dropped(app: AppHandle, paths: Vec<PathBuf>, at: Option<(f64, f64)>)
 }
 
 /// A file chosen with the button in the message box. Its text waits here like that of a dropped one.
+/// Reading a PDF can take seconds, so the window doesn't wait for it.
 #[tauri::command]
-pub fn add_file(
+pub async fn add_file(
     state: State<'_, TauriAppState>,
     request: tauri::ipc::Request<'_>,
 ) -> Result<DroppedFile, String> {
@@ -317,7 +318,8 @@ pub fn add_file(
             serde_json::from_value(list.clone()).map_err(|_| format!("{name} could not be read."))?
         }
     };
-    let file = files::read_chosen(&name, content)?;
+    let read = tauri::async_runtime::spawn_blocking(move || files::read_chosen(&name, content));
+    let file = read.await.map_err(|err| err.to_string())??;
     Ok(keep_for_message(&state, file))
 }
 
@@ -1019,6 +1021,15 @@ pub struct TestSet {
 pub async fn get_test_set(state: State<'_, TauriAppState>) -> Result<TestSet, String> {
     let cases = state.core.db.list_tests().await.map_err(|e| e.to_string())?;
     Ok(TestSet { running: state.core.tests_running().await, cases })
+}
+
+/// The files of one job with their text, which `get_test_set` leaves out.
+#[tauri::command]
+pub async fn get_test_files(
+    state: State<'_, TauriAppState>,
+    case_id: String,
+) -> Result<Vec<files::AttachedFile>, String> {
+    state.core.db.test_files(&case_id).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]

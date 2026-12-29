@@ -44,11 +44,16 @@ async fn models() -> Json<Value> {
         model("qwen4", &["off", "low", "high", "xhigh"], "high"),
         model("muse", &["low", "medium", "high", "xhigh"], "xhigh"),
         model("muse-held", &["low", "medium", "high", "xhigh"], "xhigh"),
+        model("muse-silent", &["low", "medium", "high", "xhigh"], "xhigh"),
     ]}))
 }
 
 async fn chat(State(f): State<Arc<Fake>>, Json(body): Json<Value>) -> Response {
     let held = body["model"] == "muse-held";
+    if body["model"] == "muse-silent" {
+        f.chats.lock().unwrap().push(body);
+        return Body::from_stream(futures::stream::pending::<std::io::Result<Bytes>>()).into_response();
+    }
     f.chats.lock().unwrap().push(body);
     let says = f.says.lock().unwrap().clone();
     let event = |value: Value| Ok::<_, std::io::Error>(Bytes::from(format!("data: {value}\n\n")));
@@ -250,4 +255,64 @@ async fn a_download_that_adds_no_model_is_explained() {
     });
     let told = told.await.expect("nothing was said");
     assert!(told.contains("Muse 6bit") && told.contains("another version"), "{told}");
+}
+
+/// Two parts of a file that has changed, in one message. Each is newer, and both count.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_parts_of_a_changed_file_both_count() {
+    let r = Rig::new(ProviderMode::Live).await;
+    let ask = |chat: Option<&str>, files: Vec<AttachedFile>| StartTurnRequest { files, ..from("claude", "muse", chat) };
+    let lines = |word: &str| (1..=9).map(|n| format!("{word} line {n} of the log\n")).collect::<String>();
+    let part = |from: usize, to: usize| {
+        let text = lines("new").lines().skip(from - 1).take(to + 1 - from).collect::<Vec<_>>().join("\n");
+        file(Some((from as u32, to as u32)), &text)
+    };
+    let (chat, ..) = r.turn(ask(None, vec![file(None, &lines("old"))]), "ok").await;
+    let answer = "> new line 2 of the log\n> new line 8 of the log";
+    let (_, job, body) = r.turn(ask(Some(&chat), vec![part(1, 3), part(7, 9)]), answer).await;
+    let last = sent(&body).last().unwrap().to_string();
+    assert_eq!(last.matches("Where they differ, only this one counts.").count(), 2, "{last}");
+    assert_eq!(job.quotes.unwrap().in_file, ["a.log:2", "a.log:8"]);
+}
+
+/// Stopped before its first word, a question must not become a part of the next one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_stopped_early_stays_apart_from_the_next() {
+    let r = Rig::new(ProviderMode::Live).await;
+    let first = StartTurnRequest { prompt: "Write about a lighthouse.".into(), ..from("me", "muse-silent", None) };
+    let (job, done) = r.core.start_chat_turn(first).await.unwrap();
+    for _ in 0..250 {
+        if !r.fake.chats.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    r.core.cancel_run_by(&job.job_id, CancelledBy::User).await;
+    assert_eq!(done.await.unwrap().status, "cancelled");
+    let next = StartTurnRequest { prompt: "What is 17 times 23?".into(), ..from("me", "muse", Some(&job.chat.id)) };
+    let (_, _, body) = r.turn(next, "391").await;
+    let said: Vec<(&str, &str)> = body["messages"].as_array().unwrap().iter()
+        .map(|m| (m["role"].as_str().unwrap(), m["content"].as_str().unwrap()))
+        .collect();
+    assert_eq!(said, [
+        ("user", "Write about a lighthouse."),
+        ("assistant", "(Stopped by the user before an answer.)"),
+        ("user", "What is 17 times 23?"),
+    ]);
+}
+
+/// Agents' jobs hold whole files, so after some months a common word is in thousands of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn search_shows_the_users_own_chats_first() {
+    let r = Rig::new(ProviderMode::Live).await;
+    let ask = |origin: &str, prompt: &str| StartTurnRequest { prompt: prompt.into(), ..from(origin, "muse", None) };
+    let (own, ..) = r.turn(ask("me", "How much memory does it take?"), "ok").await;
+    let (spoken, ..) = r.turn(ask("voice", "Is there memory left?"), "ok").await;
+    let mut jobs = Vec::new();
+    for _ in 0..3 {
+        jobs.push(r.turn(ask("claude", "Find memory in the log"), "ok").await.0);
+    }
+    let found: Vec<String> = r.core.search_chats("memory").await.unwrap().into_iter().map(|c| c.id).collect();
+    jobs.reverse();
+    assert_eq!(found, [vec![spoken, own], jobs].concat());
 }

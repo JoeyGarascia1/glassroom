@@ -312,6 +312,7 @@ pub fn run() {
             commands::mark_answer,
             commands::save_test,
             commands::get_test_set,
+            commands::get_test_files,
             commands::set_expected,
             commands::delete_test,
             commands::mark_test_run,

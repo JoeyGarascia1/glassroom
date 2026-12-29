@@ -80,6 +80,12 @@ struct Signals {
     stops: AtomicU64,
     /// From the start of preparing a phrase until its last word
     speaking: watch::Sender<bool>,
+    /// What is playing. The voice's own thread may be busy with the next sentence, so a stop goes
+    /// straight to the sound
+    playing: Mutex<Option<Arc<Sink>>>,
+    /// How often something was to be said
+    #[cfg(test)]
+    asked: AtomicU64,
 }
 
 impl Signals {
@@ -89,6 +95,16 @@ impl Signals {
 
     fn may_speak(&self, stops: u64) -> bool {
         !self.muted.load(Ordering::SeqCst) && self.stops.load(Ordering::SeqCst) == stops
+    }
+
+    fn set_playing(&self, sink: Option<Arc<Sink>>) {
+        *self.playing.lock().unwrap_or_else(|held| held.into_inner()) = sink;
+    }
+
+    fn silence(&self) {
+        if let Some(sink) = self.playing.lock().unwrap_or_else(|held| held.into_inner()).take() {
+            sink.stop();
+        }
     }
 }
 
@@ -105,6 +121,9 @@ impl TtsWorker {
             muted: AtomicBool::new(false),
             stops: AtomicU64::new(0),
             speaking: watch::Sender::new(false),
+            playing: Mutex::new(None),
+            #[cfg(test)]
+            asked: AtomicU64::new(0),
         });
 
         let signals_bg = Arc::clone(&signals);
@@ -127,6 +146,8 @@ impl TtsWorker {
         if self.is_muted() {
             return;
         }
+        #[cfg(test)]
+        self.signals.asked.fetch_add(1, Ordering::SeqCst);
         let _ = self.tx.try_send(TtsCommand::Speak {
             text: text.into(),
             voice: "af_sky".to_string(),
@@ -137,6 +158,7 @@ impl TtsWorker {
 
     pub fn stop(&self) {
         self.signals.stops.fetch_add(1, Ordering::SeqCst);
+        self.signals.silence();
         self.signals.set_speaking(false);
         let _ = self.tx.try_send(TtsCommand::Stop);
     }
@@ -167,6 +189,11 @@ impl TtsWorker {
     }
 
     #[cfg(test)]
+    pub fn asked(&self) -> u64 {
+        self.signals.asked.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
     pub fn may_speak(&self, stops: u64) -> bool {
         self.signals.may_speak(stops)
     }
@@ -191,12 +218,12 @@ impl TtsWorker {
 struct Output {
     _stream: OutputStream,
     handle: OutputStreamHandle,
-    sink: Sink,
+    sink: Arc<Sink>,
 }
 
 fn open_output() -> Option<Output> {
     let (stream, handle) = OutputStream::try_default().ok()?;
-    let sink = Sink::try_new(&handle).ok()?;
+    let sink = Arc::new(Sink::try_new(&handle).ok()?);
     Some(Output {
         _stream: stream,
         handle,
@@ -248,7 +275,7 @@ fn run_tts_thread(rx: mpsc::Receiver<TtsCommand>, signals: &Signals, audio_enabl
                     if let Some(o) = output.as_mut() {
                         o.sink.stop();
                         if let Ok(fresh) = Sink::try_new(&o.handle) {
-                            o.sink = fresh;
+                            o.sink = Arc::new(fresh);
                         }
                     }
                 }
@@ -277,6 +304,7 @@ fn run_tts_thread(rx: mpsc::Receiver<TtsCommand>, signals: &Signals, audio_enabl
                             output = open_output();
                         }
                         if let Some(o) = &output {
+                            signals.set_playing(Some(Arc::clone(&o.sink)));
                             o.sink.append(SamplesBuffer::new(1, 24_000, samples));
                             o.sink.play();
                         }
@@ -294,5 +322,24 @@ fn run_tts_thread(rx: mpsc::Receiver<TtsCommand>, signals: &Signals, audio_enabl
             }
             TtsCommand::Shutdown => break,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The voice's own thread takes part in none of this, as when it prepares the next sentence.
+    #[test]
+    fn a_stop_silences_what_is_playing_at_once() {
+        let worker = TtsWorker::spawn(false);
+        let (sink, sound) = Sink::new_idle();
+        let sink = Arc::new(sink);
+        sink.append(SamplesBuffer::new(1, 24_000, vec![0.5_f32; 24_000]));
+        worker.signals.set_playing(Some(Arc::clone(&sink)));
+        worker.stop();
+        let heard = sound.take(24_000).filter(|sample| *sample != 0.0).count();
+        assert!(heard < 2_400, "{heard} of 24000 samples were still heard");
+        worker.shutdown();
     }
 }

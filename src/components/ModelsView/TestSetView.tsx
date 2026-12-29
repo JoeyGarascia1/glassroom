@@ -65,9 +65,9 @@ export const TestSetView: React.FC = () => {
     return (
       <div className="fe-empty-card">
         Your own jobs are the best test for a new model. Under the first answer in a chat, choose{" "}
-        <strong>Right</strong> or <strong>Wrong</strong>, then <strong>Save as test</strong>. Aim
-        for {ENOUGH_JOBS} or more, most of them hard: with fewer, even a clearly better model often
-        gets no verdict. They stay on this Mac.
+        <strong>Save as test</strong>, whether the answer is right or wrong: with only the failures
+        of today's model, others look better than they are. Aim for {ENOUGH_JOBS} or more, easy and hard
+        ones. With fewer, even a clearly better model often gets no verdict. They stay on this Mac.
         <div className="setting-actions">{importButton}</div>
       </div>
     );
@@ -222,10 +222,8 @@ export const TestSetView: React.FC = () => {
       {ordered.map((c) => (
         <div key={c.id} className="stage-glass-card">
           <div className="test-task">{c.task}</div>
-          {c.file_labels.map((label) => (
-            <div key={label} className="shared-folder">
-              {label}
-            </div>
+          {c.file_labels.map((label, at) => (
+            <TestFile key={label} test={c.id} at={at} label={label} />
           ))}
           {c.context && <Answer label="Notes that came with it" text={c.context} />}
           <RightAnswer test={c} onSave={(text) => void act(api.setExpected(c.id, text))} />
@@ -300,6 +298,31 @@ const ImportButton: React.FC<{ onFile: (file: File) => void }> = ({ onFile }) =>
         }}
       />
     </>
+  );
+};
+
+/** A file of a job, as it was when the job was saved. Read only when it is opened */
+const TestFile: React.FC<{ test: string; at: number; label: string }> = ({ test, at, label }) => {
+  const [text, setText] = useState<string | null>(null);
+  const read = async () => {
+    try {
+      const file = (await api.getTestFiles(test))[at];
+      const from = file.lines?.[0] ?? 1;
+      const lines = file.text.split("\n");
+      const width = String(from + lines.length).length;
+      setText(lines.map((line, i) => `${String(from + i).padStart(width)}  ${line}`).join("\n"));
+    } catch (err) {
+      setText(`It can't be read: ${String(err)}`);
+    }
+  };
+  return (
+    <details
+      className="test-answer test-file"
+      onToggle={(e) => (e.currentTarget.open ? text === null && void read() : setText(null))}
+    >
+      <summary className="shared-folder">{label}</summary>
+      <pre>{text ?? "Reading…"}</pre>
+    </details>
   );
 };
 
