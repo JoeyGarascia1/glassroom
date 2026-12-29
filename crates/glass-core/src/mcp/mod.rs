@@ -41,6 +41,8 @@ use tokio_util::sync::CancellationToken;
 /// Many MCP clients give up on a tool call after 60 seconds and then retry, which would start a
 /// duplicate job. Answer well before that.
 pub const SYNC_WINDOW: Duration = Duration::from_secs(45);
+/// Even if starting the job took most of that, since many answers come at once.
+const SHORTEST_WAIT: Duration = Duration::from_secs(2);
 
 /// Claude Code keeps one call open far longer and lets the conversation go on meanwhile, but gives
 /// up after five minutes without a sign of life. A client that can't get progress gets less.
@@ -254,7 +256,7 @@ fn job_blocks(job: &JobStatusSnapshot, offset: usize) -> Vec<ContentBlock> {
         notes.push(if quotes.differs.is_empty() && quotes.not_in_file.is_empty() {
             "The lines in `quotes.in_file` are in the files word for word, so don't open the files to check that. Whether they support the answer is for you to judge."
         } else {
-            "GLASSROOM looked the quoted lines up in the files. Don't rely on those under `differs` or `not_in_file`."
+            "GLASSROOM looked up the quoted lines, dates and numbers in the files. Don't rely on those under `differs`, where `file_says` has the file's own text, or under `not_in_file`."
         }.into());
     }
     let followup = job.user_followup.as_ref().map(|f| {
@@ -337,10 +339,12 @@ fn progress_line(job: &JobStatusSnapshot) -> String {
 fn task_of(job: &JobStatusSnapshot) -> Task {
     let now = chrono::Utc::now().to_rfc3339();
     let created = job.created_at.clone().unwrap_or_else(|| now.clone());
+    let by_agent = job.cancelled_by.as_deref() == Some(CancelledBy::Agent.as_str());
     let status = match job.phase.as_str() {
-        // A failed job still has a result to read; "failed" would mean the request itself broke
-        "completed" | "failed" => TaskStatus::Completed,
-        "cancelled" => TaskStatus::Cancelled,
+        "cancelled" if by_agent => TaskStatus::Cancelled,
+        // A failed job still has a result to read; "failed" would mean the request itself broke.
+        // So does one the user stopped: "cancelled" would leave the agent guessing why
+        "completed" | "failed" | "cancelled" => TaskStatus::Completed,
         _ => TaskStatus::Working,
     };
     Task::new(job.job_id.clone(), status, created, now)
@@ -481,7 +485,10 @@ impl GlassMcpHandler {
             Some("LM Studio doesn't offer this model's setting for reasoning, so it reasoned as much as it usually does. Tell the user once: GLASSROOM's Models page says what helps.".to_string())
         } else {
             level.map(|l| {
-                format!("This model has no `{}` level of reasoning, so it worked as usual.", l.as_str())
+                let used = model.closest(l).map(Reasoning::as_str);
+                let used = used.filter(|used| model.reasoning_options.iter().any(|o| o == used));
+                let used = used.map_or("worked as usual".to_string(), |used| format!("used `{used}`"));
+                format!("This model has no `{}` level of reasoning, so it {used}.", l.as_str())
             })
         };
         let damage = files.iter().filter_map(AttachedFile::damage);
@@ -685,11 +692,14 @@ impl GlassMcpHandler {
         Parameters(args): Parameters<DelegateTaskArgs>,
         context: RequestContext<RoleServer>,
     ) -> CallToolResponse {
+        let called = Instant::now();
         let started = match self.start(&args, &context).await {
             Ok(started) => started,
             Err(err) => return failed(err).into(),
         };
-        let job = self.wait(&started.job_id, SYNC_WINDOW, &context).await;
+        // Starting LM Studio first can take half a minute, and Codex gives up after one
+        let left = SYNC_WINDOW.saturating_sub(called.elapsed()).max(SHORTEST_WAIT);
+        let job = self.wait(&started.job_id, left, &context).await;
         if context.ct.is_cancelled() {
             // The client cancelled the call or went away, so nobody is waiting for the answer
             self.core

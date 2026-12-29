@@ -10,7 +10,7 @@ use glass_core::GlassCore;
 use glass_core::config::{AppConfig, ProviderMode};
 use glass_core::provider::Reasoning;
 use glass_core::roles::{ModelRole, RoleModel};
-use glass_core::runner::StartTurnRequest;
+use glass_core::runner::{CancelledBy, StartTurnRequest};
 use glass_core::runner::admission::MemoryState;
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -19,8 +19,9 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 
 const TASKS: &str = "io.modelcontextprotocol/tasks";
-const MODELS: [&str; 10] = [
+const MODELS: [&str; 11] = [
     "echo", "held", "held-too", "cut", "long", "thinker", "picky", "small", "swollen", "quoter",
+    "qwen4",
 ];
 
 /// Right, right but shortened and wrapped, changed, invented, and from the task itself
@@ -61,6 +62,7 @@ async fn models(State(f): State<Arc<Fake>>) -> Json<Value> {
             let reasoning = match *id {
                 "thinker" => json!({"allowed_options": ["off", "on"], "default": "on"}),
                 "picky" => json!({"allowed_options": ["low", "medium", "high"], "default": "medium"}),
+                "qwen4" => json!({"allowed_options": ["off", "low", "high", "xhigh"], "default": "high"}),
                 _ => Value::Null,
             };
             json!({"type": "llm", "key": id, "display_name": id, "architecture": "test",
@@ -767,6 +769,18 @@ async fn long_waits_and_tasks() {
             mcp.result("tasks/get", by.clone()).await["status"] == "cancelled"
         })
         .await;
+        // A job the user stopped has a result that says so, instead of a bare "cancelled"
+        let task = start("held").await;
+        let by = json!({"taskId": task["taskId"]});
+        r.core.cancel_run_by(task["taskId"].as_str().unwrap(), CancelledBy::User).await;
+        eventually("the user's stop has arrived", async || {
+            mcp.result("tasks/get", by.clone()).await["status"] == "completed"
+        })
+        .await;
+        let stopped = mcp.result("tasks/get", by).await;
+        let (facts, _, is_error) = unpack(&stopped["result"]);
+        assert_eq!((&facts["status"], &facts["cancelled_by"], is_error), (&json!("cancelled"), &json!("user"), true));
+        assert!(facts["note"].as_str().unwrap().contains("Ask them before"), "{facts}");
         // A short task still answers directly
         let args = json!({"name": "delegate_local_task", "arguments": {"task": "t", "model": "echo"}});
         assert_eq!(unpack(&mcp.result("tools/call", args).await).1, "ok");
@@ -816,6 +830,10 @@ async fn reasoning_can_be_set_per_task() {
         assert_eq!(effort, Value::Null);
         assert!(note.contains(&format!("no `{level}` level")), "{note}");
     }
+    // Nothing in between: the next one up, and the agent hears which
+    let (effort, note) = run("qwen4", json!("medium")).await;
+    assert_eq!(effort, "high");
+    assert!(note.contains("no `medium` level of reasoning, so it used `high`"), "{note}");
     // Refused by LM Studio: asked again without it
     let before = r.fake.chats.lock().unwrap().len();
     assert_eq!(run("picky", json!("high")).await.0, Value::Null);

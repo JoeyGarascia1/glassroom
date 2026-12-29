@@ -204,6 +204,12 @@ pub fn header(about: &Value) -> String {
     format!("<file path=\"{path}\"{}>", lines.unwrap_or_default())
 }
 
+/// The path and the first and last line a stored file covers.
+pub fn covers(about: &Value) -> (&str, u32, u32) {
+    let (from, to) = line_range(about).map_or((1, u32::MAX), |(from, to)| (from as u32, to as u32));
+    (about["path"].as_str().unwrap_or_default(), from, to)
+}
+
 /// A stored file as the model sees it.
 pub fn for_model(about: &Value, text: &str) -> String {
     format!("{}\n{text}\n</file>", header(about))

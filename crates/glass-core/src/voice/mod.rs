@@ -10,10 +10,11 @@ use crate::runner::{StartTurnRequest, answer_limit, estimate_tokens};
 use crate::GlassCore;
 use anyhow::{anyhow, Result};
 use chrono::Utc;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::VecDeque;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, LazyLock, Weak};
 use std::time::Duration;
 use stt::SttWorker;
 use tokio::sync::broadcast::error::RecvError;
@@ -494,9 +495,10 @@ impl VoiceDirector {
         };
 
         self.push_interaction(interaction.clone()).await;
-        let current = self.advance(turn, VoiceStatus::Standby).await;
-        if current && !self.tts.is_muted() {
-            self.tts.speak(spoken_excerpt(&interaction.reply, 240), true);
+        self.advance(turn, VoiceStatus::Standby).await;
+        // A quick answer was spoken while it was written
+        if interaction.kind != "quick_qa" {
+            self.speak_on(&mut Speech::default(), &interaction.reply, true, turn).await;
         }
         self.publish_snapshot(&core).await;
         Ok(interaction)
@@ -669,7 +671,7 @@ impl VoiceDirector {
         let answer = tokio::select! {
             biased;
             _ = &mut stop_rx => Err(anyhow!(STOPPED)),
-            res = self.stream_quick_answer(core, &fast_model, &transcript) => res,
+            res = self.stream_quick_answer(core, &fast_model, &transcript, turn) => res,
         };
         core.runner.end_aux_run(run).await;
         let answer = answer?;
@@ -693,6 +695,7 @@ impl VoiceDirector {
         core: &Arc<GlassCore>,
         fast_model: &str,
         transcript: &str,
+        turn: u64,
     ) -> Result<String> {
         let context = core.ensure_model_ready_for_inference(fast_model).await?;
 
@@ -729,11 +732,15 @@ impl VoiceDirector {
 
         let mut answer = String::new();
         let mut thought = String::new();
+        let mut speech = Speech::default();
         while let Some(block) = rx.recv().await {
             match block {
                 StreamBlock::ThoughtDelta(delta) => thought.push_str(&delta),
                 StreamBlock::ReasoningWasAnswer => answer = std::mem::take(&mut thought),
-                StreamBlock::TextDelta(delta) => answer.push_str(&delta),
+                StreamBlock::TextDelta(delta) => {
+                    answer.push_str(&delta);
+                    self.speak_on(&mut speech, &answer, false, turn).await;
+                }
                 StreamBlock::Error(msg) => return Err(anyhow!(msg)),
                 _ => {}
             }
@@ -741,7 +748,19 @@ impl VoiceDirector {
         if answer.trim().is_empty() {
             answer = "The local model returned no text for that question.".to_string();
         }
+        self.speak_on(&mut speech, &answer, true, turn).await;
         Ok(answer)
+    }
+
+    /// Says what has come to a text's first sentences since the last time, unless the user has
+    /// stopped this turn. Holding the state keeps a stop from slipping in between.
+    async fn speak_on(&self, speech: &mut Speech, text: &str, is_whole: bool, turn: u64) {
+        let first = speech.said == 0;
+        let Some(next) = speech.next(text, is_whole) else { return };
+        let state = self.state.read().await;
+        if state.turn == turn {
+            self.tts.speak(next, first);
+        }
     }
 
     /// Promotes an ephemeral Quick Research Q&A card into a persisted SQLite chat thread.
@@ -955,19 +974,109 @@ fn pretty_model(model_id: &str) -> String {
         .replace('-', " ")
 }
 
-fn spoken_excerpt(text: &str, max_chars: usize) -> String {
-    let clean = text
-        .replace("```", " ")
-        .replace("###", "")
-        .replace("##", "")
-        .replace("**", "")
-        .replace('`', "");
-    let compact: String = clean.split_whitespace().collect::<Vec<_>>().join(" ");
-    if compact.chars().count() <= max_chars {
-        compact
-    } else {
-        compact.chars().take(max_chars).collect()
+/// About so much of an answer is spoken, up to the end of a sentence. The rest is on the screen.
+const SPOKEN_CHARS: usize = 280;
+
+static LINK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"!?\[([^\]]*)\]\([^)]*\)").expect("a fixed pattern"));
+static ADDRESS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"https?://\S*[\w/]").expect("a fixed pattern"));
+static LINE_START: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:#{1,6}\s+|>\s*|[-*•+]\s+|\d{1,3}[.)](?:\s+|$))+").expect("a fixed pattern"));
+
+/// How far the beginning of an answer has been spoken while it is still being written.
+#[derive(Default)]
+struct Speech {
+    /// Sentences, and their characters
+    said: usize,
+    chars: usize,
+    is_over: bool,
+}
+
+impl Speech {
+    /// The sentences of `text` that are finished and weren't there the last time.
+    fn next(&mut self, text: &str, is_whole: bool) -> Option<String> {
+        if self.is_over {
+            return None;
+        }
+        let ready = if is_whole { text } else { &text[..finished(text)] };
+        let mut new: Vec<String> = Vec::new();
+        for sentence in sentences(ready).into_iter().skip(self.said) {
+            let length = sentence.chars().count();
+            if self.said > 0 && self.chars + length > SPOKEN_CHARS {
+                self.is_over = true;
+                break;
+            }
+            self.said += 1;
+            self.chars += length;
+            new.push(sentence);
+        }
+        if is_whole {
+            self.is_over = true;
+            if self.said == 0 && !text.trim().is_empty() {
+                return Some("The answer is on the screen.".to_string());
+            }
+        }
+        (!new.is_empty()).then(|| new.join(" "))
     }
+}
+
+/// Where a sentence ends: after its last sign, or None. "3.5" and "main.rs" have none inside.
+fn sentence_end(c: char, next: Option<char>) -> bool {
+    matches!(c, '。' | '！' | '？')
+        || (matches!(c, '.' | '!' | '?') && next.is_some_and(char::is_whitespace))
+}
+
+/// The length of the part of a growing text that ends with a sentence or a line.
+fn finished(text: &str) -> usize {
+    let mut signs = text.char_indices().rev();
+    let mut next = None;
+    signs
+        .find_map(|(at, c)| {
+            let ends = c == '\n' || sentence_end(c, next);
+            next = Some(c);
+            ends.then_some(at + c.len_utf8())
+        })
+        .unwrap_or(0)
+}
+
+/// The sentences of an answer the way a person would read them out: no code, no tables, and the
+/// words of a link instead of its address.
+fn sentences(text: &str) -> Vec<String> {
+    let mut all = Vec::new();
+    let mut is_code = false;
+    for line in text.lines().map(str::trim) {
+        if line.starts_with("```") || line.starts_with("~~~") {
+            is_code = !is_code;
+            continue;
+        }
+        if is_code || line.starts_with('|') {
+            continue;
+        }
+        let line = LINE_START.replace(line, "");
+        let line = LINK.replace_all(&line, "$1");
+        let line = ADDRESS.replace_all(&line, "a web address").replace("**", "").replace('`', "");
+        let mut from = 0;
+        let mut signs = line.char_indices().peekable();
+        while let Some((at, c)) = signs.next() {
+            let next = signs.peek().map(|(_, c)| *c);
+            if next.is_none() || sentence_end(c, next) {
+                let sentence = line[from..at + c.len_utf8()].trim();
+                from = at + c.len_utf8();
+                if sentence.contains(char::is_alphanumeric) {
+                    all.push(whole_words(sentence));
+                }
+            }
+        }
+    }
+    all
+}
+
+/// A sentence without an end, as models sometimes write, stops after a word.
+fn whole_words(sentence: &str) -> String {
+    let Some((limit, _)) = sentence.char_indices().nth(2 * SPOKEN_CHARS) else {
+        return sentence.to_string();
+    };
+    let end = sentence[..limit].rfind(char::is_whitespace).unwrap_or(limit);
+    sentence[..end].to_string()
 }
 
 #[cfg(test)]
@@ -1004,6 +1113,44 @@ mod tests {
         tokio::time::sleep(HOLD).await;
         assert_eq!(ended.speak_at(), Some(now + HOLD));
         assert_eq!(ended.take_summary(), "One local job finished.");
+    }
+
+    /// Feeds an answer in small pieces, as a model writes it.
+    fn spoken(answer: &str) -> Vec<String> {
+        let (mut speech, mut so_far, mut said) = (Speech::default(), String::new(), Vec::new());
+        for c in answer.chars() {
+            so_far.push(c);
+            said.extend(speech.next(&so_far, false));
+        }
+        said.extend(speech.next(&so_far, true));
+        said
+    }
+
+    #[test]
+    fn sentences_are_spoken_as_they_are_finished() {
+        assert_eq!(
+            spoken("## Short\n\nVersion 3.5 is **out**. See [the notes](https://a.b/c) in `main.rs`! It is"),
+            ["Short", "Version 3.5 is out.", "See the notes in main.rs!", "It is"]
+        );
+        assert_eq!(
+            spoken("Run this:\n```sh\nrm -r x. y\n```\n| a | b. c |\n1. Then look at https://a.b/c.\n"),
+            ["Run this:", "Then look at a web address."]
+        );
+        assert_eq!(spoken("```\ncode\n```\n| a |"), ["The answer is on the screen."]);
+        assert_eq!(spoken("完成了。现在可以用"), ["完成了。", "现在可以用"]);
+        assert_eq!(spoken(" "), Vec::<String>::new());
+    }
+
+    #[test]
+    fn speech_ends_with_a_sentence() {
+        let sentence = "This sentence has just about fifty characters in it.";
+        let said = spoken(&[sentence; 20].join(" "));
+        assert_eq!(said, [sentence; 5]);
+        // The same in one piece
+        let whole = Speech::default().next(&[sentence; 20].join(" "), true).unwrap();
+        assert_eq!(whole, said.join(" "));
+        let endless = spoken(&"word ".repeat(1000));
+        assert!(endless.len() == 1 && endless[0].ends_with("word") && endless[0].len() < 600);
     }
 
     #[tokio::test]

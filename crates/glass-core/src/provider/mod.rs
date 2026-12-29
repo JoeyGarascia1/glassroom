@@ -134,10 +134,10 @@ impl ModelInfo {
         match wanted {
             level if self.offers(level) => Some(level),
             Reasoning::Off if has_low => Some(Reasoning::Low),
+            // Qwen4 has nothing in between, and "medium" is asked for to judge something
+            Reasoning::Medium if self.offers(Reasoning::High) => Some(Reasoning::High),
             // Only a switch, and it is on
-            Reasoning::Low | Reasoning::Medium if !has_low && self.offers(Reasoning::High) => {
-                Some(Reasoning::High)
-            }
+            Reasoning::Low if !has_low && self.offers(Reasoning::High) => Some(Reasoning::High),
             _ => None,
         }
     }

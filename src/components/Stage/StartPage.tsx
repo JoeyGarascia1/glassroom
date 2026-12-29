@@ -119,7 +119,7 @@ export const StartPage: React.FC = () => {
         {needsLmStudio && (
           <Notice
             title="First, install LM Studio"
-            text="It runs the models. GLASSROOM connects to it by itself the next time it opens. Until then, every reply here is invented."
+            text="It runs the models. Open it once after installing it, and GLASSROOM connects to it by itself. Until then, every reply here is invented."
           >
             <button
               type="button"
@@ -136,7 +136,7 @@ export const StartPage: React.FC = () => {
             title="Mock mode: replies are invented"
             text={
               config.auto_live
-                ? "No model is running. Once LM Studio is installed, GLASSROOM switches to your real models the next time it opens."
+                ? "No model is running. As soon as LM Studio is installed, GLASSROOM switches to your real models by itself."
                 : "No model is running. Switch to Live to use your models in LM Studio."
             }
           >

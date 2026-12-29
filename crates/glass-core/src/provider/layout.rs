@@ -347,12 +347,21 @@ fn parse(config: &Value) -> Option<ContextLayout> {
     let window = n("sliding_window").or_else(|| n("sliding_window_size"));
     let local = c.get("local_layer_ids").and_then(Value::as_array);
     let kinds = c.get("layer_types").and_then(Value::as_array);
+    // One letter for each layer, as in Nemotron
+    let letters = c.get("hybrid_override_pattern").and_then(Value::as_str);
+    let letters = letters.filter(|l| l.is_ascii() && l.len() as u64 == layers).map(str::as_bytes);
     let kept = |layer: u64| {
         let kept = if let Some(kinds) = kinds.filter(|k| k.len() as u64 == layers) {
             match kinds[layer as usize].as_str() {
                 Some("sliding_attention" | "hybrid_sliding") => Kept::Window,
                 Some("linear_attention" | "mamba" | "conv") => Kept::State,
                 // Unknown kinds count in full, so a mistake can only reserve too much
+                _ => Kept::All,
+            }
+        } else if let Some(letters) = letters {
+            match letters[layer as usize] {
+                // Mamba, experts and plain layers. Attention is `*`
+                b'M' | b'E' | b'-' => Kept::State,
                 _ => Kept::All,
             }
         } else if let Some(local) = local {
@@ -444,6 +453,16 @@ mod tests {
         assert!(!layout.one_job);
         let gb = (layout.bytes_per_token as u64 * 65_536 + layout.fixed_bytes) as f64 / 1024f64.powi(3);
         assert!((0.8..1.1).contains(&gb), "got {gb}");
+
+        let mut nemotron = json!({
+            "head_dim": 128, "hidden_size": 2688, "num_attention_heads": 32,
+            "num_hidden_layers": 52, "num_key_value_heads": 2,
+            "hybrid_override_pattern": "MEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEMEME"});
+        let layout = parse(&nemotron).unwrap();
+        assert_eq!((layout.bytes_per_token, layout.one_job), (6 * 1024, true));
+        // A pattern for another number of layers says nothing about these
+        nemotron["num_hidden_layers"] = 51.into();
+        assert_eq!(parse(&nemotron).unwrap().bytes_per_token, 51 * 1024);
 
         let qwen4 = json!({"text_config": {
             "head_dim": 256, "hidden_size": 2048, "num_attention_heads": 16,

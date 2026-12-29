@@ -23,12 +23,24 @@ pub struct Material {
     pub text: String,
 }
 
+impl Material {
+    /// Takes away the lines a newer copy of the file covers, so nothing counts as found that is
+    /// gone from it.
+    pub fn forget_lines(&mut self, from: u32, to: u32) {
+        let gone = |number: u32| (from..=to).contains(&number);
+        let kept = (self.first_line..).zip(self.text.lines());
+        let kept: Vec<&str> = kept.map(|(number, line)| if gone(number) { "" } else { line }).collect();
+        self.text = kept.join("\n");
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Quotes {
     /// File and line of each quote that is there word for word
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub in_file: Vec<String>,
-    /// Quotes that are almost a line of a file
+    /// Quotes that are almost a line of a file, and values that have a dash for a slash or the
+    /// other way round
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub differs: Vec<Differs>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -68,6 +80,26 @@ static LAST_SIGN: LazyLock<Regex> = LazyLock::new(|| re(r"[.,;:]$"));
 static LEFT_OUT: LazyLock<Regex> = LazyLock::new(|| re(r"\s*(?:\[\s*)?(?:\.\.\.|…)(?:\s*\])?\s*"));
 static MARK: LazyLock<Regex> = LazyLock::new(|| re(r"^(?:>\s*)+"));
 static WORD: LazyLock<Regex> = LazyLock::new(|| re(r"\w{3,}"));
+static VALUE: LazyLock<Regex> = LazyLock::new(|| re(r"[\w.]*[/-][\w./-]*"));
+
+/// The dates, paths and invoice numbers in a text that went through `plain`, and where they start.
+/// "12/14" and "120-150" are none: a share and a range of lines may well be different things.
+fn values(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    VALUE.find_iter(text).filter_map(|found| {
+        let edge = |c: char| matches!(c, '/' | '.' | '-' | '_');
+        let value = found.as_str().trim_start_matches(edge);
+        let at = found.end() - value.len();
+        let value = value.trim_end_matches(edge);
+        let is_value = value.len() >= 6
+            && value.contains(|c: char| c.is_ascii_digit())
+            && match value.matches(['/', '-']).count() {
+                0 => false,
+                1 => value.contains(char::is_alphabetic),
+                _ => true,
+            };
+        is_value.then_some((at, value))
+    })
+}
 
 /// The same text without differences of form: one kind of quotation mark, dash and space, and no
 /// bold or code marks.
@@ -319,6 +351,46 @@ impl Library {
         })
     }
 
+    /// Values the answer has with a dash where the files have a slash, or the other way round. Qwen4
+    /// makes `INV/2026-11-0147` of `INV/2026/11/0147`, which looks right and is another number.
+    fn changed_slashes(&self, answer: &str, asked: &str) -> Vec<Differs> {
+        let alike = |value: &str| value.replace('/', "-");
+        let answer = plain(answer);
+        let mut said: Vec<&str> = Vec::new();
+        let mut in_files: HashMap<String, Vec<(&str, String)>> = HashMap::new();
+        for (_, value) in values(&answer) {
+            if !said.contains(&value) {
+                said.push(value);
+                in_files.entry(alike(value)).or_default();
+            }
+        }
+        if said.is_empty() {
+            return Vec::new();
+        }
+        for file in &self.files {
+            for (at, value) in values(&file.text) {
+                if let Some(known) = in_files.get_mut(&alike(value))
+                    && !known.iter().any(|(other, _)| *other == value)
+                {
+                    known.push((value, file.place(at)));
+                }
+            }
+        }
+        let is_there = |value: &str| {
+            asked.contains(value) || self.files.iter().any(|file| file.text.contains(value))
+        };
+        said.into_iter()
+            .filter_map(|value| {
+                let (file_says, line) = in_files[&alike(value)].first()?;
+                (!is_there(value)).then(|| Differs {
+                    said: shown(value),
+                    line: line.clone(),
+                    file_says: shown(file_says),
+                })
+            })
+            .collect()
+    }
+
     /// The line that shares most with the quote, if that is at least four fifths of it.
     fn nearest(&self, quote: &[char]) -> Option<&Line> {
         if quote.len() > MAX_LINE_CHARS {
@@ -434,7 +506,7 @@ fn shown(text: &str) -> String {
 }
 
 /// `asked` is what the agent wrote itself: a quote from there says nothing about the files. None if
-/// the answer quotes nothing.
+/// the answer quotes nothing and has every value as the files have it.
 pub fn check(answer: &str, files: &[Material], asked: &str) -> Option<Quotes> {
     let library = Library::new(files);
     let asked = plain(asked);
@@ -520,6 +592,12 @@ pub fn check(answer: &str, files: &[Material], asked: &str) -> Option<Quotes> {
         };
         more += usize::from(full);
     }
+    for changed in library.changed_slashes(answer, &asked) {
+        // The line it stands in may already be there as a quote
+        if !result.differs.iter().any(|known| plain(&known.said).contains(&changed.said)) {
+            more += usize::from(add(&mut result.differs, changed, MAX_WRONG));
+        }
+    }
     result.more = (more > 0).then_some(more);
     (result != Quotes::default()).then_some(result)
 }
@@ -545,6 +623,49 @@ mod tests {
         assert!(found("> limit = 2**10 entries per page", "limit = 2**10 entries per page"));
         assert!(found("> The limit is ten entries", "The **limit is** ten **entries**"));
         assert!(found("> **The limit** is ten entries", "The limit is ten entries"));
+    }
+
+    /// The examples of Qwen's discussions 166 and 208.
+    #[test]
+    fn a_dash_for_a_slash_is_noticed() {
+        let text = "INV/2026/11/0147 paid\nREC/2026/0007 open\nsee https://example.com/2025/11/19/a.\n12/14 done, 120/150 left\n2026-11-02 and 2026/11/02\nv2/2026/11/30/b";
+        let files = [Material { path: "/w/list.txt".into(), first_line: 1, text: text.into() }];
+        let changed = |answer: &str| -> Vec<(String, String, String)> {
+            let quotes = check(answer, &files, "Is 2026-11-19 in https://example.com-2025?").unwrap_or_default();
+            quotes.differs.into_iter().map(|d| (d.said, d.line, d.file_says)).collect()
+        };
+        let one = |said: &str, line: &str, says: &str| vec![(said.to_string(), line.to_string(), says.to_string())];
+        assert_eq!(
+            changed("1. **INV/2026-11-0147**, paid"),
+            one("INV/2026-11-0147", "list.txt:1", "INV/2026/11/0147")
+        );
+        assert_eq!(changed("{\"id\": \"REC/2026-0007\"}"), one("REC/2026-0007", "list.txt:2", "REC/2026/0007"));
+        assert_eq!(
+            changed("| https://example.com/2025-11-19/a |"),
+            one("example.com/2025-11-19/a", "list.txt:3", "example.com/2025/11/19/a")
+        );
+        // Once, whether it is quoted or not
+        assert_eq!(changed("> REC/2026-0007 open\n\nREC/2026-0007 is open").len(), 1);
+        for right in [
+            "INV/2026/11/0147, REC/2026/0007.",
+            "lines 12-14 and 120-150",
+            "2026-11-02 is there, and 2026/11/02 is too",
+            "2026/11/30 is part of a longer one",
+            "INV-2026-12-0001 is in no file, and nothing like it is",
+        ] {
+            assert_eq!(changed(right), [], "{right}");
+        }
+    }
+
+    #[test]
+    fn a_newer_copy_takes_the_place_of_the_lines_it_covers() {
+        let text = "first line of the file\nsecond line of the file\nthird line of the file";
+        let mut old = Material { path: "/w/a.txt".into(), first_line: 10, text: text.into() };
+        old.forget_lines(11, 11);
+        let found = |quote: &str| check(quote, &[old.clone()], "").unwrap_or_default().in_file;
+        assert_eq!(found("> first line of the file"), ["a.txt:10"]);
+        assert_eq!(found("> second line of the file"), Vec::<String>::new());
+        assert_eq!(found("> third line of the file"), ["a.txt:12"]);
     }
 
     fn log() -> Vec<Material> {

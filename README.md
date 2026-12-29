@@ -58,7 +58,7 @@ Chats, settings and tests stay on your Mac. Only programs on the same Mac can re
 
 ## Install
 
-You need an Apple Silicon Mac with macOS 14 or later, Xcode's command line tools, [Rust](https://rustup.rs), [Node.js](https://nodejs.org), [CMake](https://cmake.org/download) and [LM Studio](https://lmstudio.ai/download) 0.4.32 or newer. Without LM Studio the app starts in mock mode, with invented models and answers.
+You need an Apple Silicon Mac with macOS 14 or later, Xcode's command line tools, [Rust](https://rustup.rs), [Node.js](https://nodejs.org), [CMake](https://cmake.org/download) and [LM Studio](https://lmstudio.ai/download) 0.4.32 or newer. Without LM Studio the app starts in mock mode, with invented models and answers, and switches to your own models once LM Studio is there.
 
 ```bash
 git clone https://github.com/JoeyGarascia1/glassroom.git

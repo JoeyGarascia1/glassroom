@@ -4,7 +4,8 @@
 # whose answers can change with any update.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-export PATH="$HOME/.cargo/bin:$PATH"
+# The last two are where Homebrew and the CMake app put their programs
+export PATH="$HOME/.cargo/bin:$PATH:/opt/homebrew/bin:/Applications/CMake.app/Contents/bin"
 # Tests must never start or stop the LM Studio on this Mac
 export GLASSROOM_LMS_PATH=/nonexistent/lms
 # They load pretend models, which must fit however little memory is free right now

@@ -53,7 +53,7 @@ pub enum CancelledBy {
 }
 
 impl CancelledBy {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::User => "user",
             Self::Agent => "agent",
@@ -729,16 +729,12 @@ impl StreamRunner {
         let checks_quotes = is_delegated(&origin) && !provider.is_mock();
         let (material, asked) = if checks_quotes { quotable(&messages) } else { Default::default() };
         // Sanitized once the model's context is known, for templates that insist on strict turns
-        let raw_history: Vec<ChatMessageInput> = messages
-            .into_iter()
-            .map(|m| ChatMessageInput {
-                content: text_for_model(&m.blocks),
-                role: match m.role.as_str() {
-                    "orchestrator" => "user".to_string(),
-                    _ => m.role,
-                },
-            })
-            .collect();
+        let raw_history = history_for_model(&messages, true);
+        let short_history = history_for_model(&messages, false);
+        // With another level the prompt begins differently, and the model would read the files again
+        let agents_level = (is_delegated(&chat.origin) && !is_delegated(&origin))
+            .then(|| level_of_last_task(&messages, &req.model_id))
+            .flatten();
 
         // Create assistant response message placeholder
         let assistant_msg_id = Uuid::new_v4().to_string();
@@ -852,7 +848,7 @@ impl StreamRunner {
         let sender_label_bg = sender_label.clone();
         let tools_enabled = req.tools_enabled;
         let simulate_error = req.simulate_error;
-        let reasoning = req.reasoning.or(req.usual_reasoning);
+        let reasoning = req.reasoning.or(req.usual_reasoning).or(agents_level);
         // The user may go on with an agent's chat. Without the same first lines the model would have
         // to read the files in it once more
         let instructed =
@@ -926,8 +922,13 @@ impl StreamRunner {
 
                 // Phase B: Open stream_chat and pump deltas
                 if let Some(ctx_budget) = prepared_ctx {
-                    let (history_messages, trimmed) =
-                        sanitize_history_messages(raw_history.clone(), ctx_budget);
+                    let (mut history_messages, mut trimmed) =
+                        sanitize_history_messages(short_history.clone(), ctx_budget);
+                    if trimmed > 0 {
+                        // What the short one points to may be gone
+                        (history_messages, trimmed) =
+                            sanitize_history_messages(raw_history.clone(), ctx_budget);
+                    }
                     if trimmed > 0 {
                         // A file may also be in a later message, which is still there
                         let sent = |header: &str| history_messages.iter().any(|m| m.content.contains(header));
@@ -1613,18 +1614,20 @@ pub(crate) fn split_notes(b: &MessageBlockRecord) -> Option<(&str, &str)> {
     Some((task, rest.strip_prefix(CONTEXT_LINE)?))
 }
 
-/// The files of a chat, and what was asked about them.
+/// The files of a chat, and what was asked about them. Of a file that was sent again, only the
+/// newest text counts.
 fn quotable(messages: &[MessageRecord]) -> (Vec<Material>, String) {
     let (mut files, mut asked) = (Vec::new(), String::new());
     let blocks = messages.iter().filter(|m| m.role != "assistant").flat_map(|m| &m.blocks);
     for b in blocks.filter(|b| b.block_type == "text") {
         let about = &block_meta(b)["file"];
         match about["path"].as_str() {
-            Some(path) => files.push(Material {
-                path: path.to_string(),
-                first_line: about["lines"][0].as_u64().unwrap_or(1) as u32,
-                text: b.content.clone(),
-            }),
+            Some(path) => {
+                let (_, from, to) = files::covers(about);
+                let older = files.iter_mut().filter(|file: &&mut Material| file.path == path);
+                older.for_each(|file| file.forget_lines(from, to));
+                files.push(Material { path: path.to_string(), first_line: from, text: b.content.clone() });
+            }
             None => {
                 asked.push_str(&b.content);
                 asked.push('\n');
@@ -1634,15 +1637,66 @@ fn quotable(messages: &[MessageRecord]) -> (Vec<Material>, String) {
     (files, asked)
 }
 
+/// How much the model thought about the last thing an agent asked in this chat, if it was this model.
+fn level_of_last_task(messages: &[MessageRecord], model_id: &str) -> Option<Reasoning> {
+    let at = messages.iter().rposition(|m| m.role == "orchestrator")?;
+    let answer = messages[at + 1..].iter().find(|m| m.role == "assistant")?;
+    if answer.model_id.as_deref() != Some(model_id) {
+        return None;
+    }
+    let level = answer.blocks.iter().find_map(|b| Some(block_meta(b)["thinking_level"].as_str()?.to_string()))?;
+    match level.as_str() {
+        "on" => Some(Reasoning::High),
+        "none" => Some(Reasoning::Off),
+        _ => Reasoning::read(Some(level)),
+    }
+}
+
+/// A file that was sent in this chat: its path, its first and last line, and its text.
+type SentFile<'a> = (String, u32, u32, &'a str);
+
+/// Whether the lines both copies have are different.
+fn has_changed(old: &SentFile, new: &SentFile) -> bool {
+    let (from, to) = (old.1.max(new.1), old.2.min(new.2));
+    let common = |file: &SentFile| {
+        let lines = (file.1..).zip(file.3.lines().map(str::to_string));
+        lines.filter(|(number, _)| (from..=to).contains(number)).collect::<Vec<_>>()
+    };
+    from <= to && common(old) != common(new)
+}
+
+/// The messages of a chat as the model gets them. With `repeat`, a file that was sent before and
+/// hasn't changed goes out again in full. Without, the model is only told that it has it.
+fn history_for_model<'a>(messages: &'a [MessageRecord], repeat: bool) -> Vec<ChatMessageInput> {
+    let mut sent = Vec::new();
+    let input = |m: &'a MessageRecord| ChatMessageInput {
+        role: if m.role == "orchestrator" { "user".to_string() } else { m.role.clone() },
+        content: text_for_model(&m.blocks, &mut sent, repeat),
+    };
+    messages.iter().map(input).collect()
+}
+
 /// A saved message as the model gets it, without error banners. Whatever is long comes before the
 /// question: models answer better that way, and another question about the same files can reuse
 /// what the engine has already read.
-fn text_for_model(blocks: &[MessageBlockRecord]) -> String {
+fn text_for_model<'a>(blocks: &'a [MessageBlockRecord], sent: &mut Vec<SentFile<'a>>, repeat: bool) -> String {
     let (mut files, mut text) = (Vec::new(), Vec::new());
     for b in blocks.iter().filter(|b| b.block_type == "text") {
         let meta = block_meta(b);
         if meta["file"].is_object() {
-            files.push(files::for_model(&meta["file"], &b.content));
+            let about = &meta["file"];
+            let (path, from, to) = files::covers(about);
+            let file: SentFile = (path.to_string(), from, to, &b.content);
+            let again = !repeat && sent.iter().rfind(|old| old.0 == file.0 && old.1 <= to && from <= old.2) == Some(&file);
+            let changed = sent.iter().any(|old| old.0 == file.0 && has_changed(old, &file));
+            files.push(if again {
+                format!("{} is above and has not changed since.", files::label(about))
+            } else if changed {
+                format!("This copy of {path} is newer than any before it. Only this one counts.\n{}", files::for_model(about, &b.content))
+            } else {
+                files::for_model(about, &b.content)
+            });
+            sent.push(file);
         } else if meta["error"] != true {
             text.push(match split_notes(b) {
                 Some((task, notes)) => format!("<context>\n{notes}\n</context>\n\n{task}"),

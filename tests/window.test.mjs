@@ -710,6 +710,39 @@ test("the sidebar starts with a few models, and then keeps to what is pinned", (
   assert.deepEqual(calls.at(-1), ["setUiState", "pinnedModelIds", ["d", "b", "c"]]);
   for (const id of ["d", "b", "c"]) s().togglePinModel(id);
   assert.deepEqual(pinnedModels(s()), [], "none is a choice, too");
+
+  // Brought along from another Mac
+  store.setState({ pinnedModelIds: ["gone", "b"] });
+  assert.deepEqual(pinnedModels(s()), ["gone", "b"]);
+  store.setState({ pinnedModelIds: ["gone", "gone too"] });
+  assert.deepEqual(pinnedModels(s()), ["d", "a", "b"], "otherwise the sidebar would have no switch");
+  store.setState({ models: [] });
+  assert.deepEqual(pinnedModels(s()), ["gone", "gone too"], "LM Studio may only be closed");
+});
+
+test("a new chat takes the main model unless another one is loaded", () => {
+  const models = (...loaded) =>
+    ["a", "b", "main"].map((id) => ({ id, state: loaded.includes(id) ? "loaded" : "unloaded", reasoning_options: [] }));
+  const first = (list, model = "main") => {
+    store.setState({ models: [], selectedModelId: "", config: { main_model: { now: { model } } } });
+    event("models_updated", list);
+    return s().selectedModelId;
+  };
+  assert.equal(first(models()), "main");
+  assert.equal(first(models("b")), "b", "that one answers at once");
+  assert.equal(first(models("b", "main")), "main");
+  assert.equal(first(models(), "gone"), "a");
+  event("models_updated", models("b"));
+  assert.equal(s().selectedModelId, "a", "a choice stays");
+});
+
+test("LM Studio that comes while the app is open is found", async () => {
+  answers.getBootstrapState = () => ({ lms_env: { lms_path: "/lms" } });
+  store.setState({ config: { provider_mode: "mock", auto_live: true }, lmsEnv: { lms_path: null } });
+  event("settings_changed", { provider_mode: "live", auto_live: false });
+  await settled();
+  assert.equal(s().lmsEnv.lms_path, "/lms");
+  assert.equal(s().config.provider_mode, "live");
 });
 
 test("the switches decide which model answers", async () => {

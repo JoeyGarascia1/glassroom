@@ -244,9 +244,10 @@ impl ReasoningSupport {
     }
 
     /// The template of such a model opens `<think>` in the prompt, so the output may carry only
-    /// the closing tag.
+    /// the closing tag. A model with levels, such as Muse Glimmer, can't be told apart that way: it
+    /// may answer without thinking first, and that answer must not pass for a thought.
     fn always_on(&self) -> bool {
-        self.supported && !self.options.is_empty() && !self.has("off")
+        self.options.iter().all(|o| o == "on") && self.has("on")
     }
 
     /// The model's own setting that comes closest to the wish, or none when it has nothing like it.
@@ -256,7 +257,7 @@ impl ReasoningSupport {
             // The least it can do
             Reasoning::Off | Reasoning::Low if self.has("low") => Some("low"),
             Reasoning::Medium if self.has("medium") => Some("medium"),
-            Reasoning::High if self.has("high") => Some("high"),
+            Reasoning::Medium | Reasoning::High if self.has("high") => Some("high"),
             // Only on or off: "on" is the default for nearly all of them
             Reasoning::Low | Reasoning::Medium | Reasoning::High
                 if self.has("on") && self.default.as_deref() == Some("off") =>
@@ -852,7 +853,13 @@ mod tests {
             settings(model(&["low", "medium", "high"], "medium")),
             [Some("low"), Some("low"), Some("medium"), Some("high")]
         );
+        // Qwen4 has no "medium", and says "high" is its default
+        let qwen4 = model(&["off", "low", "high", "xhigh"], "high");
+        assert_eq!(settings(qwen4.clone()), [Some("off"), Some("low"), Some("high"), Some("high")]);
         assert_eq!(settings(model(&["on"], "on")), [None; 4]);
+        // Only a plain "on" tells that the output begins in the middle of a thought
+        let muse = model(&["low", "medium", "high", "xhigh"], "xhigh");
+        assert!(!muse.always_on() && !qwen4.always_on() && muse.supported);
         assert_eq!(settings(ReasoningSupport::default()), [None; 4]);
     }
 }

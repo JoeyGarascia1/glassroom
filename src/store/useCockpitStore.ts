@@ -86,14 +86,20 @@ const MAX_FILE_BYTES = 1_000_000;
 /** Chats per page; matches `CHAT_PAGE_SIZE` in the backend. */
 export const CHAT_PAGE = 200;
 
-/** Keeps the preferred model if it is installed, else a loaded one, else the first one.
- *  With no list (engine offline) the preference stands, and the backend validates it on send. */
-export function pickModel(models: ModelInfo[], ...preferred: string[]): string {
+/** Keeps the preferred model if it is installed. Else one that is loaded, or the main model, which
+ *  comes first either way. Only then the first one in the list. With no list (engine offline) the
+ *  preference stands, and the backend validates it on send. */
+export function pickModel(
+  { models, config }: Pick<CockpitState, "models" | "config">,
+  ...preferred: string[]
+): string {
   if (models.length === 0) return preferred[0] ?? "";
   for (const id of preferred) {
     if (models.some((m) => m.id === id)) return id;
   }
-  return (models.find((m) => m.state === "loaded") ?? models[0]).id;
+  const main = models.find((m) => m.id === config?.main_model?.now?.model);
+  const isLoaded = (m?: ModelInfo) => m?.state === "loaded";
+  return ((isLoaded(main) ? main : models.find(isLoaded)) ?? main ?? models[0]).id;
 }
 
 /** How many models the sidebar shows before the user has pinned any */
@@ -102,15 +108,16 @@ const PINS_AT_FIRST = 3;
 const WIDE = 900;
 
 /** The models with a switch in the sidebar. Until the user chooses, the main and the bulk model and
- *  the first of the others. */
+ *  the first of the others. So it is again once none of the chosen ones is installed, as on a new Mac. */
 export function pinnedModels(
   s: Pick<CockpitState, "models" | "pinnedModelIds" | "config">
 ): string[] {
-  if (s.pinnedModelIds) return s.pinnedModelIds;
+  const isInstalled = (id?: string): id is string => s.models.some((m) => m.id === id);
+  const pinned = s.pinnedModelIds;
+  if (pinned && (!pinned.length || !s.models.length || pinned.some(isInstalled))) return pinned;
   const roles = [s.config?.main_model?.now?.model, s.config?.bulk_model?.now?.model];
   const first = [...roles, ...s.models.map((m) => m.id)];
-  const installed = first.filter((id): id is string => s.models.some((m) => m.id === id));
-  return [...new Set(installed)].slice(0, PINS_AT_FIRST);
+  return [...new Set(first.filter(isInstalled))].slice(0, PINS_AT_FIRST);
 }
 
 const byNewest = (a: ChatRecord, b: ChatRecord) => b.updated_at.localeCompare(a.updated_at);
@@ -358,13 +365,13 @@ export const composerTarget = (s: OpenChats & Pick<CockpitState, "activeTab">) =
 
 /** The model that answers next in an open chat: the one chosen in its message box */
 export function nextModel(
-  s: OpenChats & Pick<CockpitState, "activeTab" | "selectedModelId" | "parkedBoxes" | "models">,
+  s: OpenChats & Pick<CockpitState, "activeTab" | "selectedModelId" | "parkedBoxes" | "models" | "config">,
   chatId: string,
   own: string
 ): string {
   if (composerTarget(s) === chatId) return s.selectedModelId;
   const chosen = s.parkedBoxes[chatId]?.model;
-  return pickModel(s.models, ...(chosen ? [chosen, own] : [own]));
+  return pickModel(s, ...(chosen ? [chosen, own] : [own]));
 }
 
 /** The same change to every copy of a chat's record */
@@ -837,7 +844,7 @@ export const useCockpitStore = create<CockpitState>((set, get) => ({
       chatsPagedThrough: state.chats[state.chats.length - 1]?.updated_at ?? null,
       hasOlderChats: state.chats.length >= CHAT_PAGE,
       selectedModelId: pickModel(
-        state.models,
+        state,
         state.chats.find((c) => c.id === savedPrimary)?.model_id ?? ""
       ),
       theme: savedTheme,
@@ -1048,10 +1055,11 @@ export const useCockpitStore = create<CockpitState>((set, get) => ({
       set({
         config: state.config,
         models: state.models,
-        selectedModelId: pickModel(state.models),
+        selectedModelId: pickModel(state),
         memory: state.memory,
         engineHealth: state.engine_health,
         engineDetail: state.engine_detail,
+        lmsEnv: state.lms_env,
         mcpEndpoint: state.mcp_endpoint,
         mcpError: state.mcp_error,
       });
@@ -1443,7 +1451,7 @@ export const useCockpitStore = create<CockpitState>((set, get) => ({
     const { [chatId]: _, ...waitingMessages } = s.waitingMessages;
     set({ waitingMessages });
     try {
-      const model = pickModel(s.models, message.model);
+      const model = pickModel(s, message.model);
       if (!model) throw "There is no model to send it to";
       await api.sendChatMessage(
         {
@@ -1795,7 +1803,7 @@ export const useCockpitStore = create<CockpitState>((set, get) => ({
         boxChat(state) === owner
           ? state.selectedModelId
           : pickModel(
-              state.models,
+              state,
               ...[state.parkedBoxes[owner ?? NEW_CHAT]?.model, existingChat?.model_id].filter(
                 (id): id is string => Boolean(id)
               )
@@ -1998,7 +2006,7 @@ export const useCockpitStore = create<CockpitState>((set, get) => ({
           case "models_updated":
             models = evt.payload;
             modelsPending = false;
-            selectedModelId = pickModel(models, selectedModelId);
+            selectedModelId = pickModel({ models, config }, selectedModelId);
             // An offer to unload is pointless once the model is gone
             notices = notices.filter(
               (n) =>
@@ -2024,6 +2032,13 @@ export const useCockpitStore = create<CockpitState>((set, get) => ({
             activity24h = evt.payload;
             break;
           case "settings_changed":
+            // LM Studio has come while the app was open. Where it is was only looked up at the start
+            if (config?.provider_mode === "mock" && evt.payload.provider_mode === "live" && !s.lmsEnv?.lms_path) {
+              void api
+                .getBootstrapState()
+                .then((state) => set({ lmsEnv: state.lms_env }))
+                .catch(() => {});
+            }
             config = evt.payload;
             break;
           case "engine_health_changed":
@@ -2356,7 +2371,7 @@ async function loadModelList() {
     useCockpitStore.setState((s) => ({
       models,
       memory,
-      selectedModelId: pickModel(models, s.selectedModelId),
+      selectedModelId: pickModel({ models, config: s.config }, s.selectedModelId),
     }));
   } finally {
     useCockpitStore.setState({ modelsPending: false });
@@ -2449,12 +2464,12 @@ useCockpitStore.subscribe((s, before) => {
   const isNew = () => box !== from || !before.chats.some((c) => c.id === box);
   if (known && (box !== from || s.chats !== before.chats) && isNew()) {
     const chosen = box !== from && box ? s.parkedBoxes[box]?.model : undefined;
-    const model = pickModel(s.models, ...(chosen ? [chosen] : []), known.model_id, s.selectedModelId);
+    const model = pickModel(s, ...(chosen ? [chosen] : []), known.model_id, s.selectedModelId);
     if (model !== s.selectedModelId) change.selectedModelId = model;
   } else if (!box && from && s.selectedModelId === before.selectedModelId) {
     // The model chosen for the text that waited for a new chat
     const chosen = s.parkedBoxes[NEW_CHAT]?.model;
-    if (chosen) change.selectedModelId = pickModel(s.models, chosen, s.selectedModelId);
+    if (chosen) change.selectedModelId = pickModel(s, chosen, s.selectedModelId);
   }
   if (Object.keys(change).length) useCockpitStore.setState(change);
 });

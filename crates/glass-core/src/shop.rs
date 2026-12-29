@@ -126,6 +126,10 @@ fn gguf_file(files: &Value) -> Option<GgufFile> {
             eyes.push(size);
             continue;
         }
+        // A small helper that guesses ahead for the model beside it, no model to choose
+        if name.rsplit('/').next().is_some_and(|name| name.to_lowercase().starts_with("dflash-")) {
+            continue;
+        }
         let name = layout::gguf_part(path).map_or(name, |(model, _)| model);
         match models.iter_mut().find(|(known, _)| known == name) {
             Some((_, total)) => *total += size,
@@ -152,13 +156,21 @@ pub fn add_details(item: &mut ShopModelItem) {
     if item.format != "gguf" {
         return;
     }
-    let Some(file) = published().get(&item.id).and_then(|known| known.gguf.clone()) else {
+    let known = published().get(&item.id).cloned();
+    let looked = known.is_some();
+    let file = known.and_then(|known| known.gguf);
+    let label = match &file {
+        Some(file) => format!("GGUF {}", file.quantization),
+        // It has several files and none of the usual kind, so LM Studio chooses
+        None if looked => "GGUF".to_string(),
+        None => item.quantization.clone(),
+    };
+    item.summary = item.summary.replace(&item.quantization, &label);
+    item.quantization = label;
+    let Some(file) = file else {
         item.size_is_exact = false;
         return;
     };
-    let label = format!("GGUF {}", file.quantization);
-    item.summary = item.summary.replace(&item.quantization, &label);
-    item.quantization = label;
     item.estimated_size_gb = ((file.size_gb * 10.0).round() / 10.0).max(0.1);
     item.size_is_exact = true;
     item.gguf_file = file.one_of_several.then_some(file.quantization);
@@ -387,6 +399,11 @@ mod tests {
         // Nobody knows which of these LM Studio takes
         assert_eq!(gguf_file(&json!([file("M-Q6_K.gguf", GB), file("M-Q8_0.gguf", GB)])), None);
 
+        // The second one only helps the first
+        let helped = json!([file("Muse-INT4-Q4_K.gguf", 18 * GB), file("dflash-Muse-INT4-Q4_K.gguf", GB)]);
+        let found = gguf_file(&helped).unwrap();
+        assert_eq!((found.quantization.as_str(), found.size_gb, found.one_of_several), ("Q4_K", 18.0, false));
+
         let list = json!({"id": "x/A-Test-GGUF", "gguf": {"total": 1, "totalFileSize": 13 * GB}});
         let mut item = parse(&list, "x").unwrap();
         add_details(&mut item);
@@ -394,6 +411,15 @@ mod tests {
         published().insert(item.id.clone(), Published { gguf: gguf_file(&several), ..Default::default() });
         add_details(&mut item);
         assert_eq!((item.estimated_size_gb, item.size_is_exact, item.gguf_file.as_deref()), (18.0, true, Some("Q4_K_M")));
+
+        // No name of a file that isn't there
+        let list = json!({"id": "x/B-Test-GGUF", "gguf": {"total": 1, "totalFileSize": 13 * GB}});
+        let mut item = parse(&list, "x").unwrap();
+        let unusual = json!([file("B-BF16.gguf", 90 * GB), file("B-MXFP4_MOE.gguf", 50 * GB)]);
+        published().insert(item.id.clone(), Published { gguf: gguf_file(&unusual), ..Default::default() });
+        add_details(&mut item);
+        assert_eq!((item.quantization.as_str(), item.size_is_exact, item.gguf_file.as_deref()), ("GGUF", false, None));
+        assert!(!item.summary.contains("Q4_K_M"), "{}", item.summary);
     }
 
     #[test]

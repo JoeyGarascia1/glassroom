@@ -39,7 +39,7 @@ http://127.0.0.1:8420/mcp
 
 ### Waiting
 
-- **Why 45 seconds:** many MCP clients give up on a tool call after about 60 seconds, then retry and create duplicate jobs. Claude Code can wait up to 30 minutes, because GLASSROOM sends it a sign of life every 20 seconds. Clients that support MCP tasks get a task and follow it themselves.
+- **Why 45 seconds:** many MCP clients give up on a tool call after about 60 seconds, then retry and create duplicate jobs. The time LM Studio needs to start counts too. Claude Code can wait up to 30 minutes, because GLASSROOM sends it a sign of life every 20 seconds. Clients that support MCP tasks get a task and follow it themselves.
 - **Extra jobs wait in line.** Agents can use all but one of the parallel runs, so one stays free for your own chats. Other jobs start by themselves when a run ends.
 - **Your own answer goes first.** While a model writes an answer for you, new jobs for that model wait, because reading a long file would slow your answer to a crawl. Jobs for other models start meanwhile, and one that is already running goes on. The `note` says so.
 - **Some models take one job at a time.** With two at once, LM Studio would fill the memory. `list_local_models` marks them with `one_job_at_a_time`.
@@ -50,7 +50,7 @@ http://127.0.0.1:8420/mcp
 ### Models and thinking
 
 - **`model` is optional.** Without it, GLASSROOM uses the **main model** from Models > Installed, or whatever is loaded. With `bulk` it uses the **fast model** set there, for simple work on a lot of material. When you replace a model there, no agent has to learn a new name. An unknown ID returns an error that lists the real IDs.
-- **`reasoning`** sets how much a thinking model thinks first: `off`, `low`, `medium` or `high`. A model that can't stop thinking, like Muse Glimmer, gets `low` for `off`. When neither the agent nor you chose a level, it gets `medium` as your main model. Jobs for the fast model then think a little too, or not at all if the model only knows on and off. A model that doesn't offer the choice works as usual, and the `note` says so.
+- **`reasoning`** sets how much a thinking model thinks first: `off`, `low`, `medium` or `high`. A model that can't stop thinking, like Muse Glimmer, gets `low` for `off`. When neither the agent nor you chose a level, it gets `medium` as your main model. Jobs for the fast model then think a little too, or not at all if the model only knows on and off. A model without a `medium`, like Qwen4, uses `high`. A model that doesn't offer the choice works as usual. The `note` says so either way.
 - **A model that is gone is named.** If a role or an old chat points to a model you deleted, the job runs on another one and its `note` says which and why.
 - **Too long for the model's context:** a task may fill three quarters of it, so there is room for the answer. A longer one is refused before anything loads, with the size of each file, and with ready-made line ranges or groups of files that fit. In a long chat the oldest messages are left out: `history_trimmed` says how many, and the `note` names files that went with them.
 
@@ -58,8 +58,9 @@ http://127.0.0.1:8420/mcp
 
 - **Every job tool answers in the same shape:** first the facts as JSON (`job_id`, `chat_id`, `model`, `status`, `queue_position`, `elapsed_ms`, token counts, `error` and so on), then the output as plain text. Fields without a value are left out. Output over 30,000 characters comes in parts: pass `next_offset` as `offset` to read on.
 - **`truncated: true` means the answer is cut off,** because the model's context was full.
-- **`quotes` tells the agent which quoted lines are real.** GLASSROOM looks up each quoted line in the files of that chat: `in_file` lists those that are there word for word, with their line, `differs` those that were changed, next to what the file says, and `not_in_file` the rest. That says nothing about whether the conclusion is right.
+- **`quotes` tells the agent which quoted lines are real.** GLASSROOM looks up each quoted line in the files of that chat: `in_file` lists those that are there word for word, with their line, `differs` those that were changed, next to what the file says, and `not_in_file` the rest. Dates, paths and numbers with a dash where the file has a slash are under `differs` too, quoted or not. If a file was sent more than once in a chat, only its newest text counts. That says nothing about whether the conclusion is right.
 - **A misspelled parameter is an error** that names the right ones. Nothing runs, so no answer is about the wrong lines.
+- **The same file again** in one chat costs little: if it hasn't changed, the model is only told that it has it.
 - **`cancelled_by` and `user_followup`** tell the agent that you stopped its task, or what you wrote in its chat and the answer you got.
 - **`simulated: true` means mock mode.** The output is invented, not a model's answer. Switch to live in Settings.
 

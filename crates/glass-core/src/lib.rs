@@ -422,6 +422,9 @@ impl GlassCore {
                     let Some(core) = core_weak.upgrade() else {
                         break;
                     };
+                    if core.lm_studio_has_come().await {
+                        tokio::spawn(Arc::clone(&core).go_live());
+                    }
                     core.sample_once(&mut sampler).await;
                     let today = chrono::Local::now().date_naive();
                     if sampler.backup_day.replace(today) != Some(today) {
@@ -1164,7 +1167,14 @@ impl GlassCore {
                 ProviderMode::Mock => core.mock_download(&item).await,
                 ProviderMode::Live => core.live_download(&cfg, &item).await,
             };
-            core.end_download(&item, result, before).await;
+            let arrived = result.is_ok() && cfg.provider_mode == ProviderMode::Live;
+            core.end_download(&item, result, &before).await;
+            if arrived && !before.is_empty() && !core.has_new_model(&before).await {
+                core.events.publish(AppEvent::lasting_notice(format!(
+                    "{} is downloaded, but LM Studio shows no new model for it. It has probably filed it as another version of a model you already have, and goes on using the version chosen there. You can choose in LM Studio, under My Models.",
+                    item.display_name
+                )));
+            }
         });
         Ok(())
     }
@@ -1358,7 +1368,7 @@ impl GlassCore {
                     Ok(_) => format!("{} has finished downloading.", item.display_name),
                     Err(err) => format!("The download of {} stopped: {err}.", item.display_name),
                 }));
-                core.end_download(&item, ended, before).await;
+                core.end_download(&item, ended, &before).await;
             });
         }
     }
@@ -1368,8 +1378,21 @@ impl GlassCore {
         models.into_iter().map(|m| m.id).collect()
     }
 
+    /// LM Studio may take a moment to list what it has just downloaded.
+    async fn has_new_model(&self, before: &HashSet<String>) -> bool {
+        for _ in 0..5 {
+            match self.list_models().await {
+                Ok(models) if models.iter().all(|m| before.contains(&m.id)) => {}
+                // Without a list there is nothing to say either
+                _ => return true,
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
+        false
+    }
+
     /// `before` are the models that were there when the download began.
-    async fn end_download(&self, item: &shop::ShopModelItem, ended: Result<u64>, before: HashSet<String>) {
+    async fn end_download(&self, item: &shop::ShopModelItem, ended: Result<u64>, before: &HashSet<String>) {
         self.fetching().end(&item.id);
         self.downloads.lock().await.remove(&item.id);
         match ended {
@@ -1662,6 +1685,32 @@ impl GlassCore {
         self.events
             .publish(AppEvent::MemoryUpdated(state.memory.clone()));
         Ok(state)
+    }
+
+    /// True once LM Studio is there after this app was opened without it. A user who chose the
+    /// invented answers keeps them.
+    async fn lm_studio_has_come(&self) -> bool {
+        let waits = {
+            let cfg = self.config.read().await;
+            cfg.provider_mode == ProviderMode::Mock && cfg.auto_live
+        };
+        waits
+            && self.runner.active_runs().await.is_empty()
+            && tokio::task::spawn_blocking(LifecycleManager::resolve_lms_binary)
+                .await
+                .is_ok_and(|found| found.is_some())
+    }
+
+    /// Boxed, because the start this leads to is also what began the watch that calls it.
+    fn go_live(self: Arc<Self>) -> futures::future::BoxFuture<'static, ()> {
+        Box::pin(async move {
+            match self.set_provider_mode(ProviderMode::Live).await {
+                Ok(_) => self.events.publish(AppEvent::lasting_notice(
+                    "LM Studio is here now, so GLASSROOM uses your real models from now on.",
+                )),
+                Err(err) => tracing::warn!("Could not switch to live mode: {err}"),
+            }
+        })
     }
 
     pub async fn bootstrap_state(&self) -> Result<BootstrapState> {
