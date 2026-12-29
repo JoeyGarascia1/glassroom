@@ -30,6 +30,9 @@ pub struct DroppedFile {
     pub id: String,
     pub path: String,
     pub tokens: u32,
+    /// What the model can't see of it. Of files that are dropped, `problems` says it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

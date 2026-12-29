@@ -149,7 +149,7 @@ fn read(detail: &ChatDetail) -> Vec<String> {
 }
 
 fn file(name: &str) -> AttachedFile {
-    AttachedFile { path: name.into(), lines: None, text: format!("text of {name}"), tokens: 4 }
+    AttachedFile { path: name.into(), lines: None, text: format!("text of {name}"), tokens: 4, part_of: None }
 }
 
 #[tokio::test]

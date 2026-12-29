@@ -290,6 +290,7 @@ pub fn take_dropped(app: AppHandle, paths: Vec<PathBuf>, at: Option<(f64, f64)>)
                     id: id.clone(),
                     path: file.path.clone(),
                     tokens: file.tokens,
+                    note: None,
                 });
                 dropped.insert(id, file);
             }
@@ -329,6 +330,7 @@ fn keep_for_message(state: &TauriAppState, file: files::AttachedFile) -> Dropped
         id: uuid::Uuid::new_v4().to_string(),
         path: file.path.clone(),
         tokens: file.tokens,
+        note: file.damage(),
     };
     let mut dropped = state.dropped.lock().unwrap_or_else(|e| e.into_inner());
     dropped.insert(shown.id.clone(), file);

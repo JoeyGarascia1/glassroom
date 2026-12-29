@@ -81,6 +81,7 @@ fn case_from(chat: &ChatDetail, answer_id: &str) -> Result<TestCase> {
             lines: lines(),
             text: b.content.clone(),
             tokens: about["tokens"].as_u64().unwrap_or(0) as u32,
+            part_of: about["part_of"].as_str().map(Into::into),
         })
     });
     let (files, said) = (files.collect::<Vec<_>>(), text(&answer.blocks));
@@ -134,6 +135,8 @@ struct Row {
 struct RowFile {
     name: String,
     text: String,
+    #[serde(default)]
+    part_of: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -155,7 +158,7 @@ fn case_from_row(row: Row, at: chrono::DateTime<Utc>) -> Result<TestCase> {
         .into_iter()
         .map(|file| {
             let (path, lines) = files::read_label(&file.name);
-            AttachedFile { path, lines, tokens: estimate_tokens(&file.text), text: file.text }
+            AttachedFile { path, lines, tokens: estimate_tokens(&file.text), text: file.text, part_of: file.part_of }
         })
         .collect();
     let first = row.first_answer.unwrap_or_default();
@@ -417,7 +420,10 @@ impl GlassCore {
             let files: Vec<Value> = case
                 .files
                 .iter()
-                .map(|f| json!({ "name": f.label(), "text": f.text }))
+                .map(|f| match &f.part_of {
+                    Some(part) => json!({ "name": f.label(), "text": f.text, "part_of": part }),
+                    None => json!({ "name": f.label(), "text": f.text }),
+                })
                 .collect();
             let runs: Vec<Value> = case
                 .runs

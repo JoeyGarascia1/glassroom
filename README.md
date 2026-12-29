@@ -37,7 +37,7 @@ A frontier model reads a 40,000-token log at every step that follows. A local mo
 ## What it does
 
 **For your agents**
-- **Files by path.** The agent names a file in a folder you share. The local model reads it, and only its answer goes back. Text, PDF, Word and Excel files work.
+- **Files by path.** The agent names a file in a folder you share. The local model reads it, and only its answer goes back. Text, PDF, Word and Excel files, e-mails and notebooks work.
 - **Checked quotes.** Quoted lines are looked up in the file, so the agent knows which ones are real.
 - **A queue.** Agents get every slot but one, so your own chat always starts, and a model that is answering you takes no new jobs until it is done. When macOS runs short of memory, their jobs wait.
 

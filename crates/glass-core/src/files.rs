@@ -95,19 +95,27 @@ pub fn file_list<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<FileReque
 }
 
 /// Text read from a file, ready to go to the model.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Default, Debug, Clone, Serialize, Deserialize)]
 pub struct AttachedFile {
     pub path: String,
     /// First and last line, when it isn't the whole file
     pub lines: Option<(u32, u32)>,
     pub text: String,
     pub tokens: u32,
+    /// What stands above these lines and says what they are: the page of a PDF, or the sheet and
+    /// its first row
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_of: Option<String>,
 }
 
 impl AttachedFile {
     /// Stored with the message, and what the chat shows about the file.
     pub fn describe(&self) -> Value {
-        json!({ "path": self.path, "lines": self.lines, "tokens": self.tokens })
+        let mut about = json!({ "path": self.path, "lines": self.lines, "tokens": self.tokens });
+        if let Some(part) = &self.part_of {
+            about["part_of"] = json!(part);
+        }
+        about
     }
 
     pub fn label(&self) -> String {
@@ -130,9 +138,13 @@ impl AttachedFile {
     /// What to say if the text has characters nobody can read.
     pub fn damage(&self) -> Option<String> {
         let count = self.text.matches(char::REPLACEMENT_CHARACTER).count();
-        (count > 0).then(|| {
+        if count > 0 {
             let what = if count == 1 { "1 character".into() } else { format!("{count} characters") };
-            format!("{what} in {} can't be read. The model sees \u{fffd} there.", self.label())
+            return Some(format!("{what} in {} can't be read. The model sees \u{fffd} there.", self.label()));
+        }
+        let (empty, pages) = documents::pages_without_text(&self.text);
+        (empty > 0 && documents::kind_of(&self.path) == Some(documents::Kind::Pdf)).then(|| {
+            format!("{empty} of {pages} pages in {} have no text. They are probably scans or pictures, and the model can't see them.", self.label())
         })
     }
 
@@ -203,7 +215,8 @@ pub fn read_label(name: &str) -> (String, Option<(u32, u32)>) {
 pub fn header(about: &Value) -> String {
     let path = about["path"].as_str().unwrap_or_default();
     let lines = line_range(about).map(|(from, to)| format!(" lines=\"{from}-{to}\""));
-    format!("<file path=\"{path}\"{}>", lines.unwrap_or_default())
+    let part = about["part_of"].as_str().map(|part| format!(" part_of=\"{}\"", part.replace('"', "'")));
+    format!("<file path=\"{path}\"{}{}>", lines.unwrap_or_default(), part.unwrap_or_default())
 }
 
 /// The path and the first and last line a stored file covers.
@@ -475,6 +488,7 @@ pub fn read_chosen(name: &str, content: Vec<u8>) -> Result<AttachedFile, String>
         lines: None,
         tokens: estimate_tokens(&text),
         text,
+        part_of: None,
     })
 }
 
@@ -623,6 +637,7 @@ fn read_text(want: &FileRequest, real: &Path, room: u32) -> Result<AttachedFile,
     let mut last: u32 = 0;
     let mut parts = Parts::new(from, room.saturating_sub(wrapping(path)));
     let mut too_long = false;
+    let mut place = documents::Place::default();
     while last < to {
         line.clear();
         let n = reader.read_until(b'\n', &mut line).map_err(failed)?;
@@ -631,6 +646,9 @@ fn read_text(want: &FileRequest, real: &Path, room: u32) -> Result<AttachedFile,
         }
         scanned += n as u64;
         last += 1;
+        if last < from && kind.is_some() {
+            place.pass(&String::from_utf8_lossy(&line));
+        }
         if last >= from {
             parts.add(&documents::without_pictures(&without_terminal_codes(&String::from_utf8_lossy(&line))));
             too_long |= text.len() + line.len() > MAX_TEXT_BYTES;
@@ -649,6 +667,8 @@ fn read_text(want: &FileRequest, real: &Path, room: u32) -> Result<AttachedFile,
         return Err(format!("`{path}` has only {last} lines."));
     }
     let text = readable(&text, from).map_err(|why| format!("`{path}` {why}."))?;
+    let part_of = kind.and_then(|kind| place.name(kind, &text));
+    let around = part_of.as_deref().map_or(0, estimate_tokens);
     if too_long {
         return Err(format!(
             "`{path}`: that is more than 1 MB of text. Use start_line and end_line. {}.",
@@ -658,8 +678,9 @@ fn read_text(want: &FileRequest, real: &Path, room: u32) -> Result<AttachedFile,
     Ok(AttachedFile {
         path: real.display().to_string(),
         lines: ranged.then_some((from, last)),
-        tokens: estimate_tokens(&text),
+        tokens: estimate_tokens(&text) + around,
         text,
+        part_of,
     })
 }
 
@@ -680,6 +701,17 @@ mod tests {
         let picture = read_chosen("a.png", vec![b'a', 0]).unwrap_err();
         assert_eq!(picture, "a.png is a picture. GLASSROOM reads only text.");
         assert!(read_chosen("a.pptx", vec![0]).unwrap_err().contains("Save it as a PDF first"));
+    }
+
+    /// The first page of a contract alone would look like all of it.
+    #[test]
+    fn pages_nobody_can_read_are_told() {
+        let file = |path: &str, text: &str| AttachedFile { path: path.into(), text: text.into(), ..Default::default() };
+        let text = "[Page 1]\nCover\n\n[Page 2]\n(no text on this page)\n\n[Page 3]\n(no text on this page)";
+        let said = file("/w/a.pdf", text).damage().unwrap();
+        assert!(said.starts_with("2 of 3 pages in /w/a.pdf have no text"), "{said}");
+        assert_eq!(file("/w/a.txt", text).damage(), None);
+        assert_eq!(file("/w/a.pdf", "[Page 1]\nCover").damage(), None);
     }
 
     /// Every way in: chosen, dropped, and named by an agent, also with lines and through a link.
@@ -703,6 +735,13 @@ mod tests {
         let row = FileRequest { start_line: Some(3), end_line: Some(3), ..want(&at) };
         let row = read_shared(&[row], &folders, 40_000).unwrap().remove(0);
         assert_eq!((row.text.as_str(), row.lines), ("Miete\t2026-03-01\t1200.5", Some((3, 3))));
+
+        // Lines from the middle don't say what they are
+        let header = header(&row.describe());
+        assert!(header.ends_with(" lines=\"3-3\" part_of=\"Sheet Kosten 2026, first row: Posten | Datum | Betrag €\">"), "{header}");
+        assert!(row.tokens > estimate_tokens(&row.text));
+        let top = FileRequest { start_line: Some(1), end_line: Some(3), ..want(&at) };
+        assert_eq!(read_shared(&[top], &folders, 40_000).unwrap()[0].part_of, None);
 
         fs::write(d.0.join("shared/broken.pdf"), "nothing").unwrap();
         let broken = d.0.join("shared/broken.pdf");
@@ -917,6 +956,7 @@ mod tests {
             lines: None,
             tokens: estimate_tokens(&text),
             text,
+            part_of: None,
         };
         let parts = file(giant.clone()).suggest_parts(1_000).unwrap();
         assert!(!parts.contains("fits") && parts.contains("Line 1 is too long for any job"), "{parts}");

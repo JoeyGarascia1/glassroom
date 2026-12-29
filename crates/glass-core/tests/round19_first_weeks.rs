@@ -31,9 +31,13 @@ struct Fake {
     chats: Mutex<Vec<Value>>,
     /// What the next answers say
     says: Mutex<String>,
+    /// How long the list of models takes
+    slow: Mutex<Duration>,
 }
 
-async fn models() -> Json<Value> {
+async fn models(State(f): State<Arc<Fake>>) -> Json<Value> {
+    let slow = *f.slow.lock().unwrap();
+    tokio::time::sleep(slow).await;
     let model = |id: &str, options: &[&str], default: &str| {
         json!({"type": "llm", "key": id, "display_name": id, "architecture": "test", "size_bytes": 1_000_000,
             "quantization": {"name": "4bit"}, "params_string": "270M", "format": "mlx", "max_context_length": 8192,
@@ -125,7 +129,7 @@ fn from(origin: &str, model: &str, chat: Option<&str>) -> StartTurnRequest {
 }
 
 fn file(lines: Option<(u32, u32)>, text: &str) -> AttachedFile {
-    AttachedFile { path: "/w/a.log".into(), lines, text: text.into(), tokens: 20 }
+    AttachedFile { path: "/w/a.log".into(), lines, text: text.into(), tokens: 20, part_of: None }
 }
 
 fn sent(body: &Value) -> Vec<&str> {
@@ -315,4 +319,14 @@ async fn search_shows_the_users_own_chats_first() {
     let found: Vec<String> = r.core.search_chats("memory").await.unwrap().into_iter().map(|c| c.id).collect();
     jobs.reverse();
     assert_eq!(found, [vec![spoken, own], jobs].concat());
+}
+
+/// It was "started" although it was running, and the user was told that it didn't start.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_lm_studio_is_not_called_closed() {
+    let r = Rig::new(ProviderMode::Live).await;
+    *r.fake.slow.lock().unwrap() = Duration::from_secs(12);
+    let begun = std::time::Instant::now();
+    let err = r.core.list_models_waking().await.unwrap_err().to_string();
+    assert!(err.contains("too busy to answer") && begun.elapsed() < Duration::from_secs(25), "{err}");
 }

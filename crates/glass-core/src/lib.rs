@@ -491,8 +491,13 @@ impl GlassCore {
         }
         let _waking = self.wake_lock.lock().await;
         // Another request may have started it while this one waited
-        if let Ok(models) = self.list_models().await {
-            return Ok(models);
+        match self.list_models().await {
+            Ok(models) => return Ok(models),
+            // It is there, and starting it can't make it faster
+            Err(err) if timed_out(&err) => {
+                return Err(anyhow!("LM Studio is running, but it has been too busy to answer for 20 seconds. Try again in a moment."));
+            }
+            Err(_) => {}
         }
         self.wake_engine_locked().await;
         let listed = self.list_models().await;

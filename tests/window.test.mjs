@@ -488,11 +488,12 @@ test("the keys for the next chat go by the list, and in a split view to the othe
 
 test("chosen files are attached, and a problem is told", async () => {
   const chosen = (name, size) => ({ name, size, arrayBuffer: async () => new ArrayBuffer(size) });
-  answers.addFile = (name) => (name === "a.png" ? Promise.reject("a.png is not a text file") : file(name));
+  answers.addFile = (name) => (name === "a.png" ? Promise.reject("a.png is not a text file") : { ...file(name), note: "9 of 10 pages have no text" });
   await s().openChat("A");
   await s().attachFiles([chosen("notes.md", 5), chosen("a.png", 5), chosen("huge.log", 60_000_000)]);
   assert.deepEqual(s().composerFiles.map((f) => f.id), ["notes.md"]);
   assert.match(s().toastMessage, /a.png is not a text file/);
+  assert.match(s().toastMessage, /9 of 10 pages have no text/);
   assert.match(s().toastMessage, /huge.log is larger than 50 MB/);
   assert.equal(calls.filter(([name]) => name === "addFile").length, 2, "the huge one isn't read");
 });
@@ -1052,7 +1053,33 @@ test("how much a model thinks is chosen for each and kept", async () => {
   assert.deepEqual(s().thinkingChoices, { two: "high" });
   // A level the model no longer offers is not sent
   store.setState((now) => ({ models: now.models.map((m) => ({ ...m, reasoning_options: [] })) }));
-  assert.equal(thinkingFor(s(), "two"), null);
+  assert.equal(thinkingFor(s(), "two", null), null);
+});
+
+test("an agent's chat goes on as the agent asked, unless the user chooses there", async () => {
+  store.setState((now) => ({
+    models: now.models.map((m) => ({ ...m, reasoning_options: ["low", "medium", "high"] })),
+    chats: now.chats.map((c) => (c.id === "B" ? { ...c, origin: "claude" } : c)),
+  }));
+  await s().openChat("A");
+  s().setThinkingChoice("one", "low");
+  await s().openChat("B");
+  const next = async (model) => {
+    s().setSelectedModelId(model);
+    await s().sendPrompt("and why?");
+    status("B", "completed");
+    return sent().at(-1).reasoning;
+  };
+  // The choice from the other chat would make the model read the agent's files again
+  assert.equal(await next("one"), null);
+  s().setThinkingChoice("one", "high");
+  assert.equal(await next("one"), "high");
+  s().setThinkingChoice("one", null);
+  // Another model has read nothing yet
+  await s().openChat("A");
+  s().setThinkingChoice("two", "low");
+  await s().openChat("B");
+  assert.equal(await next("two"), "low");
 });
 
 /** Splits at the commas that aren't inside brackets */

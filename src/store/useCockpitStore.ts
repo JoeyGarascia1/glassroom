@@ -485,6 +485,8 @@ interface CockpitState {
   /** null: the model's own default */
   /** How much each model thinks, where the user chose it. Kept over a restart */
   thinkingChoices: Record<string, Reasoning>;
+  /** The chats in which the user chose it, and for which model. Not kept over a restart */
+  thinkingChats: Record<string, string>;
   composerDraft: string;
   composerTargetFolder: string | null;
   composerEdit: ComposerEdit | null;
@@ -644,17 +646,40 @@ const attachedFiles = (message: MessageRecord): DroppedFile[] =>
     return file ? [{ id: b.id, path: file.path, tokens: file.tokens }] : [];
   });
 
-/** What the user chose for this model, if the model still offers it */
+/** Whether the next message goes on at the level of the agent's task that this chat began with. The
+ *  level stands at the beginning of the prompt, so with another one the model reads the files again.
+ *  Only a choice made in this chat counts there, not the one kept for the model */
+export const goesOnAsJob = (
+  s: Pick<CockpitState, "chats" | "thinkingChats">,
+  model: string,
+  chatId: string | null
+): boolean => {
+  const chat = s.chats.find((c) => c.id === chatId);
+  return Boolean(
+    chat && isAgents(chat) && chat.model_id === model && s.thinkingChats[chat.id] !== model
+  );
+};
+
+/** How much the model thinks about the next message: what the user chose for it, if the model still
+ *  offers it. With null the engine decides */
 export const thinkingFor = (
-  s: Pick<CockpitState, "models" | "thinkingChoices">,
-  model: string
+  s: Pick<CockpitState, "models" | "thinkingChoices" | "chats" | "thinkingChats">,
+  model: string,
+  chatId: string | null
 ): Reasoning | null =>
-  reasoningChoices(s.models.find((m) => m.id === model)).find(
-    (c) => c === s.thinkingChoices[model]
-  ) ?? null;
+  (!goesOnAsJob(s, model, chatId) &&
+    reasoningChoices(s.models.find((m) => m.id === model)).find(
+      (c) => c === s.thinkingChoices[model]
+    )) ||
+  null;
 
 /** The parts of a message from the user that are the same however it is sent */
-const plainTurn = (s: CockpitState, model: string): Omit<StartTurnRequest, "prompt" | "chat_id"> => ({
+const plainTurn = (
+  s: CockpitState,
+  model: string,
+  chatId: string | null
+): Omit<StartTurnRequest, "prompt"> => ({
+  chat_id: chatId,
   title: null,
   origin: "me",
   sender_label: "Me",
@@ -663,7 +688,7 @@ const plainTurn = (s: CockpitState, model: string): Omit<StartTurnRequest, "prom
   folder_id: null,
   tools_enabled: s.composerToolsEnabled,
   simulate_error: false,
-  reasoning: thinkingFor(s, model),
+  reasoning: thinkingFor(s, model, chatId),
   replaces: null,
   keep_files: [],
 });
@@ -742,6 +767,7 @@ export const useCockpitStore = create<CockpitState>((set, get) => ({
   devSimulatorOpen: false,
   composerToolsEnabled: true,
   thinkingChoices: {},
+  thinkingChats: {},
   composerDraft: "",
   composerTargetFolder: null,
   composerEdit: null,
@@ -1370,7 +1396,11 @@ export const useCockpitStore = create<CockpitState>((set, get) => ({
   setThinkingChoice: (model, choice) => {
     const { [model]: _, ...others } = get().thinkingChoices;
     const thinkingChoices = choice ? { ...others, [model]: choice } : others;
-    set({ thinkingChoices });
+    const chatId = composerTarget(get());
+    set((s) => ({
+      thinkingChoices,
+      ...(chatId && { thinkingChats: { ...s.thinkingChats, [chatId]: model } }),
+    }));
     void api.setUiState("thinkingChoices", thinkingChoices);
   },
 
@@ -1394,7 +1424,9 @@ export const useCockpitStore = create<CockpitState>((set, get) => ({
         if (file.size > MAX_FILE_BYTES) {
           throw `${file.name} is larger than 50 MB.`;
         }
-        files.push(await api.addFile(file.name, new Uint8Array(await file.arrayBuffer())));
+        const added = await api.addFile(file.name, new Uint8Array(await file.arrayBuffer()));
+        files.push(added);
+        if (added.note) problems.push(added.note);
       } catch (err) {
         problems.push(String(err));
       }
@@ -1445,7 +1477,7 @@ export const useCockpitStore = create<CockpitState>((set, get) => ({
       text: [earlier?.text, s.composerDraft.trim()].filter(Boolean).join("\n\n"),
       files: [...(earlier?.files ?? []), ...s.composerFiles],
       model: s.selectedModelId,
-      reasoning: thinkingFor(s, s.selectedModelId),
+      reasoning: thinkingFor(s, s.selectedModelId, chatId),
     };
     set({
       waitingMessages: { ...s.waitingMessages, [chatId]: waiting },
@@ -1468,10 +1500,9 @@ export const useCockpitStore = create<CockpitState>((set, get) => ({
       if (!model) throw "There is no model to send it to";
       await api.sendChatMessage(
         {
-          ...plainTurn(s, model),
+          ...plainTurn(s, model, chatId),
           // As chosen when it was written. Another model goes by its own choice
           ...(model === message.model && { reasoning: message.reasoning }),
-          chat_id: chatId,
           prompt: message.text,
         },
         message.files.map((f) => f.id)
@@ -1521,8 +1552,7 @@ export const useCockpitStore = create<CockpitState>((set, get) => ({
     try {
       await api.sendChatMessage(
         {
-          ...plainTurn(s, model),
-          chat_id: chatId,
+          ...plainTurn(s, model, chatId),
           prompt: promptText(message),
           replaces: message.id,
           keep_files: attachedFiles(message).map((f) => f.id),
@@ -1841,8 +1871,7 @@ export const useCockpitStore = create<CockpitState>((set, get) => ({
       turnedOff.delete(model);
       const started = await api.sendChatMessage(
         {
-          ...plainTurn(state, model),
-          chat_id: continueExisting,
+          ...plainTurn(state, model, continueExisting),
           prompt: trimmed,
           folder_id: continueExisting ? null : asked.composerTargetFolder,
           replaces: edit?.messageId ?? null,

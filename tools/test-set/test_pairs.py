@@ -34,6 +34,8 @@ assert convert.check_instructions("../../crates/glass-core/src/runner/mod.rs")
 mine = {"id": "mine", "task_written_by": "me", "task": "Why?", "context": "Notes", "files": [{"name": "/a.log (lines 3-9)", "text": "x"}], "right_answer": "So.", "use_for": "training", "runs": rows[0]["runs"]}
 assert pairs([mine], "old", "new", r) == ([], [])
 assert convert.user_message(mine) == '<file path="/a.log" lines="3-9">\nx\n</file>\n\n<context>\nNotes\n</context>\n\nWhy?'
+sheet = {"name": "/a.xlsx (lines 3-9)", "text": "x", "part_of": 'Sheet A, first row: "Item" | Price'}
+assert convert.header(sheet) == """<file path="/a.xlsx" lines="3-9" part_of="Sheet A, first row: 'Item' | Price">"""
 def turn(rows, *more):
     (d / "t.jsonl").write_text("".join(json.dumps(x) + "\n" for x in rows))
     out = subprocess.run([sys.executable, "convert.py", d / "t.jsonl", d / "examples", *more], capture_output=True, text=True)

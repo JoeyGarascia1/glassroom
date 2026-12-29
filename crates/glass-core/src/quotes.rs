@@ -78,6 +78,7 @@ static BULLET: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*(?:[-*•+]|\d{1,3}[.
 static AROUND: LazyLock<Regex> = LazyLock::new(|| re(r#"^["'*]+|["'*]+$"#));
 static LAST_SIGN: LazyLock<Regex> = LazyLock::new(|| re(r"[.,;:]$"));
 static LEFT_OUT: LazyLock<Regex> = LazyLock::new(|| re(r"\s*(?:\[\s*)?(?:\.\.\.|…)(?:\s*\])?\s*"));
+static PAGE: LazyLock<Regex> = LazyLock::new(|| re(r"^\[Page \d+\]$"));
 static MARK: LazyLock<Regex> = LazyLock::new(|| re(r"^(?:>\s*)+"));
 static WORD: LazyLock<Regex> = LazyLock::new(|| re(r"\w{3,}"));
 static VALUE: LazyLock<Regex> = LazyLock::new(|| re(r"[\w.]*[/-][\w./-]*"));
@@ -101,9 +102,19 @@ fn values(text: &str) -> impl Iterator<Item = (usize, &str)> {
     })
 }
 
+/// Two or three letters as one sign, as many PDFs have them.
+static LIGATURE: LazyLock<Regex> = LazyLock::new(|| re("[\u{fb00}-\u{fb04}]"));
+
 /// The same text without differences of form: one kind of quotation mark, dash and space, and no
 /// bold or code marks.
 fn plain(text: &str) -> String {
+    let text = LIGATURE.replace_all(text, |sign: &regex::Captures| match &sign[0] {
+        "\u{fb00}" => "ff",
+        "\u{fb01}" => "fi",
+        "\u{fb02}" => "fl",
+        "\u{fb03}" => "ffi",
+        _ => "ffl",
+    });
     let same: String = text
         .chars()
         .filter(|c| !matches!(c, '`' | '\u{200b}'))
@@ -142,6 +153,36 @@ struct FlatFile {
 }
 
 impl FlatFile {
+    /// The same file with words joined again that were broken at the end of a line, as PDFs have
+    /// them, and without the page numbers GLASSROOM put in. `dash` is what is left of the break:
+    /// nothing in "purchase", but a dash in "well-known". None if there is nothing to join.
+    fn joined(&self, dash: &str) -> Option<Self> {
+        let mut flat = Self { name: self.name.clone(), text: String::new(), starts: Vec::new() };
+        let mut is_other = false;
+        for (at, (start, number)) in self.starts.iter().enumerate() {
+            let end = self.starts.get(at + 1).map_or(self.text.len(), |(next, _)| next - 1);
+            let line = &self.text[*start..end];
+            if PAGE.is_match(line) {
+                is_other = true;
+                continue;
+            }
+            let mut behind = flat.text.chars().rev();
+            let is_broken = behind.next() == Some('-')
+                && behind.next().is_some_and(char::is_lowercase)
+                && line.starts_with(char::is_lowercase);
+            if is_broken {
+                flat.text.pop();
+                flat.text.push_str(dash);
+                is_other = true;
+            } else if !flat.text.is_empty() {
+                flat.text.push(' ');
+            }
+            flat.starts.push((flat.text.len(), *number));
+            flat.text.push_str(line);
+        }
+        is_other.then_some(flat)
+    }
+
     fn place(&self, at: usize) -> String {
         let n = self.starts.partition_point(|(start, _)| *start <= at);
         format!("{}:{}", self.name, self.starts[n.saturating_sub(1)].1)
@@ -298,6 +339,9 @@ impl Library {
             }
             all.files.push(flat);
         }
+        // Behind the files as they are, which are looked through first
+        let joined: Vec<FlatFile> = all.files.iter().flat_map(|file| ["", "-"].map(|dash| file.joined(dash))).flatten().collect();
+        all.files.extend(joined);
         all
     }
 
@@ -487,6 +531,10 @@ fn forms(quote: &str) -> Vec<Form> {
             }
         }
     }
+    // The rows of a sheet or a Word table have tabs, and models like to write them with bars
+    for form in forms.clone().into_iter().filter(|form| form.text.contains(" | ")) {
+        forms.push(Form { text: plain(&form.text.replace('|', " ")), ..form });
+    }
     forms.retain(|form| form.text.chars().count() >= 8);
     forms
 }
@@ -614,6 +662,28 @@ fn add<T>(list: &mut Vec<T>, item: T, limit: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The text of a PDF has the line ends of the page. A reader doesn't write them.
+    #[test]
+    fn a_word_that_was_broken_at_the_end_of_a_line_is_one_word() {
+        let text = "[Page 1]\nThe pur-\nchase of well-\nknown \u{fb01}rms is \u{fb01}nal and o\u{fb00}ers\n[Page 2]\nno way back. Terms - as\nagreed - hold.\nItem\tDate\t1200.5\n";
+        let files = [Material { path: "/w/a.pdf".into(), first_line: 1, text: text.into() }];
+        let look = |quote: &str| check(&format!("> {quote}"), &files, "").unwrap();
+        for (quote, line) in [
+            ("The purchase of", 2),
+            ("chase of well-known firms is final", 3),
+            ("The pur- chase of", 2),
+            ("offers no way back.", 4),
+            ("Terms - as agreed - hold.", 6),
+            ("| Item | Date | 1200.5 |", 8),
+            ("Item | Date | 1200.5", 8),
+        ] {
+            assert_eq!(look(quote).in_file, [format!("a.pdf:{line}")], "{quote}");
+        }
+        for quote in ["The purchases of well-known", "well-known firms is not final", "Item | Date | 1200.6", "Terms as agreed hold."] {
+            assert!(look(quote).in_file.is_empty(), "{quote}");
+        }
+    }
 
     #[test]
     fn a_power_is_not_bold() {

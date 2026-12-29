@@ -3,7 +3,11 @@
 //!
 //! PDF and Word go through macOS's own readers, as programs of their own: a damaged file can end
 //! or stall them, but not GLASSROOM. They get the content, never a path, and write no files.
+mod mail;
+mod word;
+
 use calamine::{Data, DataRef, ExcelDateTime, Reader, Xls, Xlsx};
+use serde_json::Value;
 use std::borrow::Cow;
 use std::io::{Cursor, Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -26,6 +30,8 @@ pub enum Kind {
     Word(&'static str),
     Excel,
     OldExcel,
+    Notebook,
+    Mail,
     /// Text, but often with whole pictures written as letters in it
     WithPictures,
 }
@@ -43,7 +49,9 @@ pub fn kind_of(name: &str) -> Option<Kind> {
         "odt" => Kind::Word("odt"),
         "xlsx" | "xlsm" | "xltx" => Kind::Excel,
         "xls" => Kind::OldExcel,
-        "ipynb" | "html" | "htm" | "eml" | "svg" => Kind::WithPictures,
+        "ipynb" => Kind::Notebook,
+        "eml" => Kind::Mail,
+        "html" | "htm" | "svg" => Kind::WithPictures,
         _ => return None,
     })
 }
@@ -85,6 +93,12 @@ pub fn to_text(kind: Kind, content: Vec<u8>) -> Result<Vec<u8>, String> {
                 _ if begins(b"\xd0\xcf\x11\xe0") => "doc",
                 _ => format,
             };
+            // A damaged file must not end a job with it, and one that is only built in a way that
+            // this doesn't know goes to macOS's reader
+            let whole = || catch_unwind(|| word::text(content.clone())).ok().flatten();
+            if format == "docx" && let Some(text) = whole().filter(|text| !text.trim().is_empty()) {
+                return Ok(text.into_bytes());
+            }
             let options = ["-stdin", "-stdout", "-noload", "-convert", "txt", "-encoding", "UTF-8", "-format", format];
             let text = run("/usr/bin/textutil", &options, content)?;
             if text.trim().is_empty() {
@@ -104,11 +118,25 @@ pub fn to_text(kind: Kind, content: Vec<u8>) -> Result<Vec<u8>, String> {
             }
             text
         }
-        Kind::WithPictures => match String::from_utf8(content) {
-            Ok(text) => match without_pictures(&text) {
-                Cow::Borrowed(_) => text,
-                Cow::Owned(short) => short,
-            },
+        Kind::Mail => {
+            let from_html = |page: String| {
+                let options = ["-stdin", "-stdout", "-noload", "-convert", "txt", "-encoding", "UTF-8", "-format", "html", "-inputencoding", "UTF-8"];
+                run("/usr/bin/textutil", &options, page.into_bytes()).ok().filter(|text| !text.trim().is_empty())
+            };
+            match mail::text(&content, &from_html) {
+                Some(text) => without_pictures(&text).into_owned(),
+                None => return Ok(content),
+            }
+        }
+        Kind::Notebook | Kind::WithPictures => match String::from_utf8(content) {
+            Ok(text) => {
+                let read = if kind == Kind::Notebook { notebook(&text) } else { None };
+                let text = read.unwrap_or(text);
+                match without_pictures(&text) {
+                    Cow::Borrowed(_) => text,
+                    Cow::Owned(short) => short,
+                }
+            }
             // Whoever reads it as text says what is wrong with it
             Err(other) => return Ok(other.into_bytes()),
         },
@@ -116,8 +144,83 @@ pub fn to_text(kind: Kind, content: Vec<u8>) -> Result<Vec<u8>, String> {
     Ok(text.into_bytes())
 }
 
+/// The cells of a notebook with their results. As it is saved, a table stands in it twice and each
+/// line in quotation marks, which takes several times the room. None if it is no notebook.
+fn notebook(saved: &str) -> Option<String> {
+    // One text, or its lines
+    let said = |value: &Value| match value {
+        Value::Array(lines) => lines.iter().filter_map(Value::as_str).collect::<String>(),
+        other => other.as_str().unwrap_or_default().to_string(),
+    };
+    let book: Value = serde_json::from_str(saved).ok()?;
+    let mut parts = Vec::new();
+    for (at, cell) in book["cells"].as_array()?.iter().enumerate() {
+        let kind = cell["cell_type"].as_str().unwrap_or("text");
+        parts.push(format!("[Cell {}, {kind}]\n{}", at + 1, said(&cell["source"]).trim_end()));
+        for output in cell["outputs"].as_array().into_iter().flatten() {
+            let data = &output["data"];
+            let text = match output["output_type"].as_str() {
+                Some("stream") => said(&output["text"]),
+                Some("error") => {
+                    let trace = output["traceback"].as_array().into_iter().flatten().filter_map(Value::as_str);
+                    trace.collect::<Vec<_>>().join("\n")
+                }
+                _ => ["text/plain", "text/markdown", "text/html"].iter().map(|kind| said(&data[*kind])).find(|text| !text.is_empty()).unwrap_or_default(),
+            };
+            let picture = data.as_object().is_some_and(|kinds| kinds.keys().any(|kind| kind.starts_with("image/")));
+            let picture = if picture { " (with a picture that was left out)" } else { "" };
+            parts.push(format!("[Result{picture}]\n{}", text.trim_end()));
+        }
+    }
+    Some(parts.join("\n\n"))
+}
+
+/// What `PDF_TEXT` writes for a page without any.
+const NO_TEXT: &str = "(no text on this page)";
+
+/// How many pages of a PDF have no text, and how many there are.
+pub fn pages_without_text(text: &str) -> (usize, usize) {
+    let is_page = |line: &&str| line.strip_prefix("[Page ").and_then(|rest| rest.strip_suffix(']')).is_some_and(|n| n.parse::<u32>().is_ok());
+    (text.lines().filter(|line| *line == NO_TEXT).count(), text.lines().filter(is_page).count())
+}
+
+/// Where in a document some lines begin.
+#[derive(Default)]
+pub struct Place {
+    mark: String,
+    /// Of a sheet: mostly the names of its columns
+    first_row: String,
+}
+
+impl Place {
+    /// For each line above them, in order.
+    pub fn pass(&mut self, line: &str) {
+        let line = line.trim_end();
+        if ["[Sheet ", "[Page ", "[Cell "].iter().any(|mark| line.starts_with(mark)) && line.ends_with(']') {
+            self.mark = line.trim_matches(['[', ']']).to_string();
+            self.first_row.clear();
+        } else if self.first_row.is_empty() {
+            self.first_row = line.chars().take(1_000).collect();
+        }
+    }
+
+    /// None if the lines say it themselves, or it is no such document.
+    pub fn name(self, kind: Kind, lines: &str) -> Option<String> {
+        if self.mark.is_empty() || lines.starts_with('[') {
+            return None;
+        }
+        match kind {
+            Kind::Pdf | Kind::Notebook => Some(self.mark),
+            Kind::Excel | Kind::OldExcel if self.first_row.is_empty() => Some(self.mark),
+            Kind::Excel | Kind::OldExcel => Some(format!("{}, first row: {}", self.mark, self.first_row.replace('\t', " | "))),
+            _ => None,
+        }
+    }
+}
+
 /// Reads the PDF from standard input. The first line of the answer says how it went. With several
-/// pages each begins with its number, so that an answer can name the page.
+/// pages each begins with its number, so that an answer can name the page. What was filled into a
+/// form or stuck onto a page isn't part of the page's own text.
 const PDF_TEXT: &str = r#"
 ObjC.import("PDFKit");
 function run() {
@@ -130,7 +233,24 @@ function run() {
   const pages = [];
   let hasText = false;
   for (let i = 0; i < pdf.pageCount; i++) {
-    const text = (ObjC.unwrap(pdf.pageAtIndex(i).string) || "").trim();
+    const page = pdf.pageAtIndex(i);
+    const lines = [(ObjC.unwrap(page.string) || "").trim()];
+    const added = page.annotations;
+    for (let k = 0; k < added.count; k++) {
+      const one = added.objectAtIndex(k);
+      const kind = ObjC.unwrap(one.type);
+      if (kind === "Widget") {
+        const name = ObjC.unwrap(one.fieldName) || "field";
+        const isButton = ObjC.unwrap(one.widgetFieldType) === "/Btn";
+        const value = isButton ? "" : ObjC.unwrap(one.widgetStringValue);
+        if (value) lines.push("[Filled in] " + name + ": " + value);
+        if (isButton && Number(one.buttonWidgetState) === 1) lines.push("[Ticked] " + name);
+      } else if (kind !== "Link" && kind !== "Popup") {
+        const said = ObjC.unwrap(one.contents);
+        if (said) lines.push("[Comment] " + said);
+      }
+    }
+    const text = lines.join("\n").trim();
     hasText = hasText || /[^\s\ufffc]/.test(text);
     pages.push(pdf.pageCount > 1 ? "[Page " + (i + 1) + "]\n" + (text || "(no text on this page)") : text);
   }
@@ -178,12 +298,14 @@ fn sheets(content: Vec<u8>) -> Result<String, calamine::XlsxError> {
         let mut table = Table::default();
         // A sheet that only holds a chart has no cells
         let Ok(mut cells) = book.worksheet_cells_reader(&name) else { continue };
-        while let Some(cell) = cells.next_cell()? {
-            let value = match cell.get_value() {
-                DataRef::SharedString(text) => clean(text),
-                other => shown(&other.clone().into()),
+        while let Some(cell) = cells.next_cell_with_formula()? {
+            let value = match (&cell.value, &cell.formula) {
+                // Saved by a program that doesn't calculate, as Python's are
+                (DataRef::Empty, Some(formula)) => format!("={}", clean(formula)),
+                (DataRef::SharedString(text), _) => clean(text),
+                (other, _) => shown(&other.clone().into()),
             };
-            table.add(cell.get_position(), &value);
+            table.add(cell.pos, &value);
         }
         table.finish(&name, &mut text);
     }
@@ -483,5 +605,75 @@ mod tests {
         for text in [key, gene, zeros, prose, "a/b1/C".repeat(3) + ".txt"] {
             assert!(matches!(without_pictures(&text), Cow::Borrowed(_)), "{}", &text[..20]);
         }
+    }
+
+    #[test]
+    fn a_word_table_comes_in_as_rows() {
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        zip.start_file("word/document.xml", zip::write::SimpleFileOptions::default()).unwrap();
+        let cell = |text: &str| format!("<w:tc><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:tc>");
+        let row = [cell("Backup"), cell(""), cell("800")].concat();
+        write!(zip, "<w:document xmlns:w=\"w\"><w:tbl><w:tr>{row}</w:tr></w:tbl></w:document>").unwrap();
+        let file = zip.finish().unwrap().into_inner();
+        for name in ["a.docx", "a.doc"] {
+            assert_eq!(read(name, &file).unwrap(), "Backup\t\t800\n", "{name}");
+        }
+    }
+
+    #[test]
+    fn a_form_is_read_with_what_was_filled_in() {
+        let field = |more: &str| format!("<</Type/Annot/Rect[90 90 99 99]/P 10 0 R{more}>>");
+        let on = "/Subtype/Widget/FT/Btn/AS/Yes/V/Yes/AP<</N<</Yes 11 0 R>>>>/T";
+        let off = "/Subtype/Widget/FT/Btn/AS/Off/V/Off/AP<</N<</Yes 11 0 R>>>>/T";
+        let fields = [
+            field("/Subtype/Widget/FT/Tx/T(income)/V(48,200 EUR)"),
+            field("/Subtype/Widget/FT/Tx/T(phone)"),
+            field(&format!("{on}(married)")),
+            field(&format!("{off}(retired)")),
+            field("/Subtype/Text/Contents(Not proven)"),
+            field("/Subtype/Link/Contents(x)"),
+        ];
+        let form = String::from_utf8(pdf(&["Income:"])).unwrap();
+        let form = form.replace("/MediaBox", &format!("/Annots[{}]/MediaBox", fields.concat()));
+        let text = read("form.pdf", form.as_bytes()).unwrap();
+        assert_eq!(text, "Income:\n[Filled in] income: 48,200 EUR\n[Ticked] married\n[Comment] Not proven");
+    }
+
+    /// As Python writes it: a formula, and nothing about what comes out of it.
+    #[test]
+    fn a_formula_without_a_result_is_shown() {
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        let main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        for (name, xml) in [
+            ("_rels/.rels", format!("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"r1\" Type=\"{rel}/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>")),
+            ("xl/_rels/workbook.xml.rels", format!("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"r1\" Type=\"{rel}/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>")),
+            ("xl/workbook.xml", format!("<workbook xmlns=\"{main}\" xmlns:r=\"{rel}\"><sheets><sheet name=\"A\" sheetId=\"1\" r:id=\"r1\"/></sheets></workbook>")),
+            ("xl/worksheets/sheet1.xml", format!("<worksheet xmlns=\"{main}\"><sheetData><row r=\"1\"><c r=\"A1\"><f>SUM(B1:B9)</f><v></v></c><c r=\"B1\"><f>1+1</f><v>2</v></c><c r=\"C1\" t=\"str\"><f>IF(B1&gt;3,\"x\",\"\")</f><v></v></c><c r=\"D1\"><v>7</v></c></row></sheetData></worksheet>")),
+        ] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(xml.as_bytes()).unwrap();
+        }
+        // C1 has a result: nothing
+        assert_eq!(read("a.xlsx", &zip.finish().unwrap().into_inner()).unwrap(), "[Sheet A]\n=SUM(B1:B9)\t2\t\t7");
+    }
+
+    #[test]
+    fn a_notebook_is_its_cells_and_results() {
+        let book = serde_json::json!({"cells": [
+            {"cell_type": "markdown", "source": ["# Prices\n", "of 2026"]},
+            {"cell_type": "code", "source": "df", "outputs": [
+                {"output_type": "stream", "text": ["read\n"]},
+                {"output_type": "execute_result", "data": {"text/html": ["<table>twice</table>"], "text/plain": ["   a\n", "0  1"]}},
+                {"output_type": "display_data", "data": {"image/png": "iVBOR", "text/plain": "<Figure>"}},
+                {"output_type": "error", "traceback": ["KeyError", "'b'"]},
+            ]},
+        ]});
+        assert_eq!(
+            read("a.ipynb", book.to_string().as_bytes()).unwrap(),
+            "[Cell 1, markdown]\n# Prices\nof 2026\n\n[Cell 2, code]\ndf\n\n[Result]\nread\n\n[Result]\n   a\n0  1\n\n\
+             [Result (with a picture that was left out)]\n<Figure>\n\n[Result]\nKeyError\n'b'"
+        );
+        assert_eq!(read("a.ipynb", b"{\"no\": \"cells\"}").unwrap(), "{\"no\": \"cells\"}");
     }
 }

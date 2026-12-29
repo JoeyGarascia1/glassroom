@@ -25,12 +25,14 @@ def check_instructions(source):
     found = re.search(r'const DELEGATED_INSTRUCTIONS: &str = "((?:[^"\\]|\\.)*)";', text).group(1)
     return found.encode().decode("unicode_escape") == INSTRUCTIONS
 
-def header(name):
-    m = re.fullmatch(r"(.*) \(lines (\d+)-(\d+)\)", name)
-    return f'<file path="{m[1]}" lines="{m[2]}-{m[3]}">' if m else f'<file path="{name}">'
+def header(file):
+    m = re.fullmatch(r"(.*) \(lines (\d+)-(\d+)\)", file["name"])
+    path, lines = (m[1], f' lines="{m[2]}-{m[3]}"') if m else (file["name"], "")
+    part = file.get("part_of")                   # the page of a PDF, or a sheet and its first row
+    return f'<file path="{path}"{lines}' + (' part_of="' + part.replace('"', "'") + '"' if part else "") + ">"
 
 def user_message(row):
-    parts = [f"{header(f['name'])}\n{f['text']}\n</file>" for f in row["files"]]
+    parts = [f"{header(f)}\n{f['text']}\n</file>" for f in row["files"]]
     if row.get("context"): parts.append(f"<context>\n{row['context']}\n</context>")
     parts.append(row["task"])
     text = "\n\n".join(parts).strip()          # sanitize_history_messages trims

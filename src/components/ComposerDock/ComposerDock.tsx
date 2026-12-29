@@ -3,7 +3,7 @@ import { useShallow } from "zustand/react/shallow";
 import { defaultContext } from "../../lib/memory";
 import { modelName } from "../../lib/names";
 import { reasoningChoices, reasoningLabel } from "../../lib/reasoning";
-import { composerTarget, isAgents, isBusyStatus, isSplitView, thinkingFor, useCockpitStore } from "../../store/useCockpitStore";
+import { composerTarget, isAgents, isBusyStatus, goesOnAsJob, isSplitView, thinkingFor, useCockpitStore } from "../../store/useCockpitStore";
 import {
   IconArrowUp,
   IconCheck,
@@ -36,6 +36,7 @@ export const ComposerDock: React.FC<{ inPage?: boolean }> = ({ inPage }) => {
     composerToolsEnabled,
     toggleComposerTools,
     thinkingChoices,
+    thinkingChats,
     setThinkingChoice,
     composerDraft,
     setComposerDraft,
@@ -72,6 +73,7 @@ export const ComposerDock: React.FC<{ inPage?: boolean }> = ({ inPage }) => {
       composerToolsEnabled: s.composerToolsEnabled,
       toggleComposerTools: s.toggleComposerTools,
       thinkingChoices: s.thinkingChoices,
+      thinkingChats: s.thinkingChats,
       setThinkingChoice: s.setThinkingChoice,
       composerDraft: s.composerDraft,
       setComposerDraft: s.setComposerDraft,
@@ -116,7 +118,12 @@ export const ComposerDock: React.FC<{ inPage?: boolean }> = ({ inPage }) => {
   const folder = targetId ? null : composerTargetFolder;
   const folderName = folders.find((f) => f.id === folder)?.name ?? folder;
   const thinking = reasoningChoices(activeModel);
-  const chosenThinking = thinkingFor({ models, thinkingChoices }, selectedModelId);
+  const chosenThinking = thinkingFor(
+    { models, chats, thinkingChoices, thinkingChats },
+    selectedModelId,
+    targetId
+  );
+  const asJob = !chosenThinking && goesOnAsJob({ chats, thinkingChats }, selectedModelId, targetId);
   const chatModel = target && target.model_id !== selectedModelId ? target.model_id : null;
   const files = [...(composerEdit?.files ?? []), ...composerFiles];
   const fileTokens = files.reduce((sum, f) => sum + f.tokens, 0);
@@ -445,14 +452,18 @@ export const ComposerDock: React.FC<{ inPage?: boolean }> = ({ inPage }) => {
               <button
                 type="button"
                 className={`composer-tool-btn think ${chosenThinking ? "active" : ""}`}
-                title="How much this model thinks before it answers. Click to change."
+                title={
+                  asJob
+                    ? "It thinks as much as the agent asked for in this chat. Click to change."
+                    : "How much this model thinks before it answers. Click to change."
+                }
                 onClick={() => {
                   const steps = [null, ...thinking];
                   const next = steps[(steps.indexOf(chosenThinking) + 1) % steps.length];
                   setThinkingChoice(selectedModelId, next);
                 }}
               >
-                <span>Think: {reasoningLabel(activeModel, chosenThinking)}</span>
+                <span>Think: {asJob ? "as asked" : reasoningLabel(activeModel, chosenThinking)}</span>
               </button>
             )}
 

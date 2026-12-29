@@ -399,6 +399,8 @@ export interface DroppedFile {
   id: string;
   path: string;
   tokens: number;
+  /** What the model can't see of it */
+  note?: string;
 }
 
 export interface ShortcutErrors {

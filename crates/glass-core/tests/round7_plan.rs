@@ -483,6 +483,7 @@ async fn a_marked_job_becomes_a_test_for_other_models() {
         lines: Some((3, 9)),
         text: "error 17".into(),
         tokens: 4,
+        part_of: None,
     }];
     let (job, done) = r.core.start_chat_turn(req).await.unwrap();
     done.await.unwrap();
@@ -692,6 +693,7 @@ async fn what_was_left_out_is_known_after_a_restart() {
         lines: None,
         text: "word ".repeat(words),
         tokens: words as u32,
+        part_of: None,
     };
     let mut chat_id = None;
     let mut last = String::new();

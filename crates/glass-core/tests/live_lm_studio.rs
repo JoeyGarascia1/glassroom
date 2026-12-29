@@ -337,6 +337,7 @@ async fn a_long_log_is_counted_right_and_read_to_its_end() {
         lines: None,
         tokens: estimate_tokens(&text),
         text,
+        part_of: None,
     };
 
     let mut answers = Vec::new();
