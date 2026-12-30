@@ -576,6 +576,20 @@ test("a loaded model can get another context, and keeps the old one if that is t
   assert.equal(s().selectedModelId, "one");
 });
 
+test("what is said while the window is hidden waits there", () => {
+  const say = (message) => s().handleBackendEventBatch([{ type: "notice", payload: { message, lasting: false, unload_model: null } }]);
+  say("Voice: seen at once");
+  assert.equal(s().toastMessage, "Voice: seen at once");
+  assert.ok(!s().notices.some((n) => n.message === "Voice: seen at once"));
+  document.hidden = true;
+  try {
+    say("Voice: no speech was heard");
+  } finally {
+    delete document.hidden;
+  }
+  assert.equal(s().notices.at(-1).message, "Voice: no speech was heard");
+});
+
 test("a failure says what helps", () => {
   // As the engine words them
   for (const [text, said] of [

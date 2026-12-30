@@ -347,6 +347,9 @@ pub async fn attach_changes(
     let changes = inspect_workspace_diff(std::path::Path::new(&repo_path), &trusted)
         .await
         .map_err(|e| e.to_string())?;
+    if changes.failed {
+        return Err(format!("Git couldn't compare {}, or needed too long. Try again in a moment.", changes.repo_name));
+    }
     let name = format!("Changes in {}.diff", changes.repo_name);
     let text = changes
         .as_text()

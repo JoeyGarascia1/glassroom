@@ -956,6 +956,7 @@ export const useCockpitStore = create<CockpitState>((set, get) => ({
               files_changed: diff.files_changed,
               total_additions: diff.total_additions,
               total_deletions: diff.total_deletions,
+              failed: diff.failed,
               blocked: diff.blocked,
             });
           } catch {}
@@ -2238,7 +2239,8 @@ export const useCockpitStore = create<CockpitState>((set, get) => ({
             mcpError = evt.payload.error;
             break;
           case "notice":
-            if (evt.payload.lasting) {
+            // Said while nobody can see the window, a passing message would be gone unread
+            if (evt.payload.lasting || document.hidden) {
               notices = addNotice(notices, evt.payload.message, evt.payload.unload_model);
             } else {
               toastToShow = evt.payload.message;

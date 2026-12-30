@@ -2955,6 +2955,12 @@ select:focus-visible {
   text-overflow: ellipsis;
 }
 
+.diff-file-more {
+  padding: 8px 10px;
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
 .diff-file-folder {
   display: block;
   overflow: hidden;

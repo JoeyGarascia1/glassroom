@@ -10,7 +10,7 @@ use glass_core::GlassCore;
 use glass_core::config::{AppConfig, HardwareProfile, ProviderMode};
 use glass_core::provider::lmstudio::LmStudioProvider;
 use glass_core::provider::{ChatMessageInput, ChatStreamRequest, InferenceProvider, StreamBlock};
-use glass_core::runner::StartTurnRequest;
+use glass_core::runner::{CancelledBy, StartTurnRequest};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -544,6 +544,25 @@ impl Mcp {
         let mut facts: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
         facts["output"] = content[1]["text"].clone();
         facts
+    }
+}
+
+/// Claude Code cuts the middle out of a long error, so what a stopped job wrote is no error.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_stopped_job_wrote_comes_whole() {
+    let r = rig(&[("slow-chat", MB), ("hang-headers", MB)], (300, 0), |_| {}).await;
+    let mcp = Mcp::connect(&r.core).await;
+    let stop = async |after: Duration| {
+        tokio::time::sleep(after).await;
+        for job in r.core.get_active_runs().await {
+            r.core.cancel_run_by(&job.job_id, CancelledBy::User).await;
+        }
+    };
+    for (model, is_nothing) in [("slow-chat", false), ("hang-headers", true)] {
+        let args = json!({"task": "t", "model": model, "caller": "claude"});
+        let (got, ()) = tokio::join!(mcp.raw(2, "delegate_local_task", args), stop(Duration::from_secs(2)));
+        let facts: Value = serde_json::from_str(&got.0).expect(&got.0);
+        assert_eq!((&facts["status"], got.1), (&json!("cancelled"), is_nothing), "{facts}");
     }
 }
 

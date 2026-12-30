@@ -6,20 +6,25 @@
 mod mail;
 mod word;
 
+use crate::quotes::re;
 use calamine::{Data, DataRef, ExcelDateTime, Reader, Xls, Xlsx};
+use regex::Regex;
 use serde_json::Value;
 use std::borrow::Cow;
 use std::io::{Cursor, Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
-use std::time::Duration;
+use std::sync::{LazyLock, mpsc};
+use std::time::{Duration, Instant};
 
 /// Of the file itself. Its text is far smaller and has a limit of its own.
 pub const MAX_BYTES: usize = 50_000_000;
 /// A book of 1,000 pages takes a few seconds.
 const PATIENCE: Duration = Duration::from_secs(60);
+/// A small file can unpack to more than this Mac has. Nothing reads further into a text than this.
+const MAX_TEXT: usize = 100_000_000;
+const TOO_MUCH: &str = "holds far more than a model can take in, or takes too long to read. Save the part you need as a file of its own";
 /// Shorter runs of letters and digits can be a key or a checksum that someone asks about.
 const EMBEDDED: usize = 2_000;
 
@@ -107,12 +112,15 @@ pub fn to_text(kind: Kind, content: Vec<u8>) -> Result<Vec<u8>, String> {
             text.replace('\u{fffc}', "")
         }
         Kind::Excel | Kind::OldExcel => {
+            if kind == Kind::Excel && !shared_texts_fit(&content, 2 * MAX_TEXT) {
+                return Err(TOO_MUCH.to_string());
+            }
             // The reader is a package from outside, and a damaged file must not end a job with it
             let read = catch_unwind(AssertUnwindSafe(|| match kind {
-                Kind::Excel => sheets(content).ok(),
+                Kind::Excel => sheets(content, MAX_TEXT).ok(),
                 _ => old_sheets(content).ok(),
             }));
-            let text = read.ok().flatten().ok_or_else(unreadable)?;
+            let text = read.ok().flatten().ok_or_else(unreadable)?.ok_or(TOO_MUCH)?;
             if text.is_empty() {
                 return Err("has no filled cells".to_string());
             }
@@ -165,7 +173,13 @@ fn notebook(saved: &str) -> Option<String> {
                     let trace = output["traceback"].as_array().into_iter().flatten().filter_map(Value::as_str);
                     trace.collect::<Vec<_>>().join("\n")
                 }
-                _ => ["text/plain", "text/markdown", "text/html"].iter().map(|kind| said(&data[*kind])).find(|text| !text.is_empty()).unwrap_or_default(),
+                _ => {
+                    let plain = said(&data["text/plain"]);
+                    // "<IPython.core.display.Markdown object>" is all that some have as plain text
+                    let is_name = plain.trim().is_empty() || plain.starts_with('<') && plain.trim_end().ends_with('>') && !plain.trim().contains('\n');
+                    let better = [said(&data["text/markdown"]), from_page(&said(&data["text/html"])), said(&data["text/latex"])];
+                    better.into_iter().find(|text| is_name && !text.trim().is_empty()).unwrap_or(plain)
+                }
             };
             let picture = data.as_object().is_some_and(|kinds| kinds.keys().any(|kind| kind.starts_with("image/")));
             let picture = if picture { " (with a picture that was left out)" } else { "" };
@@ -173,6 +187,20 @@ fn notebook(saved: &str) -> Option<String> {
         }
     }
     Some(parts.join("\n\n"))
+}
+
+/// The text of a small piece of a web page, with the rows of its tables as rows.
+fn from_page(page: &str) -> String {
+    static UNSEEN: LazyLock<Regex> = LazyLock::new(|| re(r"(?is)<(style|script)\b.*?</(style|script)>|<!--.*?-->"));
+    static SPACE: LazyLock<Regex> = LazyLock::new(|| re(r"\s+"));
+    static CELL: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)</t[dh]> ?"));
+    static LINE: LazyLock<Regex> = LazyLock::new(|| re(r"(?i) ?(</(tr|p|div|li|h\d|caption)>|<br ?/?>) ?"));
+    static TAG: LazyLock<Regex> = LazyLock::new(|| re(r"</?[a-zA-Z][^>]*>"));
+    let text = SPACE.replace_all(&UNSEEN.replace_all(page, ""), " ").into_owned();
+    let text = LINE.replace_all(&CELL.replace_all(&text, "\t"), "\n").into_owned();
+    let text = TAG.replace_all(&text, "").replace("&nbsp;", " ").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&");
+    let lines = text.lines().map(|line| line.trim_end().trim_start_matches(' ')).filter(|line| !line.is_empty());
+    lines.collect::<Vec<_>>().join("\n")
 }
 
 /// What `PDF_TEXT` writes for a page without any.
@@ -289,9 +317,19 @@ fn run(program: &str, options: &[&str], content: Vec<u8>) -> Result<String, Stri
     }
 }
 
+/// Excel saves each text once, however many cells have it, and all of them are read at once.
+fn shared_texts_fit(content: &[u8], most: usize) -> bool {
+    let Ok(mut zip) = zip::ZipArchive::new(Cursor::new(content)) else { return true };
+    let Ok(part) = zip.by_name("xl/sharedStrings.xml") else { return true };
+    let most = most as u64;
+    std::io::copy(&mut part.take(most + 1), &mut std::io::sink()).is_ok_and(|size| size <= most)
+}
+
 /// One block per sheet, one line per row, tabs between the cells. Cell by cell: a sheet with one
 /// value far below the others would otherwise take memory for all the empty ones.
-fn sheets(content: Vec<u8>) -> Result<String, calamine::XlsxError> {
+/// None if it is more than `most`.
+fn sheets(content: Vec<u8>, most: usize) -> Result<Option<String>, calamine::XlsxError> {
+    let begun = Instant::now();
     let mut book = Xlsx::new(Cursor::new(content))?;
     let mut text = String::new();
     for name in book.sheet_names() {
@@ -306,23 +344,29 @@ fn sheets(content: Vec<u8>) -> Result<String, calamine::XlsxError> {
                 (other, _) => shown(&other.clone().into()),
             };
             table.add(cell.pos, &value);
+            if text.len() + table.text.len() > most || begun.elapsed() > PATIENCE {
+                return Ok(None);
+            }
         }
         table.finish(&name, &mut text);
     }
-    Ok(text)
+    Ok(Some(text))
 }
 
-fn old_sheets(content: Vec<u8>) -> Result<String, calamine::XlsError> {
+fn old_sheets(content: Vec<u8>) -> Result<Option<String>, calamine::XlsError> {
     let mut book = Xls::new(Cursor::new(content))?;
     let mut text = String::new();
     for (name, range) in book.worksheets() {
         let mut table = Table::default();
         for (row, column, value) in range.used_cells() {
             table.add((row as u32, column as u32), &shown(value));
+            if text.len() + table.text.len() > MAX_TEXT {
+                return Ok(None);
+            }
         }
         table.finish(&name, &mut text);
     }
-    Ok(text)
+    Ok(Some(text))
 }
 
 /// Rows without a value are left out, and so are empty cells at the end of a row.
@@ -656,6 +700,51 @@ mod tests {
         }
         // C1 has a result: nothing
         assert_eq!(read("a.xlsx", &zip.finish().unwrap().into_inner()).unwrap(), "[Sheet A]\n=SUM(B1:B9)\t2\t\t7");
+    }
+
+    /// Many cells that all show the same long text, in a file of a few KB.
+    #[test]
+    fn a_small_file_can_not_become_an_endless_one() {
+        let book = |text: usize, rows: usize| {
+            let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            let ns = "http://schemas.openxmlformats.org";
+            let link = |id: u32, kind: &str, to: &str| format!("<Relationship Id=\"r{id}\" Type=\"{ns}/officeDocument/2006/relationships/{kind}\" Target=\"{to}\"/>");
+            let links = |all: String| format!("<Relationships xmlns=\"{ns}/package/2006/relationships\">{all}</Relationships>");
+            let main = format!("xmlns=\"{ns}/spreadsheetml/2006/main\"");
+            let cells: String = (1..=rows).map(|row| format!("<row r=\"{row}\"><c r=\"A{row}\" t=\"s\"><v>0</v></c></row>")).collect();
+            for (name, xml) in [
+                ("_rels/.rels", links(link(1, "officeDocument", "xl/workbook.xml"))),
+                ("xl/workbook.xml", format!("<workbook {main} xmlns:r=\"{ns}/officeDocument/2006/relationships\"><sheets><sheet name=\"S\" sheetId=\"1\" r:id=\"r1\"/></sheets></workbook>")),
+                ("xl/_rels/workbook.xml.rels", links(link(1, "worksheet", "worksheets/sheet1.xml") + &link(2, "sharedStrings", "sharedStrings.xml"))),
+                ("xl/worksheets/sheet1.xml", format!("<worksheet {main}><sheetData>{cells}</sheetData></worksheet>")),
+                ("xl/sharedStrings.xml", format!("<sst {main}><si><t>{}</t></si></sst>", "y".repeat(text))),
+            ] {
+                zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+                zip.write_all(xml.as_bytes()).unwrap();
+            }
+            zip.finish().unwrap().into_inner()
+        };
+        assert_eq!(read("a.xlsx", &book(3, 2)).unwrap(), "[Sheet S]\nyyy\nyyy");
+        let small = book(1_000, 400);
+        assert!(small.len() < 50_000 && sheets(small.clone(), 500_000).unwrap().is_some());
+        assert_eq!(sheets(small, 300_000).unwrap(), None);
+        // One text that is too long by itself, which the package would read whole
+        let fits = |text: usize| shared_texts_fit(&book(text, 1), 50_000);
+        assert!(fits(1_000) && !fits(60_000));
+    }
+
+    /// Tables that somebody formatted, and texts shown by the code.
+    #[test]
+    fn a_result_without_plain_text_is_read_from_its_page() {
+        let shown = |data: Value| {
+            let book = serde_json::json!({"cells": [{"cell_type": "code", "source": "x", "outputs": [{"output_type": "display_data", "data": data}]}]});
+            let text = read("a.ipynb", book.to_string().as_bytes()).unwrap();
+            text.strip_prefix("[Cell 1, code]\nx\n\n[Result]\n").unwrap().to_string()
+        };
+        let page = "<style>#T td {color: red}</style>\n<table>\n <tr><th>Item</th>\n  <th>Net</th></tr>\n <tr><td>Rent &amp; heat</td> <td></td> <td class=\"x\">1,200 &lt; 2</td></tr>\n</table>";
+        assert_eq!(shown(serde_json::json!({"text/plain": "<pandas.Styler at 0x1>", "text/html": page})), "Item\tNet\nRent & heat\t\t1,200 < 2");
+        assert_eq!(shown(serde_json::json!({"text/plain": ["<Markdown object>"], "text/markdown": ["**Total: 5**"], "text/html": "<b>no</b>"})), "**Total: 5**");
+        assert_eq!(shown(serde_json::json!({"text/plain": "a\n1", "text/html": page})), "a\n1");
     }
 
     #[test]

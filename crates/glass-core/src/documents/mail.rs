@@ -113,6 +113,25 @@ impl<'a> Part<'a> {
         }
     }
 
+    /// What to say about a part that isn't the text of the mail.
+    fn attachment(&self) -> Option<String> {
+        let kind = self.kind();
+        let name = self.setting("content-disposition", "filename").or_else(|| self.setting("content-type", "name"));
+        let attached = self.header("content-disposition").is_some_and(|how| how.to_lowercase().starts_with("attachment"));
+        (attached || name.is_some() || !kind.starts_with("text/"))
+            .then(|| format!("[Attachment {}, {} KB, not read]", name.unwrap_or(kind), self.content().len().div_ceil(1000)))
+    }
+
+    /// Without what belongs to the look of a formatted text, which is "related" to it.
+    fn write_attachments(&self, lines: &mut Vec<String>, depth: usize) {
+        let kind = self.kind();
+        if !kind.starts_with("multipart/") {
+            lines.extend(self.attachment());
+        } else if kind != "multipart/related" && depth > 0 {
+            self.parts().iter().for_each(|part| part.write_attachments(lines, depth - 1));
+        }
+    }
+
     fn write(&self, lines: &mut Vec<String>, from_html: &dyn Fn(String) -> Option<String>, depth: usize) {
         let kind = self.kind();
         let parts = if kind.starts_with("multipart/") && depth > 0 { self.parts() } else { Vec::new() };
@@ -120,7 +139,11 @@ impl<'a> Part<'a> {
             // The same text twice: the plain one says all a model needs
             let plain = parts.iter().find(|part| kind == "multipart/alternative" && part.kind() == "text/plain");
             match plain.filter(|part| !part.content().trim_ascii().is_empty()) {
-                Some(plain) => plain.write(lines, from_html, depth - 1),
+                Some(plain) => {
+                    plain.write(lines, from_html, depth - 1);
+                    // Apple Mail puts attachments beside the formatted text
+                    parts.iter().for_each(|part| part.write_attachments(lines, depth - 1));
+                }
                 None if kind == "multipart/alternative" => {
                     // The last one is the best
                     parts.iter().rev().take(1).for_each(|part| part.write(lines, from_html, depth - 1));
@@ -129,14 +152,11 @@ impl<'a> Part<'a> {
             }
             return;
         }
-        let name = self.setting("content-disposition", "filename").or_else(|| self.setting("content-type", "name"));
-        let attached = self.header("content-disposition").is_some_and(|how| how.to_lowercase().starts_with("attachment"));
-        let content = self.content();
-        if attached || name.is_some() || !kind.starts_with("text/") {
-            let name = name.unwrap_or(kind);
-            lines.push(format!("[Attachment {name}, {} KB, not read]", content.len().div_ceil(1000)));
+        if let Some(attachment) = self.attachment() {
+            lines.push(attachment);
             return;
         }
+        let content = self.content();
         let charset = self.setting("content-type", "charset").unwrap_or_default();
         let text = in_charset(&content, &charset);
         let text = if kind == "text/html" { from_html(text.clone()).unwrap_or(text) } else { text };
@@ -208,6 +228,23 @@ mod tests {
         let said = read(&mail);
         assert!(said.starts_with("From: Eva Müller <e@example.com>\nSubject: Angebot für die Küche\n\nDer Preis gilt für die Küche. Der"), "{said}");
         assert!(said.ends_with("Küche.\n[Attachment offer.pdf, 3 KB, not read]") && !said.contains("twice") && !said.contains("old programs"), "{said}");
+    }
+
+    #[test]
+    fn an_attachment_beside_the_formatted_text_is_named() {
+        let part = |sign: &str, kind: &str, rest: &str| format!("--{sign}\nContent-Type: {kind}\n\n{rest}\n");
+        let inner = [
+            part("m", "multipart/related; boundary=r", &(part("r", "text/html", "<b>Here</b>") + &part("r", "image/png; name=logo.png", "x") + "--r--")),
+            part("m", "application/pdf; name=\"contract.pdf\"", "x"),
+            part("m", "text/html", "<p>Bye</p>"),
+        ]
+        .concat();
+        let mail = format!(
+            "From: a\nContent-Type: multipart/alternative; boundary=b\n\n{}{}--b--",
+            part("b", "text/plain", "Here it is"),
+            part("b", "multipart/mixed; boundary=m", &(inner + "--m--"))
+        );
+        assert_eq!(read(&mail), "From: a\n\nHere it is\n[Attachment contract.pdf, 1 KB, not read]");
     }
 
     #[test]

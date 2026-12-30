@@ -7,7 +7,9 @@ use std::time::Duration;
 use tokio::process::Command;
 
 const GIT_CMD_TIMEOUT: Duration = Duration::from_secs(6);
-const MAX_UNTRACKED_FILES: usize = 32;
+/// So many new files are read, and the others only counted.
+const MAX_NEW_FILES: usize = 32;
+const MAX_NEW_FILE_BYTES: u64 = 96 * 1024;
 
 /// Folders whose git settings the user allowed, with the settings they saw at the time.
 pub type TrustedRepos = HashMap<String, String>;
@@ -30,6 +32,77 @@ async fn git_output_bounded(args: &[&str]) -> Option<std::process::Output> {
         .await
         .ok()
         .and_then(|r| r.ok())
+}
+
+/// What git compares the files with: the last commit, or nothing at all before the first one.
+async fn compared_with(path: &str) -> Option<String> {
+    let head = git_output_bounded(&["-C", path, "rev-parse", "--verify", "-q", "HEAD"]).await?;
+    if head.status.success() {
+        return Some("HEAD".to_string());
+    }
+    let nothing = git_output_bounded(&["-C", path, "hash-object", "-t", "tree", "--no-filters", "/dev/null"]).await?;
+    let id = String::from_utf8_lossy(&nothing.stdout).trim().to_string();
+    (nothing.status.success() && !id.is_empty()).then_some(id)
+}
+
+/// The changes in this folder, which can be a part of a larger project. None if git fails.
+async fn changes(path: &str, form: &str) -> Option<String> {
+    let base = compared_with(path).await?;
+    let out = git_output_bounded(&[
+        "-C",
+        path,
+        "diff",
+        &base,
+        form,
+        "--relative",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--ignore-submodules=all",
+    ])
+    .await?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The files in this folder that git doesn't know yet.
+async fn new_files(path: &str) -> Option<Vec<String>> {
+    let out = git_output_bounded(&["-C", path, "ls-files", "--others", "--exclude-standard", "-z"]).await?;
+    let names = String::from_utf8_lossy(&out.stdout);
+    // A repository inside this one is listed as a folder
+    let names = names.split('\0').filter(|name| !name.is_empty() && !name.ends_with('/'));
+    out.status.success().then(|| names.map(str::to_string).collect())
+}
+
+/// A new file with its start, or with the reason why its text isn't there.
+async fn new_file(folder: &Path, name: String) -> FileDiffEntry {
+    let at = folder.join(&name);
+    let text = match tokio::fs::symlink_metadata(&at).await {
+        // Git keeps where a link leads, not what is there
+        Ok(about) if about.is_symlink() => {
+            let to = tokio::fs::read_link(&at).await.unwrap_or_default();
+            Err(format!("a link to {}", to.display()))
+        }
+        Ok(about) if about.len() > MAX_NEW_FILE_BYTES => {
+            Err(format!("not shown, because it is large: {} KB", about.len().div_ceil(1000)))
+        }
+        Ok(about) if about.is_file() => match tokio::fs::read(&at).await.map(String::from_utf8) {
+            Ok(Ok(text)) => Ok(text),
+            Ok(Err(_)) => Err("not shown, because it isn't text".to_string()),
+            Err(_) => Err("not shown, because it can't be read".to_string()),
+        },
+        _ => Err("not shown, because it can't be read".to_string()),
+    };
+    let additions = text.as_ref().map_or(0, |text| text.lines().count()) as u32;
+    let line = |kind: &str, at: Option<u32>, text: String| DiffLine { kind: kind.to_string(), old_line: None, new_line: at, text };
+    let lines = match text {
+        Ok(text) => {
+            let head = line("hunk", Some(1), format!("@@ -0,0 +1,{additions} @@ new file"));
+            let start = text.lines().take(NEW_FILE_LINES).zip(1..);
+            std::iter::once(head).chain(start.map(|(text, at)| line("add", Some(at), text.to_string()))).collect()
+        }
+        Err(why) => vec![line("hunk", None, format!("({why})"))],
+    };
+    FileDiffEntry { path: name, status: "A".to_string(), additions, deletions: 0, lines }
 }
 
 /// Settings in a repository's own config that make git run a program even for a diff (`filter`) or
@@ -116,6 +189,12 @@ pub struct WorkspaceDiffSummary {
     pub total_additions: u32,
     pub total_deletions: u32,
     pub files: Vec<FileDiffEntry>,
+    /// New files beyond those in `files`
+    #[serde(default)]
+    pub more_new_files: usize,
+    /// Git took too long or failed, so nobody knows whether anything changed
+    #[serde(default)]
+    pub failed: bool,
     pub is_simulated: bool,
     /// Set when the folder was not compared because its own git settings run programs
     #[serde(default)]
@@ -131,6 +210,9 @@ pub struct LinkedWorkspaceInfo {
     pub files_changed: usize,
     pub total_additions: u32,
     pub total_deletions: u32,
+    /// Git took too long or failed, so nobody knows whether anything changed
+    #[serde(default)]
+    pub failed: bool,
     pub blocked: Option<String>,
 }
 
@@ -164,6 +246,9 @@ impl WorkspaceDiffSummary {
                 let _ = writeln!(text, "({} more changed lines of this file are not shown)", changed - shown);
             }
             text.push('\n');
+        }
+        if self.more_new_files > 0 {
+            let _ = writeln!(text, "({} more new files are not shown)", self.more_new_files);
         }
         (!text.is_empty()).then(|| text.trim_end().to_string())
     }
@@ -201,6 +286,8 @@ pub async fn inspect_workspace_diff(
             total_additions: 0,
             total_deletions: 0,
             files: Vec::new(),
+            more_new_files: 0,
+            failed: false,
             is_simulated: false,
             blocked: None,
         });
@@ -225,107 +312,26 @@ pub async fn inspect_workspace_diff(
             total_additions: 0,
             total_deletions: 0,
             files: Vec::new(),
+            more_new_files: 0,
+            failed: false,
             is_simulated: false,
             blocked,
         });
     }
 
-    let diff_out = match git_output_bounded(&[
-        "-C",
-        &path_str,
-        "diff",
-        "HEAD",
-        "-U3",
-        "--no-color",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--ignore-submodules=all",
-    ])
-    .await
-    {
-        Some(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).to_string(),
-        _ => git_output_bounded(&[
-            "-C",
-            &path_str,
-            "diff",
-            "-U3",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--ignore-submodules=all",
-        ])
-        .await
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-        .unwrap_or_default(),
-    };
-
-    let mut files = parse_unified_diff(&diff_out);
-    let mut seen: HashSet<String> = files.iter().map(|f| f.path.clone()).collect();
-
-    // Pick up untracked files (`??`), bounded to MAX_UNTRACKED_FILES with async fs reads
-    if let Some(status_out) = git_output_bounded(&[
-        "-C",
-        &path_str,
-        "status",
-        "--porcelain",
-        "-uall",
-        "--ignore-submodules=all",
-    ])
-    .await
-    {
-        if status_out.status.success() {
-            let text = String::from_utf8_lossy(&status_out.stdout);
-            let mut untracked_added = 0usize;
-            for line in text.lines() {
-                if untracked_added >= MAX_UNTRACKED_FILES {
-                    break;
-                }
-                if line.len() < 4 {
-                    continue;
-                }
-                let code = &line[..2];
-                let rel_path = line[3..].trim().trim_matches('"').to_string();
-                if code == "??" && !seen.contains(&rel_path) {
-                    let abs = repo_path.join(&rel_path);
-                    if let Ok(meta) = tokio::fs::metadata(&abs).await {
-                        if meta.is_file() && meta.len() <= 96 * 1024 {
-                            if let Ok(content) = tokio::fs::read_to_string(&abs).await {
-                                let all_lines: Vec<&str> = content.lines().collect();
-                                let additions = all_lines.len() as u32;
-                                let mut lines = vec![DiffLine {
-                                    kind: "hunk".to_string(),
-                                    old_line: None,
-                                    new_line: Some(1),
-                                    text: format!("@@ -0,0 +1,{} @@ new file", additions),
-                                }];
-                                for (idx, l) in all_lines.into_iter().take(NEW_FILE_LINES).enumerate() {
-                                    lines.push(DiffLine {
-                                        kind: "add".to_string(),
-                                        old_line: None,
-                                        new_line: Some((idx + 1) as u32),
-                                        text: l.to_string(),
-                                    });
-                                }
-                                seen.insert(rel_path.clone());
-                                untracked_added += 1;
-                                files.push(FileDiffEntry {
-                                    path: rel_path,
-                                    status: "A".to_string(),
-                                    additions,
-                                    deletions: 0,
-                                    lines,
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    let (changes, new) = tokio::join!(changes(&path_str, "-U3"), new_files(&path_str));
+    let failed = changes.is_none() || new.is_none();
+    let mut files = parse_unified_diff(&changes.unwrap_or_default());
+    let mut new = new.unwrap_or_default();
+    let more_new_files = new.len().saturating_sub(MAX_NEW_FILES);
+    new.truncate(MAX_NEW_FILES);
+    for name in new {
+        files.push(new_file(repo_path, name).await);
     }
 
     let total_additions: u32 = files.iter().map(|f| f.additions).sum();
     let total_deletions: u32 = files.iter().map(|f| f.deletions).sum();
-    let files_changed = files.len();
+    let files_changed = files.len() + more_new_files;
 
     Ok(WorkspaceDiffSummary {
         repo_path: path_str,
@@ -335,6 +341,8 @@ pub async fn inspect_workspace_diff(
         total_additions,
         total_deletions,
         files,
+        more_new_files,
+        failed,
         is_simulated: false,
         blocked: None,
     })
@@ -422,6 +430,7 @@ pub async fn inspect_workspace_info_fast(
             is_git: false,
             branch: "no-git".to_string(),
             files_changed: 0,
+            failed: false,
             total_additions: 0,
             total_deletions: 0,
             blocked: None,
@@ -439,6 +448,7 @@ pub async fn inspect_workspace_info_fast(
             is_git: false,
             branch: "no-git".to_string(),
             files_changed: 0,
+            failed: false,
             total_additions: 0,
             total_deletions: 0,
             blocked: None,
@@ -460,40 +470,18 @@ pub async fn inspect_workspace_info_fast(
             is_git: true,
             branch,
             files_changed: 0,
+            failed: false,
             total_additions: 0,
             total_deletions: 0,
             blocked,
         };
     }
 
-    let numstat = match git_output_bounded(&[
-        "-C",
-        &path_str,
-        "diff",
-        "HEAD",
-        "--numstat",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--ignore-submodules=all",
-    ])
-    .await
-    {
-        Some(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).to_string(),
-        _ => git_output_bounded(&[
-            "-C",
-            &path_str,
-            "diff",
-            "--numstat",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--ignore-submodules=all",
-        ])
-        .await
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-        .unwrap_or_default(),
-    };
+    let (changes, new) = tokio::join!(changes(&path_str, "--numstat"), new_files(&path_str));
+    let failed = changes.is_none() || new.is_none();
+    let numstat = changes.unwrap_or_default();
 
-    let mut files_changed = 0usize;
+    let mut files_changed = new.map_or(0, |new| new.len());
     let mut total_additions = 0u32;
     let mut total_deletions = 0u32;
     for line in numstat.lines() {
@@ -513,6 +501,7 @@ pub async fn inspect_workspace_info_fast(
         files_changed,
         total_additions,
         total_deletions,
+        failed,
         blocked: None,
     }
 }
@@ -655,6 +644,8 @@ pub fn mock_coding_diff(origin: &str, model_id: &str) -> WorkspaceDiffSummary {
         total_additions: files.iter().map(|f| f.additions).sum(),
         total_deletions: files.iter().map(|f| f.deletions).sum(),
         files,
+        more_new_files: 0,
+        failed: false,
         is_simulated: true,
         blocked: None,
     }
@@ -665,9 +656,16 @@ pub fn parse_unified_diff(raw: &str) -> Vec<FileDiffEntry> {
     let mut current: Option<FileDiffEntry> = None;
     let mut old_ln: u32 = 0;
     let mut new_ln: u32 = 0;
+    // Lines of the old and the new text that are left in this hunk. In there only the first sign
+    // counts: "--- a rule" is the deleted line "-- a rule"
+    let (mut old_left, mut new_left) = (0_u32, 0_u32);
 
     for line in raw.lines() {
-        if let Some(rest) = line.strip_prefix("diff --git ") {
+        let in_hunk = (old_left > 0 || new_left > 0) && (line.is_empty() || line.starts_with(['+', '-', ' ', '\\']));
+        if in_hunk {
+            old_left = old_left.saturating_sub(u32::from(!line.starts_with(['+', '\\'])));
+            new_left = new_left.saturating_sub(u32::from(!line.starts_with(['-', '\\'])));
+        } else if let Some(rest) = line.strip_prefix("diff --git ") {
             if let Some(prev) = current.take() {
                 files.push(prev);
             }
@@ -686,30 +684,28 @@ pub fn parse_unified_diff(raw: &str) -> Vec<FileDiffEntry> {
             continue;
         };
 
-        if line.starts_with("new file mode") {
+        if !in_hunk && line.starts_with("new file mode") {
             entry.status = "A".to_string();
-        } else if line.starts_with("deleted file mode") {
+        } else if !in_hunk && line.starts_with("deleted file mode") {
             entry.status = "D".to_string();
-        } else if let Some(rename_to) = line.strip_prefix("rename to ") {
+        } else if let Some(rename_to) = line.strip_prefix("rename to ").filter(|_| !in_hunk) {
             entry.path = unquote_git_path(rename_to.trim());
-        } else if line.starts_with("Binary files ") {
+        } else if !in_hunk && line.starts_with("Binary files ") {
             entry.lines.push(DiffLine {
                 kind: "hunk".to_string(),
                 old_line: None,
                 new_line: None,
                 text: line.to_string(),
             });
-        } else if line.starts_with("@@ ") {
-            let (o, n) = parse_hunk_starts(line);
-            old_ln = o;
-            new_ln = n;
+        } else if !in_hunk && line.starts_with("@@ ") {
+            ((old_ln, old_left), (new_ln, new_left)) = parse_hunk(line);
             entry.lines.push(DiffLine {
                 kind: "hunk".to_string(),
                 old_line: Some(old_ln),
                 new_line: Some(new_ln),
                 text: line.to_string(),
             });
-        } else if line.starts_with("+++ ") || line.starts_with("--- ") || line.starts_with("index ") {
+        } else if !in_hunk && ["+++ ", "--- ", "index "].iter().any(|begin| line.starts_with(begin)) {
             continue;
         } else if let Some(added) = line.strip_prefix('+') {
             entry.additions += 1;
@@ -753,22 +749,15 @@ pub fn parse_unified_diff(raw: &str) -> Vec<FileDiffEntry> {
     files
 }
 
-fn parse_hunk_starts(hunk: &str) -> (u32, u32) {
-    // Example: @@ -112,8 +118,14 @@
-    let mut old_start = 1;
-    let mut new_start = 1;
-    for part in hunk.split_whitespace() {
-        if let Some(o) = part.strip_prefix('-') {
-            if let Some(num) = o.split(',').next().and_then(|s| s.parse::<u32>().ok()) {
-                old_start = num;
-            }
-        } else if let Some(n) = part.strip_prefix('+') {
-            if let Some(num) = n.split(',').next().and_then(|s| s.parse::<u32>().ok()) {
-                new_start = num;
-            }
-        }
-    }
-    (old_start, new_start)
+/// Where a hunk begins and how many lines it has, in the old and in the new text. In
+/// "@@ -112,8 +118,14 @@ return -1" what follows the second "@@" is a line of the file.
+fn parse_hunk(hunk: &str) -> ((u32, u32), (u32, u32)) {
+    let mut ranges = hunk.split(' ').skip(1).map(|range| {
+        let (start, count) = range[range.len().min(1)..].split_once(',').unwrap_or((&range[range.len().min(1)..], "1"));
+        (start.parse().unwrap_or(1), count.parse().unwrap_or(1))
+    });
+    let mut next = || ranges.next().unwrap_or((1, 0));
+    (next(), next())
 }
 
 fn extract_file_uris(val: &serde_json::Value, cb: &mut impl FnMut(&str)) {

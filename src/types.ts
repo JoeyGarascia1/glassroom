@@ -330,6 +330,10 @@ export interface WorkspaceDiffSummary {
   total_additions: number;
   total_deletions: number;
   files: FileDiffEntry[];
+  /** New files beyond those in `files` */
+  more_new_files?: number;
+  /** Git took too long or failed, so nobody knows whether anything changed */
+  failed?: boolean;
   is_simulated: boolean;
   /** The git settings that kept this folder from being compared, because they run programs */
   blocked: string | null;
@@ -343,6 +347,8 @@ export interface LinkedWorkspaceInfo {
   files_changed: number;
   total_additions: number;
   total_deletions: number;
+  /** Git took too long or failed, so nobody knows whether anything changed */
+  failed?: boolean;
   blocked: string | null;
 }
 

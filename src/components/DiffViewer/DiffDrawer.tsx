@@ -102,6 +102,10 @@ export const DiffDrawer: React.FC = () => {
 
         {diff.blocked ? (
           <BlockedSettings key={diff.repo_path} repoPath={diff.repo_path} settings={diff.blocked} />
+        ) : diff.failed ? (
+          <div className="diff-empty-state">
+            Git couldn't compare <code>{diff.repo_path}</code>, or needed too long. Try again in a moment.
+          </div>
         ) : diff.files.length === 0 ? (
           <div className="diff-empty-state">
             Working tree is clean — no uncommitted file changes detected in{" "}
@@ -136,6 +140,11 @@ export const DiffDrawer: React.FC = () => {
                   </span>
                 </button>
               ))}
+              {!!diff.more_new_files && (
+                <div className="diff-file-more">
+                  and {diff.more_new_files} more new {diff.more_new_files === 1 ? "file" : "files"}
+                </div>
+              )}
             </div>
 
             {/* Right Unified Code Diff */}

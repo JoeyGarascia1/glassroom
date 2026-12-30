@@ -235,3 +235,101 @@ async fn only_an_lm_studio_we_started_is_stopped() {
     assert!(calls().contains("server stop"), "{}", calls());
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+fn project(dir: &Path, name: &str) -> std::path::PathBuf {
+    let repo = dir.join(name);
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    repo
+}
+
+/// How many files the list and the review say have changed, and the text a model gets.
+async fn seen(folder: &Path) -> (usize, usize, String) {
+    let none = TrustedRepos::new();
+    let (listed, full) = (inspect_workspace_info_fast(folder, &none).await, inspect_workspace_diff(folder, &none).await.unwrap());
+    assert!(!listed.failed && !full.failed);
+    (listed.files_changed, full.files_changed, full.as_text().unwrap_or_default())
+}
+
+/// New files are most of a new project, and git's own comparison leaves them out.
+#[tokio::test]
+async fn new_files_are_changes_too() {
+    let dir = temp("new_files");
+    let repo = project(&dir, "fresh");
+    assert_eq!(seen(&repo).await, (0, 0, String::new()));
+    // Before the first commit, known to git and not
+    std::fs::write(repo.join("app.py"), "print(1)\n").unwrap();
+    git(&repo, &["add", "."]);
+    std::fs::write(repo.join("say \"hi\" für.md"), "hello\n").unwrap();
+    let (listed, full, text) = seen(&repo).await;
+    assert_eq!((listed, full), (2, 2), "{text}");
+    assert!(text.contains("--- app.py, new file (+1 -0)") && text.contains("+print(1)"), "{text}");
+    assert!(text.contains("--- say \"hi\" für.md, new file (+1 -0)") && text.contains("+hello"), "{text}");
+
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "first"]);
+    assert_eq!(seen(&repo).await.0, 0);
+    std::fs::write(repo.join("only.txt"), "new\n").unwrap();
+    assert_eq!((seen(&repo).await.0, seen(&repo).await.1), (1, 1));
+
+    // What isn't shown is told, and a link is not what it leads to
+    std::fs::write(dir.join("secret"), "outside\n").unwrap();
+    std::os::unix::fs::symlink(dir.join("secret"), repo.join("a_link")).unwrap();
+    std::fs::write(repo.join("a_large.txt"), "x\n".repeat(60_000)).unwrap();
+    std::fs::write(repo.join("a_picture.bin"), [0, 159, 146, 150]).unwrap();
+    std::fs::write(repo.join(".gitignore"), "ignored\n").unwrap();
+    std::fs::write(repo.join("ignored"), "x").unwrap();
+    let (listed, full, text) = seen(&repo).await;
+    assert_eq!((listed, full), (5, 5), "{text}");
+    assert!(text.contains("a link to ") && !text.contains("outside"), "{text}");
+    assert!(text.contains("(not shown, because it is large: 120 KB)") && text.contains("(not shown, because it isn't text)"), "{text}");
+    for n in 0..40 {
+        std::fs::write(repo.join(format!("n{n}.txt")), "x\n").unwrap();
+    }
+    let (listed, full, text) = seen(&repo).await;
+    assert_eq!((listed, full), (45, 45));
+    assert!(text.ends_with("(13 more new files are not shown)"), "{text}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Many open one part of a large project.
+#[tokio::test]
+async fn a_folder_in_a_project_shows_its_own_changes() {
+    let dir = temp("part");
+    let repo = project(&dir, "whole");
+    for part in ["pkg", "other"] {
+        std::fs::create_dir_all(repo.join(part)).unwrap();
+        std::fs::write(repo.join(part).join("a.txt"), "one\n").unwrap();
+    }
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "first"]);
+    std::fs::write(repo.join("other/a.txt"), "elsewhere\n").unwrap();
+    std::fs::write(repo.join("pkg/a.txt"), "here\n").unwrap();
+    std::fs::write(repo.join("pkg/new.txt"), "fresh\n").unwrap();
+    let (listed, full, text) = seen(&repo.join("pkg")).await;
+    assert_eq!((listed, full), (2, 2), "{text}");
+    assert!(text.contains("--- a.txt (+1 -1)") && text.contains("+here") && text.contains("+fresh") && !text.contains("elsewhere"), "{text}");
+    assert_eq!(seen(&repo).await.1, 3);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A deleted SQL comment "-- x" is "--- x" in a comparison, like the line that names a file.
+#[tokio::test]
+async fn lines_that_look_like_part_of_the_comparison_are_kept() {
+    let dir = temp("signs");
+    let repo = project(&dir, "sql");
+    std::fs::write(repo.join("q.sql"), "return -7;\n1\n2\n3\n4\nSELECT 1;\n-- old rule: 30 days\nSELECT 2;\n").unwrap();
+    std::fs::write(repo.join("r.sql"), "1\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "first"]);
+    std::fs::write(repo.join("q.sql"), "return -7;\n1\n2\n3\n4\nSELECT 1;\n++ counter\nSELECT 2;").unwrap();
+    std::fs::write(repo.join("r.sql"), "2\n").unwrap();
+    let full = inspect_workspace_diff(&repo, &TrustedRepos::new()).await.unwrap();
+    let text = full.as_text().unwrap();
+    assert!(text.contains("--- q.sql (+2 -2)") && text.contains("\n--- old rule: 30 days\n") && text.contains("\n+++ counter\n"), "{text}");
+    assert!(text.contains("--- r.sql (+1 -1)"), "{text}");
+    // The hunk's own first line, which git writes behind it, holds a "-7"
+    let removed = full.files[0].lines.iter().find(|l| l.text.contains("old rule")).unwrap();
+    assert_eq!(removed.old_line, Some(7));
+    std::fs::remove_dir_all(dir).unwrap();
+}

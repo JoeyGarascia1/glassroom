@@ -280,7 +280,8 @@ export const FoldersView: React.FC = () => {
                     <div className="fe-row-sub">
                       {ws.is_git ? ws.branch : "folder"}
                       {ws.blocked && " · not compared"}
-                      {ws.files_changed > 0 && (
+                      {ws.failed && " · not compared"}
+                      {ws.total_additions + ws.total_deletions > 0 && (
                         <>
                           {" · "}
                           <span className="diff-stat-add">+{ws.total_additions}</span>{" "}
@@ -454,21 +455,29 @@ export const FoldersView: React.FC = () => {
                   <div style={{ fontSize: 14, fontWeight: 600 }}>
                     {selectedWorkspace.files_changed > 0
                       ? `${selectedWorkspace.files_changed} ${selectedWorkspace.files_changed === 1 ? "file" : "files"} changed`
-                      : selectedWorkspace.is_git
+                      : selectedWorkspace.failed
+                        ? "Git couldn't compare this folder"
+                        : selectedWorkspace.is_git
                         ? "Working tree clean"
                         : "Not a Git repository"}
                   </div>
                   <div style={{ fontSize: 12, color: "var(--ink-secondary)", marginTop: 3 }}>
                     {selectedWorkspace.files_changed > 0 ? (
                       <>
-                        <span className="diff-stat-add">
-                          +{selectedWorkspace.total_additions}
-                        </span>{" "}
-                        <span className="diff-stat-del">
-                          -{selectedWorkspace.total_deletions}
-                        </span>{" "}
+                        {selectedWorkspace.total_additions + selectedWorkspace.total_deletions > 0 && (
+                          <>
+                            <span className="diff-stat-add">
+                              +{selectedWorkspace.total_additions}
+                            </span>{" "}
+                            <span className="diff-stat-del">
+                              -{selectedWorkspace.total_deletions}
+                            </span>{" "}
+                          </>
+                        )}
                         not committed yet
                       </>
+                    ) : selectedWorkspace.failed ? (
+                      "It took too long or had a problem. Review changes tries again."
                     ) : (
                       "Changes to its files show up here, whoever made them."
                     )}

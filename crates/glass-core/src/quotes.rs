@@ -57,7 +57,7 @@ pub struct Differs {
     pub file_says: String,
 }
 
-fn re(pattern: &str) -> Regex {
+pub(crate) fn re(pattern: &str) -> Regex {
     Regex::new(pattern).expect("a fixed pattern")
 }
 

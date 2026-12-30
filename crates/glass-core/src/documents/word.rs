@@ -4,6 +4,7 @@ use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
+use super::MAX_TEXT;
 
 type Zip = zip::ZipArchive<Cursor<Vec<u8>>>;
 
@@ -79,11 +80,13 @@ struct Level {
     /// "%1.%2" for "2.1"
     shape: String,
     start: usize,
+    /// Contracts have "1.1" below "Article I"
+    is_legal: bool,
 }
 
 impl Default for Level {
     fn default() -> Self {
-        Self { kind: String::new(), shape: String::new(), start: 1 }
+        Self { kind: String::new(), shape: String::new(), start: 1, is_legal: false }
     }
 }
 
@@ -132,6 +135,7 @@ impl Lists {
                 _ if !list.is_empty() => {}
                 "start" => set(&|l| l.start = value().parse().unwrap_or(1)),
                 "numFmt" => set(&|l| l.kind = value()),
+                "isLgl" => set(&|l| l.is_legal = !matches!(value().as_str(), "0" | "false" | "off")),
                 "lvlText" => set(&|l| l.shape = value()),
                 _ => {}
             }
@@ -188,7 +192,7 @@ impl Lists {
         let mut text = own.shape;
         for (at, count) in counts.iter().enumerate().take(level + 1) {
             let one = known(at);
-            text = text.replace(&format!("%{}", at + 1), &written(count.unwrap_or(one.start), &one.kind));
+            text = text.replace(&format!("%{}", at + 1), &written(count.unwrap_or(one.start), if own.is_legal { "decimal" } else { &one.kind }));
         }
         if text.is_empty() { text } else { text + " " }
     }
@@ -276,6 +280,8 @@ fn change(name: &str) -> Option<&'static str> {
 #[derive(Default)]
 struct Page {
     out: String,
+    /// How much was written in all
+    length: usize,
     open: Vec<Paragraph>,
     /// How many cells of tables we are in
     cells: usize,
@@ -291,6 +297,10 @@ impl Page {
         let (mut in_text, mut skipped) = (false, 0_usize);
         let mut note = None;
         loop {
+            // The same long note a million times
+            if page.length > MAX_TEXT {
+                return None;
+            }
             let event = xml.read_event().ok()?;
             let stays_open = matches!(event, Event::Start(_));
             match event {
@@ -332,6 +342,7 @@ impl Page {
     fn write(&mut self, text: &str) {
         if let Some(paragraph) = self.open.last_mut() {
             paragraph.text.push_str(text);
+            self.length += text.len();
         }
     }
 
@@ -382,13 +393,14 @@ impl Page {
         match name {
             "p" => {
                 let Some(paragraph) = self.open.pop() else { return };
-                if !paragraph.text.trim().is_empty() {
-                    // List 0 takes a paragraph out of the list of its style, and is of no kind
-                    if let Some(list) = paragraph.list {
-                        self.out.push_str(&lists.next(&list, paragraph.level.unwrap_or(0)));
-                    }
-                    self.out.push_str(paragraph.text.trim_end());
+                // List 0 takes a paragraph out of the list of its style, and is of no kind
+                let mark = paragraph.list.map(|list| lists.next(&list, paragraph.level.unwrap_or(0))).unwrap_or_default();
+                let text = paragraph.text.trim_end();
+                // A line with nothing but its number counts, and tables have whole columns of them
+                if !text.is_empty() || mark != "- " {
+                    self.out.push_str(if text.is_empty() { mark.trim_end() } else { &mark });
                 }
+                self.out.push_str(text);
                 self.out.push(if self.cells > 0 { ' ' } else { '\n' });
             }
             "tc" => {
@@ -467,6 +479,19 @@ mod tests {
         ];
         let read = word(&[("numbering", &numbering), ("styles", styles), ("document", &body.concat())]).unwrap();
         assert_eq!(read, "1. Rent\n2. Notice\n2.1. By letter\n2.2. By mail\n(a) signed\n(b) dated\n3. End\n3.1. Keys\n- a point\nNo number\n1. Anew\n2. And on\nPlain\n");
+        // "Article I" and "1.1", with an empty clause in between, and a table whose first column counts
+        let legal = level(1, "decimal", "%1.%2").replace("<w:lvlText", "<w:isLgl/><w:lvlText");
+        let numbering = format!(
+            "<w:abstractNum w:abstractNumId=\"7\">{}{legal}</w:abstractNum><w:abstractNum w:abstractNumId=\"8\">{}</w:abstractNum>\
+             <w:num w:numId=\"1\"><w:abstractNumId w:val=\"7\"/></w:num><w:num w:numId=\"2\"><w:abstractNumId w:val=\"8\"/></w:num>",
+            level(0, "upperRoman", "Article %1"), level(0, "decimal", "%1.")
+        );
+        let row = |text: &str| format!("<w:tr><w:tc>{}</w:tc><w:tc>{}</w:tc></w:tr>", item(2, 0, ""), p("", text));
+        let body = [item(1, 0, "Terms"), item(1, 1, "Rent"), item(1, 1, ""), item(1, 1, "Notice"), format!("<w:tbl>{}{}</w:tbl>", row("Keys"), row("Lamp"))];
+        assert_eq!(
+            word(&[("numbering", &numbering), ("document", &body.concat())]).unwrap(),
+            "Article I Terms\n1.1 Rent\n1.2\n1.3 Notice\n1.\tKeys\n2.\tLamp\n"
+        );
         assert_eq!((written(28, "lowerLetter"), written(1994, "upperRoman"), written(4, "decimalZero")), ("bb".into(), "MCMXCIV".into(), "04".into()));
     }
 
@@ -521,6 +546,10 @@ mod tests {
         assert_eq!(text(b"PK nothing".to_vec()), None);
         assert_eq!(word(&[("styles", "")]), None);
         assert_eq!(word(&[("document", "<w:p><w:r></w:p>")]), None);
+        // The same long note again and again
+        let note = format!("<w:footnote w:id=\"2\">{}</w:footnote>", p("", &"y".repeat(MAX_TEXT / 40)));
+        let with = |times: usize| word(&[("footnotes", &note), ("document", &format!("<w:p>{}</w:p>", "<w:footnoteReference w:id=\"2\"/>".repeat(times)))]);
+        assert!(with(2).is_some() && with(50).is_none());
         // Styles based on each other
         let styles = "<w:style w:styleId=\"A\"><w:basedOn w:val=\"B\"/></w:style><w:style w:styleId=\"B\"><w:basedOn w:val=\"A\"/></w:style>";
         assert_eq!(word(&[("styles", styles), ("document", &p("<w:pStyle w:val=\"A\"/>", "x"))]).unwrap(), "x\n");

@@ -303,10 +303,13 @@ fn job_result(job: &JobStatusSnapshot, offset: usize) -> CallToolResult {
     CallToolResult::success(job_blocks(job, offset))
 }
 
-/// The result of a call that was meant to run the job to its end, so anything else is an error.
+/// The result of a call that was meant to run the job to its end, so anything else is an error. But
+/// Claude Code keeps only the first and last 5,000 characters of an error, so what a stopped job
+/// wrote comes as a result, and `status` says how it ended.
 fn final_result(job: &JobStatusSnapshot) -> CallToolResult {
+    let wrote = job.output_text.as_ref().is_some_and(|text| !text.trim().is_empty());
     match job.phase.as_str() {
-        "failed" | "cancelled" => CallToolResult::error(job_blocks(job, 0)),
+        "failed" | "cancelled" if !wrote && job.user_followup.is_none() => CallToolResult::error(job_blocks(job, 0)),
         _ => job_result(job, 0),
     }
 }

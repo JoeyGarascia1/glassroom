@@ -144,7 +144,7 @@ export const WorkflowSettings: React.FC = () => {
         />
         <NumberField
           label="How much a chat can hold"
-          hint="Its files, questions and answers together, also called context. More takes more memory."
+          hint="Its files, questions and answers together, also called context. More takes more memory. A model that is loaded keeps its size until it is loaded again."
           unit="tokens"
           value={profile.default_context_length}
           min={1024}
